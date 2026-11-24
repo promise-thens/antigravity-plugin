@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- 遵循 dark-mode 规范：在 head 中声明支持浅色与深色主题，避免初始闪烁 -->
+    <meta name="color-scheme" content="light dark" />
+    <title>Lite Editor</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- 顶部导航栏：侧边栏开关 + 胶囊式项目路径栏与常用项目切换 -->
+      <header class="topbar">
+        <button
+          id="btn-toggle-sidebar"
+          class="icon-btn"
+          type="button"
+          title="展开 / 收起目录树"
+          aria-label="切换目录树侧边栏"
+          aria-expanded="true"
+        >
+          <svg class="ui-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.4" />
+            <path d="M6 2.5v11" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+        </button>
+
+        <form id="root-form" class="root-form">
+          <div class="root-pill">
+            <span class="root-pill-icon" aria-hidden="true">
+              <svg class="ui-icon" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M1.8 4.2A1.2 1.2 0 0 1 3 3h2.8l1.2 1.4H13a1.2 1.2 0 0 1 1.2 1.2v6.2A1.2 1.2 0 0 1 13 13H3a1.2 1.2 0 0 1-1.2-1.2V4.2Z"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+            <input
+              id="root-input"
+              class="root-input"
+              type="text"
+              placeholder="输入项目路径，例如 /Users/..."
+              aria-label="项目根目录路径"
+              spellcheck="false"
+              autocomplete="off"
+            />
+            <button
+              id="btn-open-root"
+              class="icon-btn icon-btn-sm"
+              type="submit"
+              title="打开输入路径 (Enter)"
+              aria-label="打开目录"
+            >
+              <svg class="ui-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M12.5 4.5v4a2 2 0 0 1-2 2H4m0 0L6.5 8M4 10.5 6.5 13"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+            <button
+              id="btn-recent"
+              class="icon-btn icon-btn-sm"
+              type="button"
+              popovertarget="recent-popover"
+              title="切换当前工作区或常用项目目录"
+              aria-label="常用项目目录列表"
+            >
+              <svg class="ui-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M4.5 6.2 8 9.7l3.5-3.5"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+          </div>
+        </form>
+
+        <!-- 常用项目目录弹出菜单（原生 Popover API） -->
+        <div id="recent-popover" class="recent-popover" popover>
+          <div id="recent-popover-body"></div>
+        </div>
+      </header>
+
+      <!-- 主体工作区：可拖拽调整宽度的侧边栏 + 主编辑区 -->
+      <div id="workspace" class="workspace">
+        <aside id="sidebar" class="sidebar" aria-label="项目文件目录">
+          <div class="sidebar-header">
+            <span class="sidebar-title">文件资源管理器</span>
+            <div class="sidebar-actions">
+              <button id="btn-new-file" class="icon-btn icon-btn-sm" type="button" title="在根目录新建文件" aria-label="新建文件">
+                <svg class="ui-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M9 2.2H4a1 1 0 0 0-1 1v9.6a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6.2L9 2.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                  <path d="M8 7.5v4M6 9.5h4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+              </button>
+              <button id="btn-new-dir" class="icon-btn icon-btn-sm" type="button" title="在根目录新建文件夹" aria-label="新建文件夹">
+                <svg class="ui-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M2 4.5A1.2 1.2 0 0 1 3.2 3.3h2.6l1.2 1.3h5.8A1.2 1.2 0 0 1 14 5.8v6a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                  <path d="M8 7v3.4M6.3 8.7h3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+              </button>
+              <button id="btn-refresh-tree" class="icon-btn icon-btn-sm" type="button" title="刷新目录树" aria-label="刷新目录树">
+                <svg class="ui-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M13.2 8A5.2 5.2 0 1 1 11.7 4.3M13.5 2.5v2.6h-2.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+              <button
+                id="btn-toggle-ignored"
+                class="icon-btn icon-btn-sm"
+                type="button"
+                title="显示/隐藏 .git、node_modules 等忽略目录"
+                aria-label="切换显示忽略目录"
+                aria-pressed="false"
+              ></button>
+            </div>
+          </div>
+
+          <div class="sidebar-search-wrap">
+            <span class="search-icon" aria-hidden="true">
+              <svg class="ui-icon ui-icon-xs" viewBox="0 0 16 16" fill="none">
+                <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.5" />
+                <path d="M10.5 10.5 13.5 13.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </span>
+            <input
+              id="search-input"
+              class="search-input"
+              type="search"
+              placeholder="过滤文件名..."
+              aria-label="按文件名过滤搜索"
+              autocomplete="off"
+            />
+          </div>
+
+          <div id="tree-container" class="tree-container" tabindex="0"></div>
+        </aside>
+
+        <!-- 侧边栏拖拽分隔条 -->
+        <div
+          id="sidebar-resizer"
+          class="sidebar-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整目录树宽度"
+        ></div>
+
+        <main class="editor-pane">
+          <div class="editor-toolbar">
+            <div class="file-meta">
+              <span id="file-icon" class="file-icon-slot" hidden></span>
+              <span id="file-title" class="file-title">未打开文件</span>
+              <span
+                id="dirty-dot"
+                class="dirty-dot"
+                title="有未保存的修改"
+                aria-label="未保存修改"
+                hidden
+              ></span>
+              <button
+                id="btn-attach-file-icon"
+                class="icon-btn icon-btn-sm attach-file-btn"
+                type="button"
+                title="将当前文件路径附给当前对话 (⌘⇧L)"
+                aria-label="附当前文件路径给当前对话"
+                hidden
+              >
+                <svg class="ui-icon ui-icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="m11.6 7.4-4.7 4.7a2.8 2.8 0 0 1-4-4l5-5a1.85 1.85 0 0 1 2.6 2.6l-5 5a.9.9 0 0 1-1.3-1.3l4.6-4.6"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+            </div>
+
+            <div class="editor-controls">
+              <!-- Markdown 三态切换，仅当打开 Markdown 文件时显示 -->
+              <div id="md-mode-group" class="segmented" role="group" aria-label="Markdown 视图模式" hidden>
+                <button class="seg-btn" type="button" data-md-mode="edit">编辑</button>
+                <button class="seg-btn" type="button" data-md-mode="split">分屏</button>
+                <button class="seg-btn" type="button" data-md-mode="preview">预览</button>
+              </div>
+
+              <!-- 仅在真正附带了上下文后才出现的轻量状态胶囊 -->
+              <div id="attached-context-pill" class="attached-context-pill" hidden>
+                <span>已附上下文</span>
+                <button
+                  id="btn-clear-context"
+                  class="attached-clear-btn"
+                  type="button"
+                  title="清除已附带的对话上下文"
+                  aria-label="清除附带上下文"
+                >
+                  <svg class="ui-icon ui-icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                  </svg>
+                </button>
+              </div>
+
+              <button id="btn-save" class="btn btn-primary" type="button" disabled title="保存 (Cmd+S / Ctrl+S)">
+                <span>保存</span>
+                <kbd class="btn-kbd">⌘S</kbd>
+              </button>
+            </div>
+          </div>
+
+          <!-- 外部修改提醒横幅 -->
+          <div id="external-banner" class="external-banner" hidden>
+            <span class="external-banner-text">
+              检测到磁盘文件已被外部（如 AI Agent）修改，当前内容可能已过期。
+            </span>
+            <div class="external-banner-actions">
+              <button id="btn-banner-reload" class="btn btn-secondary btn-sm" type="button">
+                一键重新加载
+              </button>
+              <button id="btn-banner-dismiss" class="btn btn-ghost btn-sm" type="button">
+                暂不处理
+              </button>
+            </div>
+          </div>
+
+          <!-- 空状态 / 二进制或大文件提示 -->
+          <div id="empty-state" class="empty-state">
+            <div class="empty-card">
+              <div class="empty-badge" aria-hidden="true">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+                  <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+                  <path d="M14 3v5h5M9 13h6M9 17h4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                </svg>
+              </div>
+              <h2>Lite Editor 工作台</h2>
+              <p>从左侧点选任意文件即可高亮编辑，<code>.md</code> 支持实时分屏与任务勾选。</p>
+              <div class="empty-quick-actions">
+                <button id="btn-empty-new-md" class="btn btn-secondary" type="button">新建 Markdown</button>
+                <button id="btn-empty-new-file" class="btn btn-ghost" type="button">新建文件</button>
+              </div>
+              <div class="empty-hints">
+                <span><kbd>⌘S</kbd> 保存并校冲突</span>
+                <span><kbd>⌘F</kbd> 页内查找</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 编辑器与 Markdown 预览双区 -->
+          <div id="editor-stage" class="editor-stage" data-layout="edit" hidden>
+            <section id="cm-host" class="cm-host" aria-label="代码与文本编辑器"></section>
+            <section id="preview-host" class="preview-host markdown-body" aria-label="Markdown 实时预览" hidden></section>
+          </div>
+
+          <footer class="statusbar">
+            <span id="status-left" class="status-left">就绪</span>
+            <div class="status-right-group">
+              <span id="status-lang" class="status-lang" hidden></span>
+              <span id="status-right" class="status-right"></span>
+            </div>
+          </footer>
+        </main>
+      </div>
+    </div>
+
+    <!-- 弹窗 1：新建 / 重命名输入弹窗 -->
+    <dialog id="modal-prompt" aria-labelledby="modal-prompt-title">
+      <h1 id="modal-prompt-title" class="dialog-title">输入名称</h1>
+      <form id="modal-prompt-form" method="dialog" class="dialog-form">
+        <p id="modal-prompt-desc" class="dialog-desc"></p>
+        <input
+          id="modal-prompt-input"
+          class="dialog-input"
+          type="text"
+          required
+          autofocus
+          spellcheck="false"
+          autocomplete="off"
+        />
+        <div class="dialog-actions">
+          <button id="modal-prompt-cancel" class="btn btn-secondary" type="button">取消</button>
+          <button class="btn btn-primary" type="submit" value="confirm">确定</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- 弹窗 2：删除二次确认弹窗（危险操作默认把焦点放在安全的“取消”按钮上） -->
+    <dialog id="modal-delete" aria-labelledby="modal-delete-title">
+      <h1 id="modal-delete-title" class="dialog-title">确认删除</h1>
+      <p id="modal-delete-desc" class="dialog-desc"></p>
+      <form method="dialog" class="dialog-actions">
+        <button class="btn btn-secondary" type="submit" value="cancel" autofocus>取消</button>
+        <button class="btn btn-danger" type="submit" value="delete">确认删除</button>
+      </form>
+    </dialog>
+
+    <!-- 弹窗 3：未保存修改确认弹窗 -->
+    <dialog id="modal-unsaved" aria-labelledby="modal-unsaved-title">
+      <h1 id="modal-unsaved-title" class="dialog-title">存在未保存的修改</h1>
+      <p id="modal-unsaved-desc" class="dialog-desc"></p>
+      <form method="dialog" class="dialog-actions">
+        <button class="btn btn-secondary" type="submit" value="cancel" autofocus>取消</button>
+        <button class="btn btn-danger" type="submit" value="discard">丢弃修改</button>
+        <button class="btn btn-primary" type="submit" value="save">保存并继续</button>
+      </form>
+    </dialog>
+
+    <!-- 弹窗 4：外部修改冲突解决弹窗 -->
+    <dialog id="modal-conflict" aria-labelledby="modal-conflict-title">
+      <h1 id="modal-conflict-title" class="dialog-title">保存冲突提醒</h1>
+      <p id="modal-conflict-desc" class="dialog-desc">
+        磁盘上的文件在你打开之后已被外部（例如 AI Agent）修改。直接保存会覆盖对方的改动，请选择处理方式：
+      </p>
+      <form method="dialog" class="dialog-actions">
+        <button class="btn btn-secondary" type="submit" value="cancel" autofocus>取消</button>
+        <button class="btn btn-danger" type="submit" value="overwrite">仍然覆盖磁盘</button>
+        <button class="btn btn-primary" type="submit" value="reload">一键重新加载</button>
+      </form>
+    </dialog>
+
+    <!-- 选中文本时按需浮现的胶囊工具条（贴合 Antigravity 原生交互） -->
+    <div
+      id="selection-pill"
+      class="selection-pill"
+      popover="manual"
+      role="toolbar"
+      focusgroup="toolbar wrap"
+      aria-label="选区快捷操作"
+    >
+      <button id="btn-float-quote" class="pill-btn" type="button">
+        <span>引用到对话</span>
+        <kbd class="pill-kbd">⌘L</kbd>
+      </button>
+      <span class="pill-sep" role="separator" aria-orientation="vertical"></span>
+      <button id="btn-float-file" class="pill-btn" type="button">
+        <span>附整个文件</span>
+        <kbd class="pill-kbd">⌘⇧L</kbd>
+      </button>
+    </div>
+
+    <!-- 轻量消息提示条 -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

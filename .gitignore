@@ -1,0 +1,21 @@
+# 依赖目录
+node_modules/
+
+# 构建产物（通过 pnpm run build 生成）
+dist/
+*.tsbuildinfo
+
+# 系统与编辑器缓存文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 环境变量与本地密钥文件
+.env
+.env.*
+
+# 调试日志
+*.log
+npm-debug.log*
+pnpm-debug.log*

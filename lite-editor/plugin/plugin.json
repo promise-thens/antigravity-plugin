@@ -1,0 +1,12 @@
+{
+  "name": "lite-editor",
+  "displayName": "Lite Editor",
+  "version": "0.1.0",
+  "description": "轻量侧边栏与全屏文件工作台：快速浏览项目目录树、编辑与实时预览 Markdown、顺手微调代码，并支持外部修改冲突检测与一键附带上下文给当前对话。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "在 Lite Editor 中打开当前项目目录",
+    "用 Lite Editor 打开 README.md 进行分屏预览和编辑",
+    "在 Lite Editor 里定位到我刚才修改的文件"
+  ]
+}
