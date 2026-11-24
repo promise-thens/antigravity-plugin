@@ -587,6 +587,24 @@ export class CodeEditor {
     });
   }
 
+  /** 定位项目搜索命中行，并将该行滚动到视野中央。 */
+  jumpToLine(number: number): void {
+    const line = this.view.state.doc.line(Math.max(1, Math.min(number, this.view.state.doc.lines)));
+    this.view.dispatch({ selection: { anchor: line.from }, effects: EditorView.scrollIntoView(line.from, { y: 'center' }) });
+    this.view.focus();
+  }
+
+  /** 记录和恢复阅读位置，包含源码滚动偏移和光标。 */
+  getReadingPosition() {
+    return { cursor: this.view.state.selection.main.head, top: this.view.scrollDOM.scrollTop };
+  }
+
+  restoreReadingPosition(position: { cursor: number; top: number }): void {
+    const cursor = Math.min(position.cursor, this.view.state.doc.length);
+    this.view.dispatch({ selection: { anchor: cursor } });
+    this.view.scrollDOM.scrollTop = position.top;
+  }
+
   /** 获取当前全部文本内容 */
   getValue(): string {
     return this.view.state.doc.toString();

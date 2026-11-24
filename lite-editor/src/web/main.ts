@@ -4,13 +4,15 @@ import type {
   FileWriteResult,
   MdViewMode,
   OpenWorkspaceResult,
-  SearchHit,
+  SearchResults,
   TreeEntry,
 } from '../shared/protocol.js';
 import { AppBridge } from './bridge.js';
 import { CodeEditor, type SelectionRect } from './editor.js';
 import { createActionIcon, createFileIcon, createFolderIcon } from './icons.js';
-import { renderMarkdownPreview, toggleNthTaskInSource } from './markdown.js';
+import { renderMarkdownPreview, resolveDocumentLink, toggleNthTaskInSource } from './markdown.js';
+import { renderConflict } from './conflict.js';
+import { ReferenceList } from './references.js';
 import { SidebarTree } from './sidebar.js';
 
 /** 当前打开的文件上下文状态 */
@@ -71,7 +73,9 @@ async function bootstrap(): Promise<void> {
   const btnAttachFileIcon = el<HTMLButtonElement>('btn-attach-file-icon');
   const mdModeGroup = el<HTMLDivElement>('md-mode-group');
   const attachedContextPill = el<HTMLDivElement>('attached-context-pill');
-  const btnClearContext = el<HTMLButtonElement>('btn-clear-context');
+  const btnBack = el<HTMLButtonElement>('btn-nav-back');
+  const searchMode = el<HTMLSelectElement>('search-mode');
+  const references = new ReferenceList(bridge, message => showToast(message, 'error'));
   const btnSave = el<HTMLButtonElement>('btn-save');
   const selectionPill = el<HTMLDivElement>('selection-pill');
   const btnFloatQuote = el<HTMLButtonElement>('btn-float-quote');
@@ -117,6 +121,9 @@ async function bootstrap(): Promise<void> {
   let mdViewMode: MdViewMode = 'split';
   let showIgnored = false;
   let currentFile: OpenFileState | null = null;
+  let openVersion = 0;
+  let editVersion = 0;
+  const history: Array<{ path: string; mode: MdViewMode; previewTop: number; cursor: number; top: number }> = [];
   let previewTimer: number | undefined;
   let lastStatCheckAt = 0;
   let bootedFromToolResult = false;
@@ -166,15 +173,24 @@ async function bootstrap(): Promise<void> {
     }, 2600);
   }
 
-  /** 通用原生 <dialog> 调用封装：读取 returnValue 后立刻清零，避免旧状态残留 */
+  /** 表单提交时就记录本次选择，避免延迟派发的 close 事件读到下一次弹窗结果。 */
   function runModal(dialog: HTMLDialogElement): Promise<string> {
-    return new Promise((resolve) => {
-      const onClose = () => {
-        const value = dialog.returnValue || '';
-        dialog.returnValue = '';
-        resolve(value);
+    return new Promise(resolve => {
+      dialog.returnValue = '';
+      const listeners = new AbortController();
+      const finish = (choice: string) => {
+        listeners.abort();
+        resolve(choice);
       };
-      dialog.addEventListener('close', onClose, { once: true });
+      dialog.addEventListener('submit', event => {
+        event.preventDefault();
+        const choice = ((event as SubmitEvent).submitter as HTMLButtonElement | null)?.value ?? '';
+        dialog.close(choice);
+        finish(choice);
+      }, { signal: listeners.signal });
+      dialog.addEventListener('close', () => {
+        if (!dialog.open) finish(dialog.returnValue);
+      }, { signal: listeners.signal });
       dialog.showModal();
     });
   }
@@ -298,6 +314,7 @@ async function bootstrap(): Promise<void> {
         syncEditorChrome();
         renderPreviewNow();
       },
+      onProjectLink: href => { void followDocumentLink(href); },
       onOpenLink: (url) => {
         void bridge.openExternalLink(url).then((ok) => {
           if (!ok) showToast(`当前视图不支持外链打开：${url}`, 'info');
@@ -394,6 +411,14 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
+    const previewSel = getPreviewSelection();
+    if (previewSel) {
+      activeSelectionSource = 'preview';
+      previewSelectionText = previewSel.text;
+      showSelectionPill(previewSel.rect);
+      return;
+    }
+
     if (!cmHost.hidden) {
       const sel = editor.getSelectionInfo();
       if (sel.hasSelection && sel.text.trim()) {
@@ -407,27 +432,23 @@ async function bootstrap(): Promise<void> {
       }
     }
 
-    const previewSel = getPreviewSelection();
-    if (previewSel) {
-      activeSelectionSource = 'preview';
-      previewSelectionText = previewSel.text;
-      showSelectionPill(previewSel.rect);
-      return;
-    }
-
     activeSelectionSource = null;
     previewSelectionText = '';
     hideSelectionPill();
   }
 
   /** 将当前选中的代码或文本片段引用到当前对话（⌘L） */
-  function attachSelectionToChat(): void {
+  function attachSelectionToChat(immediately = true): void {
     if (!currentFile || !bridge.canUpdateModelContext()) return;
     let contextText = '';
+    let label = currentFile.relPath;
+    let snippet = '';
 
-    if (activeSelectionSource === 'editor' || editor.getSelectionInfo().hasSelection) {
+    if (activeSelectionSource !== 'preview' && !cmHost.hidden) {
       const sel = editor.getSelectionInfo();
       if (sel.hasSelection && sel.text.trim()) {
+        label += ' · 第 ' + sel.startLine + '–' + sel.endLine + ' 行';
+        snippet = sel.text;
         contextText = `来自 Lite Editor 的选中片段：\`${currentFile.absPath}\`（第 ${sel.startLine}-${sel.endLine} 行）\n\`\`\`${getFileExtension(currentFile.relPath)}\n${sel.text}\n\`\`\``;
       }
     }
@@ -435,6 +456,7 @@ async function bootstrap(): Promise<void> {
     if (!contextText) {
       const text = previewSelectionText || getPreviewSelection()?.text || '';
       if (text) {
+        snippet = text;
         contextText = `来自 Lite Editor 的选中片段：\`${currentFile.absPath}\`\n\`\`\`markdown\n${text}\n\`\`\``;
       }
     }
@@ -445,15 +467,7 @@ async function bootstrap(): Promise<void> {
     }
 
     hideSelectionPill();
-    void bridge
-      .attachModelContext(contextText)
-      .then(() => {
-        attachedContextPill.hidden = false;
-        showToast('已引用选中片段到当前对话', 'success');
-      })
-      .catch((err) => {
-        showToast(err instanceof Error ? err.message : String(err), 'error');
-      });
+    references.add({ label, text: snippet, context: contextText }, immediately);
   }
 
   /** 将当前打开的文件路径附给当前对话（⌘⇧L） */
@@ -461,15 +475,7 @@ async function bootstrap(): Promise<void> {
     if (!currentFile || !bridge.canUpdateModelContext()) return;
     hideSelectionPill();
     const contextText = `当前在 Lite Editor 查看的文件：\`${currentFile.absPath}\``;
-    void bridge
-      .attachModelContext(contextText)
-      .then(() => {
-        attachedContextPill.hidden = false;
-        showToast('已将当前文件路径附给当前对话', 'success');
-      })
-      .catch((err) => {
-        showToast(err instanceof Error ? err.message : String(err), 'error');
-      });
+    references.add({ label: currentFile.relPath, text: currentFile.absPath, context: contextText }, true);
   }
 
   // 遵循 toolbar 规范：仅当原生 focusgroup 不受支持时启用方向键与漫游 tabindex 兜底
@@ -506,12 +512,13 @@ async function bootstrap(): Promise<void> {
   const editor = new CodeEditor(cmHost, {
     onChange: (value) => {
       if (!currentFile || !currentFile.editable) return;
+      editVersion++;
       currentFile.dirty = value !== currentFile.savedContent;
       syncEditorChrome();
       schedulePreviewRender();
     },
     onSave: () => {
-      void saveCurrentFile(false);
+      void saveCurrentFile();
     },
     onSelectionChange: () => {
       syncEditorChrome();
@@ -570,7 +577,7 @@ async function bootstrap(): Promise<void> {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       if (currentFile?.editable && currentFile.dirty) {
-        void saveCurrentFile(false);
+        void saveCurrentFile();
       }
       return;
     }
@@ -594,18 +601,22 @@ async function bootstrap(): Promise<void> {
     const choice = await runModal(modalUnsaved);
     if (choice === 'discard') return true;
     if (choice === 'save') {
-      return saveCurrentFile(false);
+      return saveCurrentFile();
     }
     return false;
   }
 
   /** 读取并展示单个文件 */
-  async function openFile(relPath: string, skipUnsavedPrompt = false): Promise<void> {
-    if (!currentRoot) return;
-    if (!skipUnsavedPrompt && currentFile?.relPath !== relPath) {
-      const ok = await ensureCanDiscardOrSave('切换文件前是否先保存？');
-      if (!ok) return;
+  async function openFile(relPath: string, skipUnsavedPrompt = false, reload = false): Promise<boolean> {
+    if (!currentRoot) return false;
+    const version = ++openVersion;
+    const root = currentRoot;
+    if (!reload && currentFile?.relPath === relPath) return true;
+    if (!skipUnsavedPrompt) {
+      const ok = await ensureCanDiscardOrSave(reload ? '重新加载前是否先保存？' : '切换文件前是否先保存？');
+      if (!ok || version !== openVersion) return false;
     }
+    const revision = editVersion;
     hideSelectionPill();
 
     try {
@@ -614,6 +625,8 @@ async function bootstrap(): Promise<void> {
         relPath,
       });
 
+      if (version !== openVersion || currentRoot !== root || revision !== editVersion) return false;
+      window.clearTimeout(previewTimer);
       externalBanner.hidden = true;
 
       if (res.tooLarge || res.isBinary) {
@@ -635,8 +648,9 @@ async function bootstrap(): Promise<void> {
         syncEditorChrome();
         syncMarkdownLayout();
         await sidebar.highlightFile(res.relPath);
+        if (version !== openVersion) return false;
         statusLeft.textContent = res.absPath;
-        return;
+        return true;
       }
 
       const langLabel = editor.setDocument(res.content, res.relPath);
@@ -655,9 +669,12 @@ async function bootstrap(): Promise<void> {
       syncEditorChrome();
       syncMarkdownLayout();
       await sidebar.highlightFile(res.relPath);
+      if (version !== openVersion) return false;
       statusLeft.textContent = res.absPath;
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error');
+      return false;
     }
   }
 
@@ -674,54 +691,77 @@ async function bootstrap(): Promise<void> {
     syncMarkdownLayout();
   }
 
-  /** 保存当前打开的文件（内置 SHA-256 冲突检测） */
-  async function saveCurrentFile(force: boolean): Promise<boolean> {
-    if (!currentFile || !currentFile.editable) return false;
+  // 同文件的保存串行执行；重复快捷键复用在途请求，新输入保留未保存标记。
+  let saving: { file: OpenFileState; content: string; done: Promise<boolean> } | undefined;
+  async function saveCurrentFile(): Promise<boolean> {
+    const file = currentFile;
+    if (!file?.editable) return false;
     const content = editor.getValue();
-
+    const pending = saving;
+    if (pending?.file === file) {
+      const clean = await pending.done;
+      if (currentFile !== file || pending.content === content || clean) return clean && currentFile === file;
+      if (file.savedContent !== pending.content) return false;
+      return saveCurrentFile();
+    }
+    const done = writeSnapshot(file, content);
+    saving = { file, content, done };
     try {
-      const res = await bridge.callTool<FileWriteResult>('app_write_file', {
-        rootPath: currentRoot,
-        relPath: currentFile.relPath,
-        content,
-        expectedHash: currentFile.baseHash || undefined,
-        force,
-      });
+      return await done;
+    } finally {
+      if (saving?.done === done) saving = undefined;
+    }
+  }
 
-      if (res.conflict) {
-        modalConflict.returnValue = '';
+  /** 覆盖前再次核对刚刚查看的磁盘版本；如果磁盘又变了，重新展示冲突。 */
+  async function writeSnapshot(file: OpenFileState, content: string): Promise<boolean> {
+    const root = currentRoot;
+    const path = file.relPath;
+    let expectedHash = file.baseHash;
+    try {
+      while (currentFile === file && root === currentRoot && path === file.relPath) {
+        const res = await bridge.callTool<FileWriteResult>('app_write_file', {
+          rootPath: root, relPath: path, content, expectedHash,
+        });
+        if (currentFile !== file || currentRoot !== root || file.relPath !== path) return false;
+        if (!res.conflict) {
+          if (!res.saved) return false;
+          file.savedContent = content;
+          file.baseHash = res.hash ?? '';
+          file.baseMtimeMs = res.mtimeMs ?? Date.now();
+          file.dirty = editor.getValue() !== content;
+          externalBanner.hidden = true;
+          syncEditorChrome();
+          showToast(file.dirty ? '已保存提交时的版本，后续输入仍待保存' : '已保存 ' + path, 'success');
+          return !file.dirty;
+        }
+        const details = el<HTMLDetailsElement>('conflict-details');
+        details.open = false;
+        const changes = el('conflict-changes');
+        changes.replaceChildren();
+        details.ontoggle = () => {
+          if (details.open && !changes.childElementCount) {
+            renderConflict(changes, file.savedContent, editor.getValue(), res.diskContent);
+          }
+        };
         const action = await runModal(modalConflict);
+        if (currentFile !== file || root !== currentRoot || path !== file.relPath) return false;
         if (action === 'reload') {
           if (res.diskContent !== undefined) {
-            applyDiskReload(
-              res.diskContent,
-              res.diskHash ?? '',
-              res.diskMtimeMs ?? Date.now(),
-            );
-            showToast('已重新加载磁盘最新版本', 'success');
+            applyDiskReload(res.diskContent, res.diskHash ?? '', res.diskMtimeMs ?? Date.now());
           } else {
-            await openFile(currentFile.relPath, true);
+            await openFile(path, true, true);
           }
           return false;
         }
-        if (action === 'overwrite') {
-          return saveCurrentFile(true);
-        }
-        return false;
+        if (action !== 'overwrite' || !res.diskHash) return false;
+        expectedHash = res.diskHash;
+        content = editor.getValue();
       }
-
-      currentFile.savedContent = content;
-      currentFile.baseHash = res.hash ?? '';
-      currentFile.baseMtimeMs = res.mtimeMs ?? Date.now();
-      currentFile.dirty = false;
-      externalBanner.hidden = true;
-      syncEditorChrome();
-      showToast(`已保存 ${currentFile.relPath}`, 'success');
-      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error');
-      return false;
     }
+    return false;
   }
 
   /** 窗口获焦时轻量检查当前文件是否被外部 Agent 修改 */
@@ -730,12 +770,15 @@ async function bootstrap(): Promise<void> {
     const now = Date.now();
     if (now - lastStatCheckAt < 1500) return;
     lastStatCheckAt = now;
+    const file = currentFile;
+    const base = file.baseHash;
 
     try {
       const st = await bridge.callTool<FileStatResult>('app_stat_file', {
         rootPath: currentRoot,
         relPath: currentFile.relPath,
       });
+      if (file !== currentFile || base !== file.baseHash) return;
       if (!st.exists) {
         externalBannerText.textContent = '磁盘上的该文件已被外部删除或移动，按 ⌘S 可重新写入。';
         externalBanner.hidden = false;
@@ -879,6 +922,10 @@ async function bootstrap(): Promise<void> {
   /** 应用工作区初始化或切换结果 */
   async function applyWorkspaceState(ws: OpenWorkspaceResult): Promise<void> {
     hideSelectionPill();
+    if (currentRoot && currentRoot !== ws.rootPath) references.clear();
+    openVersion++;
+    history.length = 0;
+    btnBack.hidden = true;
     currentRoot = ws.rootPath;
     activeWorkspaces = ws.activeWorkspaces ?? activeWorkspaces;
     recentRoots = ws.recentRoots;
@@ -951,15 +998,27 @@ async function bootstrap(): Promise<void> {
       return res.entries;
     },
     onSearchFiles: async (query) => {
-      const res = await bridge.callTool<{ hits: SearchHit[] }>('app_search_files', {
+      const res = await bridge.callTool<SearchResults>('app_search_files', {
         rootPath: currentRoot,
         query,
+        mode: searchMode.value,
         showIgnored,
       });
-      return res.hits;
+      return res;
     },
-    onOpenFile: (relPath) => {
-      void openFile(relPath);
+    onOpenFile: async (relPath, line) => {
+      if (!await openFile(relPath)) return;
+      // 窄侧栏覆盖编辑器，打开结果后收起目录树以显示目标行。
+      if (window.matchMedia('(max-width: 640px)').matches) {
+        workspaceEl.classList.add('sidebar-collapsed');
+        btnToggleSidebar.setAttribute('aria-expanded', 'false');
+      }
+      if (!currentFile?.editable || !line) return;
+      if (currentFile.isMarkdown && mdViewMode === 'preview') {
+        mdViewMode = 'split';
+        syncMarkdownLayout();
+      }
+      editor.jumpToLine(line);
     },
     onCreateItem: async (kind, parentRelPath) => {
       if (!currentRoot) return;
@@ -1008,6 +1067,7 @@ async function bootstrap(): Promise<void> {
         });
         if (currentFile?.relPath === relPath) {
           currentFile.relPath = res.relPath;
+          currentFile.absPath = currentRoot.replace(/\/$/, '') + '/' + res.relPath;
           currentFile.isMarkdown = isMarkdownPath(res.relPath);
           syncEditorChrome();
           syncMarkdownLayout();
@@ -1123,12 +1183,12 @@ async function bootstrap(): Promise<void> {
   });
 
   btnSave.addEventListener('click', () => {
-    void saveCurrentFile(false);
+    void saveCurrentFile();
   });
 
   btnBannerReload.addEventListener('click', () => {
     if (!currentFile) return;
-    void openFile(currentFile.relPath, false);
+    void openFile(currentFile.relPath, false, true);
   });
 
   btnBannerDismiss.addEventListener('click', () => {
@@ -1147,16 +1207,49 @@ async function bootstrap(): Promise<void> {
     attachCurrentFileToChat();
   });
 
-  btnClearContext.addEventListener('click', () => {
-    if (!bridge.canUpdateModelContext()) return;
-    void bridge
-      .clearModelContext()
-      .then(() => {
-        attachedContextPill.hidden = true;
-        showToast('已清除附加的对话上下文', 'info');
-      })
-      .catch(() => undefined);
-  });
+  el('btn-stage-quote').onclick = () => attachSelectionToChat(false);
+  searchMode.onchange = () => {
+    const hint = searchMode.value === 'content' ? '搜索文件内容' : '过滤文件名或路径';
+    searchInput.placeholder = hint;
+    searchInput.setAttribute('aria-label', hint);
+    searchInput.dispatchEvent(new Event('input'));
+    searchInput.focus();
+  };
+
+  /** 返回记录按项目保存，只有成功跳转才入栈，取消保存提示会留在原地。 */
+  async function followDocumentLink(href: string): Promise<void> {
+    if (!currentFile) return;
+    const origin = { path: currentFile.relPath, mode: mdViewMode,
+      previewTop: previewHost.scrollTop, ...editor.getReadingPosition() };
+    try {
+      const target = resolveDocumentLink(origin.path, href);
+      if (!await openFile(target.path)) return;
+      const heading = Array.from(previewHost.querySelectorAll<HTMLElement>('[data-anchor]'))
+        .find(node => node.dataset.anchor === target.anchor);
+      if (target.anchor && !previewHost.hidden && heading) {
+        heading.scrollIntoView({ block: 'start' });
+      } else if (target.anchor) {
+        showToast('没有找到标题：' + target.anchor, 'info');
+        if (origin.path === target.path) return;
+      } else {
+        previewHost.scrollTop = 0;
+      }
+      history.push(origin);
+      btnBack.hidden = false;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+  btnBack.onclick = async () => {
+    const previous = history.at(-1);
+    if (!previous || !await openFile(previous.path)) return;
+    history.pop();
+    btnBack.hidden = !history.length;
+    mdViewMode = previous.mode;
+    syncMarkdownLayout();
+    editor.restoreReadingPosition(previous);
+    previewHost.scrollTop = previous.previewTop;
+  };
 
   // 连接 Antigravity MCP Apps 宿主
   await bridge.connect((ws) => {

@@ -140,6 +140,7 @@
               aria-label="按文件名过滤搜索"
               autocomplete="off"
             />
+            <select id="search-mode" aria-label="搜索范围"><option value="path">路径</option><option value="content">内容</option></select>
           </div>
 
           <div id="tree-container" class="tree-container" tabindex="0"></div>
@@ -157,6 +158,7 @@
         <main class="editor-pane">
           <div class="editor-toolbar">
             <div class="file-meta">
+              <button id="btn-nav-back" type="button" class="btn btn-secondary" title="返回阅读位置" hidden>← 返回</button>
               <span id="file-icon" class="file-icon-slot" hidden></span>
               <span id="file-title" class="file-title">未打开文件</span>
               <span
@@ -196,7 +198,7 @@
 
               <!-- 仅在真正附带了上下文后才出现的轻量状态胶囊 -->
               <div id="attached-context-pill" class="attached-context-pill" hidden>
-                <span>已附上下文</span>
+                <button id="btn-context-list" class="seg-btn" type="button" aria-haspopup="dialog">引用列表</button>
                 <button
                   id="btn-clear-context"
                   class="attached-clear-btn"
@@ -313,14 +315,25 @@
       </form>
     </dialog>
 
+    <!-- 可逐条检查、移除并附加暂存的文件路径和选区。 -->
+    <dialog id="context-dialog" aria-labelledby="context-title">
+      <h2 id="context-title" class="dialog-title">对话引用</h2>
+      <div id="context-items"></div>
+      <form method="dialog" class="dialog-actions">
+        <button type="submit" class="btn btn-secondary">关闭</button>
+        <button id="context-apply" type="button" class="btn btn-primary">一起附给对话</button>
+      </form>
+    </dialog>
+
     <!-- 弹窗 4：外部修改冲突解决弹窗 -->
     <dialog id="modal-conflict" aria-labelledby="modal-conflict-title">
       <h1 id="modal-conflict-title" class="dialog-title">保存冲突提醒</h1>
       <p id="modal-conflict-desc" class="dialog-desc">
         磁盘上的文件在你打开之后已被外部（例如 AI Agent）修改。直接保存会覆盖对方的改动，请选择处理方式：
       </p>
+      <details id="conflict-details"><summary>查看差异</summary><div id="conflict-changes"></div></details>
       <form method="dialog" class="dialog-actions">
-        <button class="btn btn-secondary" type="submit" value="cancel" autofocus>取消</button>
+        <button class="btn btn-secondary" type="submit" value="cancel" autofocus>继续编辑</button>
         <button class="btn btn-danger" type="submit" value="overwrite">仍然覆盖磁盘</button>
         <button class="btn btn-primary" type="submit" value="reload">一键重新加载</button>
       </form>
@@ -335,13 +348,14 @@
       focusgroup="toolbar wrap"
       aria-label="选区快捷操作"
     >
+      <button id="btn-stage-quote" class="pill-btn" type="button">暂存引用</button>
       <button id="btn-float-quote" class="pill-btn" type="button">
         <span>引用到对话</span>
         <kbd class="pill-kbd">⌘L</kbd>
       </button>
       <span class="pill-sep" role="separator" aria-orientation="vertical"></span>
       <button id="btn-float-file" class="pill-btn" type="button">
-        <span>附整个文件</span>
+        <span>附文件路径</span>
         <kbd class="pill-kbd">⌘⇧L</kbd>
       </button>
     </div>

@@ -40,6 +40,14 @@ export interface SearchHit {
   relPath: string;
   /** 是否为目录 */
   isDir: boolean;
+  line?: number;
+  excerpt?: string;
+}
+
+/** 内容搜索结果带有命中行及附近的文本摘要。 */
+export interface SearchResults {
+  hits: SearchHit[];
+  truncated: boolean;
 }
 
 /** 读取文件返回结果 */

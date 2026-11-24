@@ -231,6 +231,7 @@ const ListDirSchema = z.object({
 const SearchFilesSchema = z.object({
   rootPath: z.string().min(1),
   query: z.string(),
+  mode: z.enum(['path', 'content']).default('path'),
   showIgnored: z.boolean().optional().default(false),
 });
 const ReadFileSchema = z.object({
@@ -345,13 +346,14 @@ const TOOLS = [
   },
   {
     name: 'app_search_files',
-    title: '搜索文件名',
-    description: '按文件名或路径关键字快速过滤项目文件（仅 UI 内部调用）',
+    title: '搜索项目文件',
+    description: '按路径或文本内容搜索项目文件（仅 UI 内部调用）',
     inputSchema: {
       type: 'object',
       properties: {
         rootPath: { type: 'string' },
         query: { type: 'string' },
+        mode: { type: 'string', enum: ['path', 'content'] },
         showIgnored: { type: 'boolean' },
       },
       required: ['rootPath', 'query'],
@@ -584,8 +586,8 @@ async function main() {
 
         case 'app_search_files': {
           const args = SearchFilesSchema.parse(rawArgs);
-          const hits = await searchFiles(args.rootPath, args.query, args.showIgnored);
-          return appJsonResult({ query: args.query, hits });
+          const result = await searchFiles(args.rootPath, args.query, args.showIgnored, args.mode);
+          return appJsonResult({ query: args.query, ...result });
         }
 
         case 'app_read_file': {

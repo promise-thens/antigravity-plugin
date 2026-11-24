@@ -1,4 +1,4 @@
-import type { SearchHit, TreeEntry } from '../shared/protocol.js';
+import type { SearchHit, SearchResults, TreeEntry } from '../shared/protocol.js';
 import {
   createActionIcon,
   createChevronIcon,
@@ -9,8 +9,8 @@ import {
 /** 文件树操作回调接口 */
 export interface SidebarCallbacks {
   onListDir: (relPath: string) => Promise<TreeEntry[]>;
-  onSearchFiles: (query: string) => Promise<SearchHit[]>;
-  onOpenFile: (relPath: string) => void;
+  onSearchFiles: (query: string) => Promise<SearchResults>;
+  onOpenFile: (relPath: string, line?: number) => void;
   onCreateItem: (kind: 'file' | 'dir', parentRelPath: string) => void;
   onRenameItem: (relPath: string, isDir: boolean) => void;
   onDeleteItem: (relPath: string, isDir: boolean) => void;
@@ -26,6 +26,8 @@ export class SidebarTree {
   private activeRelPath = '';
   private searchQuery = '';
   private searchHits: SearchHit[] = [];
+  private searchNotice = '';
+  private searchVersion = 0;
   private searchTimer: number | undefined;
 
   constructor(
@@ -33,7 +35,17 @@ export class SidebarTree {
     private readonly searchInput: HTMLInputElement,
     private readonly callbacks: SidebarCallbacks,
   ) {
+    this.searchInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.isComposing) {
+        this.container.querySelector<HTMLElement>('.tree-row')?.click();
+      }
+    });
     this.searchInput.addEventListener('input', () => {
+      this.searchVersion++;
+      this.searchQuery = this.searchInput.value.trim();
+      this.searchHits = [];
+      this.searchNotice = '搜索中…';
+      this.render();
       if (this.searchTimer !== undefined) {
         window.clearTimeout(this.searchTimer);
       }
@@ -45,6 +57,8 @@ export class SidebarTree {
 
   /** 切换项目根目录时重置目录缓存与展开状态 */
   async resetAndLoadRoot(): Promise<void> {
+    this.searchVersion++;
+    window.clearTimeout(this.searchTimer);
     this.expandedDirs.clear();
     this.dirCache.clear();
     this.searchQuery = '';
@@ -112,7 +126,17 @@ export class SidebarTree {
       this.render();
       return;
     }
-    this.searchHits = await this.callbacks.onSearchFiles(this.searchQuery);
+    const version = ++this.searchVersion;
+    try {
+      const result = await this.callbacks.onSearchFiles(this.searchQuery);
+      if (version !== this.searchVersion) return;
+      this.searchHits = result.hits;
+      this.searchNotice = result.truncated ? '已达扫描上限，仅展示部分结果' : '';
+    } catch (err) {
+      if (version !== this.searchVersion) return;
+      this.searchHits = [];
+      this.searchNotice = err instanceof Error ? err.message : '搜索失败';
+    }
     this.render();
   }
 
@@ -133,8 +157,9 @@ export class SidebarTree {
     this.container.textContent = '';
 
     if (this.searchQuery) {
+      if (this.searchNotice) this.renderEmpty(this.searchNotice);
       if (this.searchHits.length === 0) {
-        this.renderEmpty('未找到匹配的文件或目录');
+        if (!this.searchNotice) this.renderEmpty('没有匹配结果');
         return;
       }
       const frag = document.createDocumentFragment();
@@ -244,8 +269,15 @@ export class SidebarTree {
     subpath.className = 'tree-subpath';
     subpath.textContent = parent;
 
-    const actions = this.createActionButtons(hit.relPath, hit.isDir);
-    row.append(icon, label, subpath, actions);
+    if (hit.line !== undefined) {
+      row.classList.add('content-hit');
+      label.textContent = hit.relPath + ':' + hit.line;
+      subpath.textContent = hit.excerpt ?? '';
+      row.title = label.textContent + '\n' + subpath.textContent;
+      row.append(icon, label, subpath);
+    } else {
+      row.append(icon, label, subpath, this.createActionButtons(hit.relPath, hit.isDir));
+    }
 
     const handleActivate = async () => {
       if (hit.isDir) {
@@ -255,7 +287,7 @@ export class SidebarTree {
         await this.loadDir(hit.relPath).catch(() => undefined);
         this.render();
       } else {
-        this.callbacks.onOpenFile(hit.relPath);
+        this.callbacks.onOpenFile(hit.relPath, hit.line);
       }
     };
 

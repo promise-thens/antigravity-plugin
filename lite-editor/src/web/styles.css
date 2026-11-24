@@ -1326,3 +1326,19 @@ dialog::backdrop {
     border-bottom: 1px solid var(--bd-subtle);
   }
 }
+
+/* 路径和全文搜索共用输入框，命中行在窄侧栏下独占一行。 */
+.sidebar-search-wrap { display: flex; gap: 4px; }
+.sidebar-search-wrap .search-input { flex: 1; min-width: 0; }
+#search-mode { color: var(--fg-primary); background: var(--bg-editor); border: 1px solid var(--bd-primary); border-radius: 5px; }
+.content-hit { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+.content-hit .tree-subpath { grid-column: 2; text-align: left; margin: 0; }
+#conflict-details summary { cursor: pointer; }
+#conflict-changes, #context-items { max-height: 48vh; overflow: auto; }
+#conflict-changes pre, #context-items pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--font-mono); margin: 4px 0 12px; }
+#conflict-changes h3 { font-size: 13px; }
+.diff-added { background: color-mix(in srgb, #26a269 20%, transparent); }
+.diff-removed { background: color-mix(in srgb, #db5858 20%, transparent); }
+#context-items article { border-bottom: 1px solid var(--bd-subtle); padding: 8px 0; overflow-wrap: anywhere; }
+#context-items button { float: right; }
+.dialog-actions { flex-wrap: wrap; }

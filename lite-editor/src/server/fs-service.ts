@@ -7,6 +7,7 @@ import type {
   FileStatResult,
   FileWriteResult,
   SearchHit,
+  SearchResults,
   TreeEntry,
 } from '../shared/protocol.js';
 
@@ -181,23 +182,28 @@ export async function listDir(
   return entries;
 }
 
-/** 在项目内按文件名/相对路径做受限广度优先搜索，避免大仓库卡顿 */
+/** 在项目内按路径或文本内容做受限广度优先搜索，默认保留路径搜索行为。 */
 export async function searchFiles(
   rootPath: string,
   query: string,
   showIgnored = false,
-): Promise<SearchHit[]> {
+  mode: 'path' | 'content' = 'path',
+): Promise<SearchResults> {
   const needle = query.trim().toLowerCase();
-  if (!needle) return [];
+  if (!needle) return { hits: [], truncated: false };
 
   const realRoot = await resolveRootDir(rootPath);
   const hits: SearchHit[] = [];
   const queue: Array<{ dir: string; depth: number }> = [{ dir: realRoot, depth: 0 }];
   let visited = 0;
+  let bytesScanned = 0;
+  let truncated = false;
+  // 每次查询限制扫描量，避免在大型项目里长期占用磁盘。
+  const byteBudget = 64 * 1024 * 1024;
+  const deadline = Date.now() + 5000;
 
   while (queue.length > 0 && hits.length < SEARCH_MAX_HITS && visited < SEARCH_MAX_VISITED) {
     const current = queue.shift()!;
-    if (current.depth > SEARCH_MAX_DEPTH) continue;
 
     let dirents;
     try {
@@ -207,6 +213,7 @@ export async function searchFiles(
     }
 
     for (const dirent of dirents) {
+      if (mode === 'content' && Date.now() >= deadline) return { hits, truncated: true };
       if (visited >= SEARCH_MAX_VISITED || hits.length >= SEARCH_MAX_HITS) break;
       if (!showIgnored && DEFAULT_IGNORED_NAMES.has(dirent.name)) continue;
 
@@ -215,6 +222,8 @@ export async function searchFiles(
       let isDir = dirent.isDirectory();
 
       if (dirent.isSymbolicLink()) {
+        // 全文搜索跳过链接，防止循环目录重复扫描和重复命中。
+        if (mode === 'content') continue;
         try {
           const linkReal = await fs.realpath(fullPath);
           if (!isInsideRoot(realRoot, linkReal)) continue;
@@ -226,12 +235,34 @@ export async function searchFiles(
       }
 
       const rel = toPosixRel(path.relative(realRoot, fullPath));
-      if (rel.toLowerCase().includes(needle)) {
+      if (mode === 'content' && dirent.isFile()) {
+        try {
+          const size = (await fs.stat(fullPath)).size;
+          if (size > MAX_FILE_BYTES) continue;
+          if (bytesScanned + size > byteBudget) return { hits, truncated: true };
+          bytesScanned += size;
+          const file = await readFileSafe(realRoot, rel);
+          if (file.isBinary || file.tooLarge) continue;
+          const lines = file.content.split(/\r\n|[\n\r]/);
+          for (const [index, line] of lines.entries()) {
+            const at = line.toLowerCase().indexOf(needle);
+            if (at < 0) continue;
+            const start = Math.max(0, at - 32);
+            hits.push({ name: dirent.name, relPath: rel, isDir: false, line: index + 1,
+              excerpt: (start ? '…' : '') + line.slice(start, start + 180) });
+            if (hits.length >= SEARCH_MAX_HITS) break;
+          }
+        } catch {
+          // 单个文件无权限或在搜索时被移走，不影响其他结果。
+        }
+      } else if (mode === 'path' && rel.toLowerCase().includes(needle)) {
         hits.push({ name: dirent.name, relPath: rel, isDir });
       }
 
       if (isDir && current.depth + 1 <= SEARCH_MAX_DEPTH) {
         queue.push({ dir: fullPath, depth: current.depth + 1 });
+      } else if (isDir) {
+        truncated = true;
       }
     }
   }
@@ -245,7 +276,7 @@ export async function searchFiles(
     return a.relPath.localeCompare(b.relPath, undefined, { sensitivity: 'base' });
   });
 
-  return hits;
+  return { hits, truncated: truncated || visited >= SEARCH_MAX_VISITED || hits.length >= SEARCH_MAX_HITS };
 }
 
 /** 读取文件内容并计算 SHA-256 摘要，用于后续外部修改冲突检测 */

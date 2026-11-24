@@ -184,6 +184,24 @@ async function main() {
     const hits = searchRes.structuredContent.hits;
     assert.equal(hits[0]?.relPath, 'README.md');
 
+    // 全文搜索应给出一基行号，过滤二进制、超大文件、忽略目录与链接。
+    const needle = '测试搜索命中';
+    const searchDir = path.join(realWorkspace, '搜索用例');
+    await fs.mkdir(searchDir);
+    await fs.writeFile(path.join(searchDir, 'demo.txt'), '第一行\r\n' + needle + '\r\n再次' + needle);
+    await fs.writeFile(path.join(searchDir, 'binary'), '\0' + needle);
+    await fs.writeFile(path.join(searchDir, 'large'), needle + ' '.repeat(2 * 1024 * 1024));
+    await fs.writeFile(path.join(realWorkspace, 'node_modules', 'hidden.txt'), needle);
+    await fs.symlink(realWorkspaceB, path.join(searchDir, 'outside'));
+    await fs.writeFile(path.join(realWorkspaceB, 'outside.txt'), needle);
+    const contentHits = await client.callTool({
+      name: 'app_search_files', arguments: { rootPath: realWorkspace, query: needle, mode: 'content' },
+    });
+    assert.deepEqual(contentHits.structuredContent.hits.map(hit => [hit.relPath, hit.line, hit.excerpt]), [
+      ['搜索用例/demo.txt', 2, needle], ['搜索用例/demo.txt', 3, '再次' + needle],
+    ]);
+    assert.equal(contentHits.structuredContent.truncated, false);
+
     // 5. 测试 CRUD、读取、stat 监测、保存以及外部修改冲突检测
     await client.callTool({
       name: 'app_fs_mutate',

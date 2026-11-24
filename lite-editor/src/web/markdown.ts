@@ -1,4 +1,5 @@
 import DOMPurify from 'dompurify';
+import GithubSlugger from 'github-slugger';
 import { marked } from 'marked';
 
 /** 允许的 GFM Markdown 安全标签与属性白名单（原生 Sanitizer API 与 DOMPurify 共用） */
@@ -89,6 +90,7 @@ export function renderMarkdownPreview(
   handlers: {
     onToggleTask: (taskIndex: number, checked: boolean) => void;
     onOpenLink: (url: string) => void;
+    onProjectLink: (href: string) => void;
   },
 ): void {
   const rawHtml = marked.parse(source, {
@@ -108,17 +110,45 @@ export function renderMarkdownPreview(
     });
   });
 
-  // 拦截链接点击，仅放行 http/https 外链交由宿主安全打开
-  const links = container.querySelectorAll<HTMLAnchorElement>('a[href]');
-  links.forEach((anchor) => {
-    const href = anchor.getAttribute('href') || '';
-    if (!/^https?:\/\//i.test(href)) {
+  // 清洗后生成稳定的标题锚点，重复标题使用 GitHub 风格的序号。
+  const slugger = new GithubSlugger();
+  for (const heading of container.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')) {
+    heading.dataset.anchor = slugger.slug(heading.textContent ?? '');
+  }
+  for (const anchor of container.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+    const href = (anchor.getAttribute('href') || '').trim();
+    const external = /^https?:\/\//i.test(href);
+    if (!external && (!href || /^(?:[a-z][a-z\d+.-]*:|[\\/])/i.test(href))) {
       anchor.removeAttribute('href');
-      return;
+      continue;
     }
-    anchor.addEventListener('click', (e) => {
-      e.preventDefault();
-      handlers.onOpenLink(href);
+    anchor.addEventListener('click', event => {
+      event.preventDefault();
+      if (external) handlers.onOpenLink(href);
+      else handlers.onProjectLink(href);
     });
-  });
+  }
+}
+
+/** 以当前文档所在目录为起点解析链接，只允许项目内相对路径和标题锚点。 */
+export function resolveDocumentLink(current: string, href: string): { path: string; anchor: string } {
+  const hash = href.indexOf('#');
+  const rawPath = (hash < 0 ? href : href.slice(0, hash)).split('?')[0];
+  const anchor = hash < 0 ? '' : decodeURIComponent(href.slice(hash + 1));
+  if (!rawPath) return { path: current, anchor };
+  const path = decodeURIComponent(rawPath);
+  if (/^(?:[a-z][a-z\d+.-]*:|\/)/i.test(path) || /[\\\u0000-\u001f]/.test(path)) {
+    throw new Error('仅支持项目内的相对路径');
+  }
+  const parts = current.split('/').slice(0, -1);
+  for (const part of path.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (!parts.length) throw new Error('链接指向了项目目录之外');
+      parts.pop();
+    } else {
+      parts.push(part);
+    }
+  }
+  return { path: parts.join('/'), anchor };
 }
