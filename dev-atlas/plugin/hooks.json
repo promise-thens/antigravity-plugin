@@ -1,0 +1,18 @@
+{
+  "dev-atlas-workspace-tracker": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./bin/track-workspace.sh",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./bin/track-workspace.sh",
+        "timeout": 5
+      }
+    ]
+  }
+}

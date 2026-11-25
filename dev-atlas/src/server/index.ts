@@ -1,0 +1,1654 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
+import type {
+  CodeBrowseMode,
+  DevAtlasTab,
+  GraphPayload,
+  OpenWorkspaceResult,
+} from '../shared/protocol.js';
+import { EngineService } from './engine-service.js';
+import { FlowStore } from './flow-store.js';
+import {
+  copyEntryPath,
+  listDir,
+  mutateFs,
+  readFileSafe,
+  revealFile,
+  resolveRootDir,
+  resolveSafePath,
+  searchFiles,
+  statFileSafe,
+  writeFileSafe,
+} from './fs-service.js';
+import { readCodeSnippet } from './snippet-service.js';
+import { StateStore } from './state-store.js';
+
+const APP_URI = 'ui://dev-atlas/app.html';
+const APP_MIME_TYPE = 'text/html;profile=mcp-app';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/** 解析 CLI 参数中的 `--data-dir=...` 或环境变量，回退至 dev-atlas 默认数据目录 */
+function resolveDataDir(argv: string[]): string {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg.startsWith('--data-dir=')) {
+      const value = arg.slice('--data-dir='.length).trim();
+      if (value) return value;
+    } else if (arg === '--data-dir' && argv[i + 1]) {
+      return argv[i + 1].trim();
+    }
+  }
+  if (process.env.PLUGIN_DATA?.trim()) {
+    return process.env.PLUGIN_DATA.trim();
+  }
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin-data', 'dev-atlas');
+}
+
+/** 确定前端单文件 HTML 路径，支持 DEV_ATLAS_HTML 环境变量热加载 */
+function resolveHtmlPath(): string {
+  const custom = process.env.DEV_ATLAS_HTML?.trim();
+  if (custom) return path.resolve(custom);
+  return path.resolve(__dirname, 'app.html');
+}
+
+/** 从候选列表中挑选第一个真实存在且不属于插件自身目录的根目录 */
+async function pickFallbackRoot(store: StateStore, candidates: string[]): Promise<string> {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const resolved = await resolveRootDir(candidate);
+      if (store.isExcludedRoot(resolved)) continue;
+      return resolved;
+    } catch {
+      continue;
+    }
+  }
+  return os.homedir();
+}
+
+/** 从 MCP CallToolRequest._meta 中提取 Antigravity 对话 ID */
+function extractConversationId(meta: Record<string, unknown> | undefined): string {
+  if (!meta) return '';
+  const direct = meta['antigravity.google/conversation_id'];
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const root = meta['antigravity.google/root_conversation_id'];
+  if (typeof root === 'string' && root.trim()) return root.trim();
+  return '';
+}
+
+/**
+ * 发现当前活跃的 Antigravity 项目工作区列表：
+ * 1. 若请求携带 conversationId 且钩子记录了对应工作区，优先返回该对话所属项目；
+ * 2. 若宿主客户端支持 MCP `roots/list`，读取实时工作区根目录；
+ * 3. 叠加生命周期钩子写入的最近与已知工作区；
+ * 4. 自动剔除插件自身安装目录。
+ */
+async function discoverActiveWorkspaces(
+  server: Server,
+  store: StateStore,
+  conversationId = '',
+): Promise<string[]> {
+  const candidates: string[] = [];
+  const snapshot = await store.loadActiveWorkspace();
+
+  if (conversationId && snapshot?.byConversation?.[conversationId]) {
+    candidates.push(snapshot.byConversation[conversationId]);
+  }
+
+  if (server.getClientCapabilities()?.roots) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        server.listRoots(),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 1500);
+        }),
+      ]);
+      if (result && Array.isArray(result.roots)) {
+        for (const root of result.roots) {
+          if (typeof root.uri === 'string' && root.uri.startsWith('file://')) {
+            try {
+              candidates.push(fileURLToPath(root.uri));
+            } catch {
+              continue;
+            }
+          }
+        }
+      }
+    } catch {
+      // 宿主暂未响应 roots/list 时静默回退到 hook 快照
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  if (snapshot) {
+    if (snapshot.workspacePath) candidates.push(snapshot.workspacePath);
+    for (const item of snapshot.workspacePaths) {
+      candidates.push(item);
+    }
+    for (const item of snapshot.knownWorkspaces) {
+      candidates.push(item);
+    }
+  }
+
+  const uniqueValid: string[] = [];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const resolved = await resolveRootDir(raw);
+      if (store.isExcludedRoot(resolved)) continue;
+      if (!uniqueValid.includes(resolved)) {
+        uniqueValid.push(resolved);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return uniqueValid;
+}
+
+/** 为模型入参或入口点击规范化 rootPath、活跃工作区列表与可选 filePath */
+async function resolveOpenTarget(
+  server: Server,
+  store: StateStore,
+  rawRoot?: string,
+  rawFile?: string,
+  conversationId = '',
+): Promise<{ rootPath: string; filePath?: string; activeWorkspaces: string[] }> {
+  const [state, activeWorkspaces] = await Promise.all([
+    store.load(),
+    discoverActiveWorkspaces(server, store, conversationId),
+  ]);
+
+  let targetRoot = rawRoot?.trim() || '';
+  let targetFile = rawFile?.trim() || '';
+
+  if (!targetRoot && targetFile && path.isAbsolute(targetFile)) {
+    const absFile = path.resolve(targetFile);
+    const knownRoots = [...activeWorkspaces, state.lastRoot, ...state.recentRoots].filter(Boolean);
+    for (const candidate of knownRoots) {
+      try {
+        const realCandidate = await resolveRootDir(candidate);
+        if (store.isExcludedRoot(realCandidate)) continue;
+        const rel = path.relative(realCandidate, absFile);
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+          targetRoot = realCandidate;
+          targetFile = rel.split(path.sep).join('/');
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (!targetRoot) {
+      targetRoot = path.dirname(absFile);
+      targetFile = path.basename(absFile);
+    }
+  }
+
+  const rootPath = targetRoot
+    ? await resolveRootDir(targetRoot)
+    : await pickFallbackRoot(store, [
+        ...activeWorkspaces,
+        state.lastRoot,
+        ...state.recentRoots,
+        process.cwd(),
+        os.homedir(),
+      ]);
+
+  if (!targetFile) {
+    return { rootPath, activeWorkspaces };
+  }
+
+  const maybeRel = path.isAbsolute(targetFile)
+    ? path.relative(rootPath, path.resolve(targetFile))
+    : targetFile;
+  const safe = await resolveSafePath(rootPath, maybeRel);
+  return { rootPath: safe.realRoot, filePath: safe.relPath || undefined, activeWorkspaces };
+}
+
+// ============================================================================
+// Zod 工具入参校验定义
+// ============================================================================
+
+const OpenSchema = z.object({
+  rootPath: z.string().optional(),
+  filePath: z.string().optional(),
+  tab: z.enum(['editor', 'code', 'business']).optional(),
+  mode: z.enum(['processes', 'routes', 'symbols']).optional(),
+  target: z.string().optional(),
+});
+const EmptySchema = z.object({});
+const SetRootSchema = z.object({ rootPath: z.string().min(1) });
+const UpdatePrefsSchema = z.object({
+  mdViewMode: z.enum(['edit', 'split', 'preview']).optional(),
+  showIgnored: z.boolean().optional(),
+});
+const ListDirSchema = z.object({
+  rootPath: z.string().min(1),
+  relPath: z.string().optional().default(''),
+  showIgnored: z.boolean().optional().default(false),
+});
+const SearchFilesSchema = z.object({
+  rootPath: z.string().min(1),
+  query: z.string(),
+  mode: z.enum(['path', 'content']).default('path'),
+  showIgnored: z.boolean().optional().default(false),
+});
+const ReadFileSchema = z.object({
+  rootPath: z.string().min(1),
+  relPath: z.string().min(1),
+});
+const CopyPathSchema = ReadFileSchema.extend({ format: z.enum(['relative', 'absolute']) });
+const StatFileSchema = z.object({
+  rootPath: z.string().min(1),
+  relPath: z.string().min(1),
+});
+const WriteFileSchema = z.object({
+  rootPath: z.string().min(1),
+  relPath: z.string().min(1),
+  content: z.string(),
+  expectedHash: z.string().optional(),
+  force: z.boolean().optional().default(false),
+});
+const MutateFsSchema = z.object({
+  rootPath: z.string().min(1),
+  action: z.enum(['create_file', 'create_dir', 'rename', 'delete']),
+  targetRelPath: z.string().min(1),
+  newRelPath: z.string().optional(),
+});
+
+// 代码与业务路线图谱入参
+const RepoPathOptionalSchema = z.object({ repoPath: z.string().optional() });
+const RepoPathRequiredSchema = z.object({ repoPath: z.string().min(1) });
+const ScanProjectSchema = z.object({
+  repoPath: z.string().min(1),
+  force: z.boolean().optional().default(false),
+});
+const JobIdSchema = z.object({ jobId: z.string().min(1) });
+const DeleteProjectSchema = z.object({
+  repoPath: z.string().min(1),
+  mode: z.enum(['index_only', 'all']),
+});
+const ProcessGraphSchema = z.object({
+  repoPath: z.string().min(1),
+  processName: z.string().min(1),
+  processId: z.string().optional(),
+  includeTests: z.boolean().optional().default(true),
+});
+const RouteGraphSchema = z.object({
+  repoPath: z.string().min(1),
+  route: z.string().min(1),
+});
+const SearchSymbolsSchema = z.object({
+  repoPath: z.string().min(1),
+  query: z.string(),
+  includeTests: z.boolean().optional().default(true),
+});
+const SymbolGraphSchema = z.object({
+  repoPath: z.string().min(1),
+  uid: z.string().optional(),
+  name: z.string().optional(),
+  filePath: z.string().optional(),
+  includeTests: z.boolean().optional().default(false),
+  maxDepth: z.number().int().min(1).max(4).optional().default(2),
+});
+const ReadSnippetSchema = z.object({
+  repoPath: z.string().min(1),
+  filePath: z.string().min(1),
+  targetLine: z.number().int().positive().optional(),
+  startLine: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+});
+
+const BusinessCodeRefSchema = z.object({
+  symbolUid: z.string().optional(),
+  symbolName: z.string().min(1),
+  filePath: z.string().min(1),
+  line: z.number().int().positive().optional(),
+  role: z.string().optional(),
+});
+const BusinessStepSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  summary: z.string().min(1),
+  lane: z.string().optional(),
+  condition: z.string().optional(),
+  isErrorPath: z.boolean().optional(),
+  collapsedNoise: z.array(z.string()).optional(),
+  confidence: z.enum(['verified', 'inferred', 'unconfirmed']).optional(),
+  evidenceNote: z.string().optional(),
+  codeRefs: z.array(BusinessCodeRefSchema).default([]),
+});
+const BusinessEdgeSchema = z.object({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  label: z.string().optional(),
+  kind: z.enum(['normal', 'branch', 'error', 'async']).optional(),
+});
+const SaveBusinessFlowSchema = z.object({
+  id: z.string().optional(),
+  repoPath: z.string().optional(),
+  title: z.string().min(1),
+  description: z.string().min(1),
+  tags: z.array(z.string()).optional(),
+  domainPath: z.array(z.string()).optional(),
+  actor: z.string().optional(),
+  triggerKind: z.enum(['ui_action', 'api', 'cron', 'event', 'webhook', 'manual']).optional(),
+  entryLabel: z.string().optional(),
+  sourceKind: z.enum(['process', 'route', 'symbol', 'manual']).default('manual'),
+  sourceRef: z.string().min(1),
+  steps: z.array(BusinessStepSchema).min(1),
+  edges: z.array(BusinessEdgeSchema).optional(),
+});
+const ProjectModuleNoteSchema = z.object({
+  name: z.string().min(1),
+  path: z.string().min(1),
+  role: z.enum(['frontend', 'backend', 'shared', 'other']),
+  techStack: z.string().optional(),
+  summary: z.string().min(1),
+});
+const SaveProjectOverviewSchema = z.object({
+  repoPath: z.string().optional(),
+  summary: z.string().min(1),
+  problemSolved: z.string().min(1),
+  actors: z.array(z.string()).default([]),
+  modules: z.array(ProjectModuleNoteSchema).default([]),
+});
+const FindBusinessByCodeSchema = z.object({
+  repoPath: z.string().min(1),
+  symbolUid: z.string().optional(),
+  symbolName: z.string().optional(),
+  filePath: z.string().optional(),
+});
+const FlowIdSchema = z.object({
+  repoPath: z.string().min(1),
+  flowId: z.string().min(1),
+});
+const InspectRouteSchema = z.object({
+  repoPath: z.string().optional(),
+  sourceKind: z.enum(['process', 'route', 'symbol']),
+  target: z.string().min(1),
+  includeSnippets: z.boolean().optional().default(true),
+});
+
+const APP_ONLY_META = { ui: { visibility: ['app'] } };
+
+// 对话与工作台共用符号搜索参数，保持查询行为一致。
+const searchSymbolsInput = {
+  type: 'object',
+  properties: {
+    repoPath: { type: 'string' },
+    query: { type: 'string' },
+    includeTests: { type: 'boolean' },
+  },
+  required: ['repoPath', 'query'],
+  additionalProperties: false,
+};
+
+/** 工具定义清单：仅开放入口与业务路线协同工具给模型，其余高频内部操作设为 visibility: ["app"] */
+const TOOLS = [
+  {
+    name: 'open_dev_atlas',
+    title: 'Dev Atlas',
+    description:
+      '打开 Dev Atlas 一体化研发工作台（目录树文件编辑、Markdown 预览、代码调用路线图谱与业务路线视图）；可指定项目根目录、文件或直接定位到某条调用路线。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rootPath: { type: 'string', description: '可选：要打开的项目根目录路径' },
+        filePath: { type: 'string', description: '可选：在文件编辑视图中立即打开的文件路径' },
+        tab: {
+          type: 'string',
+          enum: ['editor', 'code', 'business'],
+          description: '可选：初始视图页签（editor=文件编辑, code=代码路线, business=业务路线）',
+        },
+        mode: {
+          type: 'string',
+          enum: ['processes', 'routes', 'symbols'],
+          description: '可选：代码路线入口模式',
+        },
+        target: { type: 'string', description: '可选：要立即定位的执行流名、路由或符号名称' },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { resourceUri: APP_URI },
+      // 让用户从 Codex 会话的新标签页或全局侧栏直接打开工作台。
+      'openai/ui': { entrypoints: [{ type: 'thread' }, { type: 'global' }] },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'Dev Atlas' },
+          { type: 'global', title: 'Dev Atlas' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'atlas_search_symbols',
+    title: '查找代码入口',
+    description:
+      '按符号名或文件路径片段搜索项目索引，返回候选名称、UID 与源码位置。用于定位实现，再用 atlas_inspect_route 查看调用关系。',
+    inputSchema: searchSymbolsInput,
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'atlas_inspect_route',
+    title: '读取代码调用路线骨架',
+    description:
+      '从 Dev Atlas 本地代码知识图谱读取指定执行流、接口路由或符号的精确调用链与核心源码片段，用于查找调用方、理解接口实现或反推业务路线。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
+        sourceKind: {
+          type: 'string',
+          enum: ['process', 'route', 'symbol'],
+          description: '调用路线来源类型：process（执行流）、route（接口路由）或 symbol（符号）',
+        },
+        target: { type: 'string', description: '执行流名称、路由路径或符号名称/UID' },
+        includeSnippets: { type: 'boolean', description: '是否附带关键节点源码片段（默认 true）' },
+      },
+      required: ['sourceKind', 'target'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'atlas_project_overview',
+    title: '全仓业务与跨端接口侦察',
+    description:
+      '自动探测项目子目录（前端 UI、Java Spring、Node Express 等）、前后端已配对/未配对接口清单、后台定时任务/事件消费入口以及已有业务逻辑树，用于帮助新接手研发快速掌握全貌。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'atlas_save_project_overview',
+    title: '保存项目业务概览',
+    description:
+      '保存项目一句话定位、解决的核心问题、主要角色以及前后端子模块职责说明，展示在 Dev Atlas「业务路线」顶部供新成员快速了解项目。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
+        summary: { type: 'string', description: '项目一句话定位' },
+        problemSolved: { type: 'string', description: '项目核心解决什么业务问题' },
+        actors: { type: 'array', items: { type: 'string' }, description: '主要参与角色列表' },
+        modules: {
+          type: 'array',
+          description: '前后端与公共子模块分工说明',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              path: { type: 'string' },
+              role: { type: 'string', enum: ['frontend', 'backend', 'shared', 'other'] },
+              techStack: { type: 'string' },
+              summary: { type: 'string' },
+            },
+            required: ['name', 'path', 'role', 'summary'],
+          },
+        },
+      },
+      required: ['summary', 'problemSolved'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'atlas_save_business_flow',
+    title: '保存业务路线到 Dev Atlas',
+    description:
+      '将反推或整理好的业务动作（归属业务域路径、发起人、触发方式、前后端步骤、证据可信度与源码锚点）持久化保存，供 Dev Atlas「业务路线」业务逻辑树展示与双向反查。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '可选：更新已有业务路线时传入其 id' },
+        repoPath: { type: 'string', description: '可选：所属项目根目录，省略则自动识别当前项目' },
+        title: { type: 'string', description: '业务动作标题，如「用户取消订单」' },
+        description: { type: 'string', description: '一句话业务说明' },
+        tags: { type: 'array', items: { type: 'string' }, description: '可选业务标签' },
+        domainPath: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '业务树归属路径，如 ["交易", "订单"]',
+        },
+        actor: { type: 'string', description: '发起角色或触发方，如 "买家" / "定时任务"' },
+        triggerKind: {
+          type: 'string',
+          enum: ['ui_action', 'api', 'cron', 'event', 'webhook', 'manual'],
+          description: '触发类型（界面操作 / 接口 / 定时任务 / 事件 / 回调 / 手工）',
+        },
+        entryLabel: { type: 'string', description: '人话入口描述，如 "订单详情页 → 取消订单按钮"' },
+        sourceKind: { type: 'string', enum: ['process', 'route', 'symbol', 'manual'] },
+        sourceRef: { type: 'string', description: '关联的底层代码入口标识' },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              title: { type: 'string' },
+              summary: { type: 'string' },
+              lane: { type: 'string' },
+              condition: { type: 'string' },
+              isErrorPath: { type: 'boolean' },
+              collapsedNoise: { type: 'array', items: { type: 'string' } },
+              confidence: {
+                type: 'string',
+                enum: ['verified', 'inferred', 'unconfirmed'],
+                description: '规则证据状态：verified=源码实锤, inferred=合理推断, unconfirmed=待确认',
+              },
+              evidenceNote: {
+                type: 'string',
+                description: '证据说明或待确认缺口（如“仅前端隐藏按钮，后端未见校验”）',
+              },
+              codeRefs: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    symbolUid: { type: 'string' },
+                    symbolName: { type: 'string' },
+                    filePath: { type: 'string' },
+                    line: { type: 'number' },
+                    role: { type: 'string' },
+                  },
+                  required: ['symbolName', 'filePath'],
+                },
+              },
+            },
+            required: ['id', 'title', 'summary', 'codeRefs'],
+          },
+        },
+        edges: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              from: { type: 'string' },
+              to: { type: 'string' },
+              label: { type: 'string' },
+              kind: { type: 'string', enum: ['normal', 'branch', 'error', 'async'] },
+            },
+            required: ['from', 'to'],
+          },
+        },
+      },
+      required: ['title', 'description', 'sourceKind', 'sourceRef', 'steps'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'atlas_list_business_flows',
+    title: '列出已保存的业务路线',
+    description: '查看指定项目在 Dev Atlas 中已沉淀的项目概览、业务树动作清单及其过期状态。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
+      },
+      additionalProperties: false,
+    },
+  },
+  // -------------------- 以下均为仅 UI 内部调用工具（visibility: ["app"]） --------------------
+  {
+    name: 'app_get_state',
+    title: '获取工作台持久化状态',
+    description: '读取默认项目根目录、常用目录历史和界面偏好（仅 UI 内部调用）',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_set_root',
+    title: '切换项目根目录',
+    description: '校验并切换当前项目根目录，同时持久化写入常用目录历史（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { rootPath: { type: 'string' } },
+      required: ['rootPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_remove_recent',
+    title: '删除常用目录记录',
+    description: '从常用项目目录历史中删除指定路径（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { rootPath: { type: 'string' } },
+      required: ['rootPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_update_prefs',
+    title: '更新界面偏好',
+    description: '持久化保存 Markdown 模式或忽略目录展示开关（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mdViewMode: { type: 'string', enum: ['edit', 'split', 'preview'] },
+        showIgnored: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_list_dir',
+    title: '列出目录内容',
+    description: '按需读取指定目录下的子节点并过滤常见噪音目录（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rootPath: { type: 'string' },
+        relPath: { type: 'string' },
+        showIgnored: { type: 'boolean' },
+      },
+      required: ['rootPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_search_files',
+    title: '搜索项目文件',
+    description: '按路径或文本内容搜索项目文件（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rootPath: { type: 'string' },
+        query: { type: 'string' },
+        mode: { type: 'string', enum: ['path', 'content'] },
+        showIgnored: { type: 'boolean' },
+      },
+      required: ['rootPath', 'query'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_reveal_file',
+    title: '在 Finder 中显示所选条目',
+    description: '在 Finder 中显示项目内选中的文件或文件夹（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rootPath: { type: 'string' },
+        relPath: { type: 'string' },
+      },
+      required: ['rootPath', 'relPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_copy_path',
+    title: '复制所选条目的路径',
+    description: '复制文件或文件夹相对路径或绝对路径（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rootPath: { type: 'string' },
+        relPath: { type: 'string' },
+        format: { type: 'string', enum: ['relative', 'absolute'] },
+      },
+      required: ['rootPath', 'relPath', 'format'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_read_file',
+    title: '读取文件内容',
+    description: '读取文件内容并计算 SHA-256 哈希与修改时间（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rootPath: { type: 'string' },
+        relPath: { type: 'string' },
+      },
+      required: ['rootPath', 'relPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_write_file',
+    title: '保存文件内容',
+    description: '带哈希冲突检测地写入文件内容（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rootPath: { type: 'string' },
+        relPath: { type: 'string' },
+        content: { type: 'string' },
+        expectedHash: { type: 'string' },
+        force: { type: 'boolean' },
+      },
+      required: ['rootPath', 'relPath', 'content'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_stat_file',
+    title: '检查文件状态',
+    description: '轻量检查磁盘文件是否被外部修改（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rootPath: { type: 'string' },
+        relPath: { type: 'string' },
+      },
+      required: ['rootPath', 'relPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_fs_mutate',
+    title: '目录树变更',
+    description: '新建文件、新建文件夹、重命名或删除（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rootPath: { type: 'string' },
+        action: { type: 'string', enum: ['create_file', 'create_dir', 'rename', 'delete'] },
+        targetRelPath: { type: 'string' },
+        newRelPath: { type: 'string' },
+      },
+      required: ['rootPath', 'action', 'targetRelPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  // ---------- 代码与业务路线内部工具 ----------
+  {
+    name: 'app_list_projects',
+    title: '列出项目与索引状态',
+    description: '列出所有已扫描及活跃工作区项目（仅 UI 内部调用）',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_scan_project',
+    title: '扫描或重扫项目索引',
+    description: '后台运行 gitnexus analyze --index-only（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { repoPath: { type: 'string' }, force: { type: 'boolean' } },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_get_scan_job',
+    title: '查询扫描任务进度',
+    description: '轮询扫描子进程进度与日志（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { jobId: { type: 'string' } },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_cancel_scan_job',
+    title: '取消扫描任务',
+    description: '中止后台扫描子进程（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { jobId: { type: 'string' } },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_delete_project',
+    title: '删除项目索引或业务数据',
+    description: '执行两档删除：index_only 仅删代码索引，all 彻底删除（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string' },
+        mode: { type: 'string', enum: ['index_only', 'all'] },
+      },
+      required: ['repoPath', 'mode'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_prune_missing_projects',
+    title: '清理路径失效项目',
+    description: '批量移除本地目录已不存在的注册表僵尸记录（仅 UI 内部调用）',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_get_code_catalog',
+    title: '获取代码路线目录',
+    description: '获取项目的执行流、接口路由与模块聚类目录（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { repoPath: { type: 'string' } },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_get_process_graph',
+    title: '获取执行流调用图',
+    description: '查询指定 Process 的完整步骤与调用边（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string' },
+        processName: { type: 'string' },
+        processId: { type: 'string' },
+        includeTests: { type: 'boolean' },
+      },
+      required: ['repoPath', 'processName'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_get_route_graph',
+    title: '获取接口路由调用图',
+    description: '查询后端路由或前端 API 的完整调用图（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { repoPath: { type: 'string' }, route: { type: 'string' } },
+      required: ['repoPath', 'route'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_search_symbols',
+    title: '搜索代码符号',
+    description: '按名称或文件路径搜索函数/类/方法/路由（仅 UI 内部调用）',
+    inputSchema: searchSymbolsInput,
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_get_symbol_graph',
+    title: '获取符号上下游调用图',
+    description: '查询符号的 Callers/Callees 与上游影响面（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string' },
+        uid: { type: 'string' },
+        name: { type: 'string' },
+        filePath: { type: 'string' },
+        includeTests: { type: 'boolean' },
+        maxDepth: { type: 'number' },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_read_code_snippet',
+    title: '读取节点源码片段',
+    description: '安全读取项目内指定文件的局部源码用于抽屉预览（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string' },
+        filePath: { type: 'string' },
+        targetLine: { type: 'number' },
+        startLine: { type: 'number' },
+        endLine: { type: 'number' },
+      },
+      required: ['repoPath', 'filePath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_list_business_flows',
+    title: '读取业务路线清单',
+    description: '列出当前项目所有业务路线及过期状态（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { repoPath: { type: 'string' } },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_save_business_flow',
+    title: '保存业务路线',
+    description: '保存或更新业务路线内容（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        repoPath: { type: 'string' },
+        title: { type: 'string' },
+        description: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        domainPath: { type: 'array', items: { type: 'string' } },
+        actor: { type: 'string' },
+        triggerKind: {
+          type: 'string',
+          enum: ['ui_action', 'api', 'cron', 'event', 'webhook', 'manual'],
+        },
+        entryLabel: { type: 'string' },
+        sourceKind: { type: 'string', enum: ['process', 'route', 'symbol', 'manual'] },
+        sourceRef: { type: 'string' },
+        steps: { type: 'array' },
+        edges: { type: 'array' },
+      },
+      required: ['repoPath', 'title', 'description', 'sourceKind', 'sourceRef', 'steps'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_save_project_overview',
+    title: '保存项目业务概览',
+    description: '在界面内保存项目业务概览与模块分工说明（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string' },
+        summary: { type: 'string' },
+        problemSolved: { type: 'string' },
+        actors: { type: 'array', items: { type: 'string' } },
+        modules: { type: 'array' },
+      },
+      required: ['repoPath', 'summary', 'problemSolved'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_export_business_tree_md',
+    title: '导出整仓业务逻辑树文档',
+    description: '将项目概览与全部业务动作树导出为新人上手手册 Markdown（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { repoPath: { type: 'string' } },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_find_business_by_code',
+    title: '按代码锚点反查关联业务',
+    description: '按符号 UID、符号名或文件路径查询影响到的业务动作（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string' },
+        symbolUid: { type: 'string' },
+        symbolName: { type: 'string' },
+        filePath: { type: 'string' },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_delete_business_flow',
+    title: '删除业务路线',
+    description: '删除指定业务路线（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { repoPath: { type: 'string' }, flowId: { type: 'string' } },
+      required: ['repoPath', 'flowId'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_export_business_flow_md',
+    title: '导出业务路线文档',
+    description: '将业务路线生成为 Markdown + Mermaid 文本（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { repoPath: { type: 'string' }, flowId: { type: 'string' } },
+      required: ['repoPath', 'flowId'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+];
+
+function appJsonResult(payload: Record<string, unknown>, textSummary?: string) {
+  return {
+    content: [{ type: 'text' as const, text: textSummary ?? JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+/** 构造用于模型阅读的精简路线骨架与关键源码片段 */
+async function buildInspectPayload(
+  engine: EngineService,
+  repoPath: string,
+  sourceKind: 'process' | 'route' | 'symbol',
+  target: string,
+  includeSnippets: boolean,
+) {
+  let graph: GraphPayload;
+  if (sourceKind === 'process') {
+    graph = await engine.getProcessGraph(repoPath, target, false);
+  } else if (sourceKind === 'route') {
+    graph = await engine.getRouteGraph(repoPath, target);
+  } else {
+    // 搜索结果的 UID 带节点类型前缀，可精确区分不同文件里的同名定义。
+    const symbol = /^(?:Function|Method|Class|Interface|Route):/.test(target) ? { uid: target } : { name: target };
+    graph = await engine.getSymbolGraph(repoPath, symbol, { includeTests: false });
+  }
+
+  const snippets: Array<{
+    symbolName: string;
+    filePath: string;
+    startLine: number;
+    endLine: number;
+    content: string;
+  }> = [];
+
+  const maxSnippets = sourceKind === 'route' ? 8 : 6;
+  if (includeSnippets && graph.nodes.length > 0) {
+    const seenFiles = new Set<string>();
+    for (const node of graph.nodes) {
+      if (snippets.length >= maxSnippets) break;
+      if (!node.filePath) continue;
+      const key = `${node.filePath}:${node.startLine ?? 0}`;
+      if (seenFiles.has(key)) continue;
+      seenFiles.add(key);
+      try {
+        const sn = await readCodeSnippet(repoPath, node.filePath, {
+          targetLine: node.startLine,
+          contextLines: 22,
+        });
+        snippets.push({
+          symbolName: node.label,
+          filePath: sn.relPath,
+          startLine: sn.startLine,
+          endLine: sn.endLine,
+          content: sn.content,
+        });
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  return { repoPath, graph, snippets };
+}
+
+async function main() {
+  const dataDir = resolveDataDir(process.argv.slice(2));
+  const rawPluginRoot = path.resolve(__dirname, '..');
+  const realPluginRoot = await fs.realpath(rawPluginRoot).catch(() => rawPluginRoot);
+  const excludedRoots = [rawPluginRoot, realPluginRoot];
+  if (process.env.PLUGIN_ROOT?.trim()) {
+    excludedRoots.push(process.env.PLUGIN_ROOT.trim());
+  }
+
+  const store = new StateStore(dataDir, excludedRoots);
+  const flowStore = new FlowStore(dataDir);
+  const engine = new EngineService(flowStore);
+
+  const server = new Server(
+    { name: 'dev-atlas', version: '0.1.0' },
+    { capabilities: { tools: {}, resources: {} } },
+  );
+
+  server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+    resources: [
+      {
+        uri: APP_URI,
+        name: 'Dev Atlas',
+        description: '一体化目录树编辑、Markdown 预览与代码/业务路线工作台',
+        mimeType: APP_MIME_TYPE,
+        _meta: { ui: { prefersBorder: false } },
+      },
+    ],
+  }));
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    if (request.params.uri !== APP_URI) {
+      throw new Error(`未知资源 URI：${request.params.uri}`);
+    }
+    const htmlPath = resolveHtmlPath();
+    const html = await fs.readFile(htmlPath, 'utf8');
+    if (!html.trim()) {
+      throw new Error(`UI HTML 文件为空：${htmlPath}`);
+    }
+    return {
+      contents: [
+        {
+          uri: APP_URI,
+          mimeType: APP_MIME_TYPE,
+          text: html,
+          _meta: { ui: { prefersBorder: false } },
+        },
+      ],
+    };
+  });
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: TOOLS,
+  }));
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const name = request.params.name;
+    const rawArgs = request.params.arguments ?? {};
+    const convId = extractConversationId(request.params._meta as Record<string, unknown> | undefined);
+
+    try {
+      switch (name) {
+        // -------------------- 模型可见工具 --------------------
+        case 'open_dev_atlas': {
+          const args = OpenSchema.parse(rawArgs);
+          const { rootPath, filePath, activeWorkspaces } = await resolveOpenTarget(
+            server,
+            store,
+            args.rootPath,
+            args.filePath,
+            convId,
+          );
+          const shouldPersist =
+            Boolean(args.rootPath) || activeWorkspaces.includes(rootPath) || rootPath !== os.homedir();
+          const nextState = shouldPersist ? await store.recordRoot(rootPath) : await store.load();
+          const initialTab: DevAtlasTab = args.tab ?? 'editor';
+          const payload: OpenWorkspaceResult = {
+            rootPath,
+            ...(filePath ? { filePath } : {}),
+            activeWorkspaces,
+            recentRoots: nextState.recentRoots,
+            mdViewMode: nextState.mdViewMode,
+            showIgnored: nextState.showIgnored,
+            initialTab,
+            ...(args.mode ? { initialMode: args.mode as CodeBrowseMode } : {}),
+            ...(args.target ? { initialTarget: args.target } : {}),
+          };
+          const summary = filePath
+            ? `已在 Dev Atlas 中打开目录 ${rootPath} 并定位文件 ${filePath}`
+            : `已在 Dev Atlas 中打开项目 ${rootPath}（视图：${initialTab}）`;
+          return appJsonResult(payload as unknown as Record<string, unknown>, summary);
+        }
+
+        case 'atlas_inspect_route': {
+          const args = InspectRouteSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const inspected = await buildInspectPayload(
+            engine,
+            rootPath,
+            args.sourceKind,
+            args.target,
+            args.includeSnippets,
+          );
+          return appJsonResult(
+            inspected as unknown as Record<string, unknown>,
+            JSON.stringify(inspected, null, 2),
+          );
+        }
+
+        case 'atlas_project_overview': {
+          const args = RepoPathOptionalSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const snapshot = await engine.getProjectOverviewSnapshot(rootPath);
+          return appJsonResult(
+            snapshot as unknown as Record<string, unknown>,
+            JSON.stringify(snapshot, null, 2),
+          );
+        }
+
+        case 'atlas_save_project_overview': {
+          const args = SaveProjectOverviewSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const canonical = await engine.canonicalizeRepoPath(rootPath);
+          const overview = await flowStore.saveOverview(canonical, {
+            summary: args.summary,
+            problemSolved: args.problemSolved,
+            actors: args.actors,
+            modules: args.modules,
+          });
+          return appJsonResult(
+            { repoPath: canonical, overview },
+            `已保存项目「${path.basename(canonical)}」的业务概览（定位：${overview.summary}）。`,
+          );
+        }
+
+        case 'atlas_save_business_flow': {
+          const args = SaveBusinessFlowSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const canonical = await engine.canonicalizeRepoPath(rootPath);
+          const anchoredCommit = await engine.getIndexedCommit(canonical);
+          const saved = await flowStore.saveFlow({
+            id: args.id,
+            repoPath: canonical,
+            title: args.title,
+            description: args.description,
+            tags: args.tags,
+            domainPath: args.domainPath,
+            actor: args.actor,
+            triggerKind: args.triggerKind,
+            entryLabel: args.entryLabel,
+            sourceKind: args.sourceKind,
+            sourceRef: args.sourceRef,
+            anchoredCommit,
+            steps: args.steps,
+            edges: args.edges,
+          });
+          return appJsonResult(
+            { flow: saved },
+            `已保存业务路线「${saved.title}」（共 ${saved.steps.length} 个业务步骤，id: ${saved.id}），可在 Dev Atlas「业务路线」视图查看或导出。`,
+          );
+        }
+
+        case 'atlas_list_business_flows': {
+          const args = RepoPathOptionalSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const canonical = await engine.canonicalizeRepoPath(rootPath);
+          const currentCommit = await engine.getIndexedCommit(canonical);
+          const [overview, flows] = await Promise.all([
+            flowStore.getOverview(canonical),
+            flowStore.listFlows(canonical, currentCommit),
+          ]);
+          return appJsonResult(
+            { repoPath: canonical, overview, flows },
+            JSON.stringify({ repoPath: canonical, overview, flows }, null, 2),
+          );
+        }
+
+        // -------------------- App-Only 文件工作台工具 --------------------
+        case 'app_get_state': {
+          EmptySchema.parse(rawArgs);
+          const { rootPath, activeWorkspaces } = await resolveOpenTarget(
+            server,
+            store,
+            undefined,
+            undefined,
+            convId,
+          );
+          const state = await store.load();
+          const shouldPersist =
+            state.lastRoot !== rootPath &&
+            (activeWorkspaces.includes(rootPath) || rootPath !== os.homedir());
+          const nextState = shouldPersist ? await store.recordRoot(rootPath) : state;
+          const payload: OpenWorkspaceResult = {
+            rootPath,
+            activeWorkspaces,
+            recentRoots: nextState.recentRoots,
+            mdViewMode: nextState.mdViewMode,
+            showIgnored: nextState.showIgnored,
+          };
+          return appJsonResult(payload as unknown as Record<string, unknown>);
+        }
+
+        case 'app_set_root': {
+          const args = SetRootSchema.parse(rawArgs);
+          const rootPath = await resolveRootDir(args.rootPath);
+          const [nextState, activeWorkspaces] = await Promise.all([
+            store.recordRoot(rootPath),
+            discoverActiveWorkspaces(server, store, convId),
+          ]);
+          const payload: OpenWorkspaceResult = {
+            rootPath,
+            activeWorkspaces,
+            recentRoots: nextState.recentRoots,
+            mdViewMode: nextState.mdViewMode,
+            showIgnored: nextState.showIgnored,
+          };
+          return appJsonResult(payload as unknown as Record<string, unknown>);
+        }
+
+        case 'app_remove_recent': {
+          const args = SetRootSchema.parse(rawArgs);
+          const nextState = await store.removeRecent(args.rootPath);
+          return appJsonResult({ recentRoots: nextState.recentRoots });
+        }
+
+        case 'app_update_prefs': {
+          const args = UpdatePrefsSchema.parse(rawArgs);
+          const nextState = await store.updatePrefs(args);
+          return appJsonResult({
+            mdViewMode: nextState.mdViewMode,
+            showIgnored: nextState.showIgnored,
+          });
+        }
+
+        case 'app_list_dir': {
+          const args = ListDirSchema.parse(rawArgs);
+          const entries = await listDir(args.rootPath, args.relPath, args.showIgnored);
+          return appJsonResult({ relPath: args.relPath, entries });
+        }
+
+        case 'app_search_files': {
+          const args = SearchFilesSchema.parse(rawArgs);
+          const result = await searchFiles(args.rootPath, args.query, args.showIgnored, args.mode);
+          return appJsonResult({ query: args.query, ...result });
+        }
+
+        case 'app_reveal_file': {
+          const { rootPath, relPath } = ReadFileSchema.parse(rawArgs);
+          await revealFile(rootPath, relPath);
+          return appJsonResult({ ok: true });
+        }
+
+        case 'app_copy_path': {
+          const { rootPath, relPath, format } = CopyPathSchema.parse(rawArgs);
+          await copyEntryPath(rootPath, relPath, format);
+          return appJsonResult({ ok: true });
+        }
+
+        case 'app_read_file': {
+          const args = ReadFileSchema.parse(rawArgs);
+          const file = await readFileSafe(args.rootPath, args.relPath);
+          return appJsonResult(file as unknown as Record<string, unknown>);
+        }
+
+        case 'app_write_file': {
+          const args = WriteFileSchema.parse(rawArgs);
+          const result = await writeFileSafe(
+            args.rootPath,
+            args.relPath,
+            args.content,
+            args.expectedHash,
+            args.force,
+          );
+          return appJsonResult(result as unknown as Record<string, unknown>);
+        }
+
+        case 'app_stat_file': {
+          const args = StatFileSchema.parse(rawArgs);
+          const result = await statFileSafe(args.rootPath, args.relPath);
+          return appJsonResult(result as unknown as Record<string, unknown>);
+        }
+
+        case 'app_fs_mutate': {
+          const args = MutateFsSchema.parse(rawArgs);
+          const result = await mutateFs(
+            args.rootPath,
+            args.action,
+            args.targetRelPath,
+            args.newRelPath,
+          );
+          return appJsonResult(result as unknown as Record<string, unknown>);
+        }
+
+        // -------------------- App-Only 图谱与业务路线工具 --------------------
+        case 'app_list_projects': {
+          const activeWorkspaces = await discoverActiveWorkspaces(server, store, convId);
+          const projects = await engine.listProjects(activeWorkspaces);
+          return appJsonResult({ projects, activeScanJobs: engine.listScanJobs() });
+        }
+
+        case 'app_scan_project': {
+          const args = ScanProjectSchema.parse(rawArgs);
+          const job = await engine.startScanJob(args.repoPath, args.force);
+          await store.recordRoot(job.repoPath);
+          return appJsonResult({ job });
+        }
+
+        case 'app_get_scan_job': {
+          const args = JobIdSchema.parse(rawArgs);
+          const job = engine.getScanJob(args.jobId);
+          if (!job) throw new Error(`扫描任务不存在：${args.jobId}`);
+          return appJsonResult({ job });
+        }
+
+        case 'app_cancel_scan_job': {
+          const args = JobIdSchema.parse(rawArgs);
+          const job = engine.cancelScanJob(args.jobId);
+          if (!job) throw new Error(`扫描任务不存在：${args.jobId}`);
+          return appJsonResult({ job });
+        }
+
+        case 'app_delete_project': {
+          const args = DeleteProjectSchema.parse(rawArgs);
+          const res = await engine.deleteProject(args.repoPath, args.mode);
+          if (args.mode === 'all') {
+            await store.removeRecent(res.repoPath);
+          }
+          const activeWorkspaces = await discoverActiveWorkspaces(server, store, convId);
+          const projects = await engine.listProjects(activeWorkspaces);
+          return appJsonResult({ ...res, projects });
+        }
+
+        case 'app_prune_missing_projects': {
+          const res = await engine.pruneMissingProjects();
+          const activeWorkspaces = await discoverActiveWorkspaces(server, store, convId);
+          const projects = await engine.listProjects(activeWorkspaces);
+          return appJsonResult({ ...res, projects });
+        }
+
+        case 'app_get_code_catalog': {
+          const args = RepoPathRequiredSchema.parse(rawArgs);
+          const catalog = await engine.getCodeCatalog(args.repoPath);
+          return appJsonResult(catalog as unknown as Record<string, unknown>);
+        }
+
+        case 'app_get_process_graph': {
+          const args = ProcessGraphSchema.parse(rawArgs);
+          const graph = await engine.getProcessGraph(
+            args.repoPath,
+            args.processName,
+            args.includeTests,
+            args.processId,
+          );
+          return appJsonResult(graph as unknown as Record<string, unknown>);
+        }
+
+        case 'app_get_route_graph': {
+          const args = RouteGraphSchema.parse(rawArgs);
+          const graph = await engine.getRouteGraph(args.repoPath, args.route);
+          return appJsonResult(graph as unknown as Record<string, unknown>);
+        }
+
+        // 搜索只读索引，对话和界面使用同一查询实现。
+        case 'atlas_search_symbols':
+        case 'app_search_symbols': {
+          const args = SearchSymbolsSchema.parse(rawArgs);
+          const hits = await engine.searchSymbols(args.repoPath, args.query, args.includeTests);
+          return appJsonResult({ hits });
+        }
+
+        case 'app_get_symbol_graph': {
+          const args = SymbolGraphSchema.parse(rawArgs);
+          const graph = await engine.getSymbolGraph(
+            args.repoPath,
+            { uid: args.uid, name: args.name, filePath: args.filePath },
+            { includeTests: args.includeTests, maxDepth: args.maxDepth },
+          );
+          return appJsonResult(graph as unknown as Record<string, unknown>);
+        }
+
+        case 'app_read_code_snippet': {
+          const args = ReadSnippetSchema.parse(rawArgs);
+          const snippet = await readCodeSnippet(args.repoPath, args.filePath, {
+            targetLine: args.targetLine,
+            startLine: args.startLine,
+            endLine: args.endLine,
+          });
+          return appJsonResult(snippet as unknown as Record<string, unknown>);
+        }
+
+        case 'app_list_business_flows': {
+          const args = RepoPathRequiredSchema.parse(rawArgs);
+          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const currentCommit = await engine.getIndexedCommit(canonical);
+          const [overview, flows] = await Promise.all([
+            flowStore.getOverview(canonical),
+            flowStore.listFlows(canonical, currentCommit),
+          ]);
+          return appJsonResult({ repoPath: canonical, overview, flows });
+        }
+
+        case 'app_save_business_flow': {
+          const args = SaveBusinessFlowSchema.extend({ repoPath: z.string().min(1) }).parse(rawArgs);
+          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const anchoredCommit = await engine.getIndexedCommit(canonical);
+          const saved = await flowStore.saveFlow({
+            id: args.id,
+            repoPath: canonical,
+            title: args.title,
+            description: args.description,
+            tags: args.tags,
+            domainPath: args.domainPath,
+            actor: args.actor,
+            triggerKind: args.triggerKind,
+            entryLabel: args.entryLabel,
+            sourceKind: args.sourceKind,
+            sourceRef: args.sourceRef,
+            anchoredCommit,
+            steps: args.steps,
+            edges: args.edges,
+          });
+          return appJsonResult({ flow: saved });
+        }
+
+        case 'app_save_project_overview': {
+          const args = SaveProjectOverviewSchema.extend({ repoPath: z.string().min(1) }).parse(
+            rawArgs,
+          );
+          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const overview = await flowStore.saveOverview(canonical, {
+            summary: args.summary,
+            problemSolved: args.problemSolved,
+            actors: args.actors,
+            modules: args.modules,
+          });
+          return appJsonResult({ overview });
+        }
+
+        case 'app_export_business_tree_md': {
+          const args = RepoPathRequiredSchema.parse(rawArgs);
+          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const currentCommit = await engine.getIndexedCommit(canonical);
+          const [overview, flows] = await Promise.all([
+            flowStore.getOverview(canonical),
+            flowStore.listFlows(canonical, currentCommit),
+          ]);
+          const markdown = flowStore.exportProjectTreeMarkdown(canonical, overview, flows);
+          return appJsonResult({ markdown, repoName: path.basename(canonical) || canonical });
+        }
+
+        case 'app_find_business_by_code': {
+          const args = FindBusinessByCodeSchema.parse(rawArgs);
+          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const refs = await flowStore.findFlowsByCodeRef(canonical, {
+            symbolUid: args.symbolUid,
+            symbolName: args.symbolName,
+            filePath: args.filePath,
+          });
+          return appJsonResult({ refs });
+        }
+
+        case 'app_delete_business_flow': {
+          const args = FlowIdSchema.parse(rawArgs);
+          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const deleted = await flowStore.deleteFlow(canonical, args.flowId);
+          return appJsonResult({ deleted });
+        }
+
+        case 'app_export_business_flow_md': {
+          const args = FlowIdSchema.parse(rawArgs);
+          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const flow = await flowStore.getFlow(canonical, args.flowId);
+          if (!flow) throw new Error(`未找到业务路线：${args.flowId}`);
+          const markdown = flowStore.exportMarkdown(flow);
+          return appJsonResult({ markdown, title: flow.title });
+        }
+
+        default:
+          return {
+            isError: true,
+            content: [{ type: 'text' as const, text: `未知工具：${name}` }],
+          };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: 'text' as const, text: msg }],
+      };
+    }
+  });
+
+  const cleanup = async () => {
+    await engine.disposeBackend();
+  };
+  process.on('SIGINT', () => {
+    void cleanup().finally(() => process.exit(0));
+  });
+  process.on('SIGTERM', () => {
+    void cleanup().finally(() => process.exit(0));
+  });
+
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  console.error('Dev Atlas MCP Server 启动失败:', err);
+  process.exit(1);
+});

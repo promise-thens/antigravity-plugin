@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Dev Atlas</title>
+  <!-- 必须内联 hidden 样式，避免离线/CSP 单文件环境下 hidden 属性失效 -->
+  <style>[hidden]{display:none!important}</style>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 顶部全局导航栏：整合工作区切换、三大模式切换、索引状态与上下文胶囊 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-sidebar" class="icon-btn" type="button" title="折叠/展开侧边栏 (⌘B)" aria-label="折叠或展开侧边栏">
+          <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.5"></rect>
+            <line x1="6" y1="2.5" x2="6" y2="13.5"></line>
+          </svg>
+        </button>
+
+        <div class="brand" title="Dev Atlas：文件编辑 × 代码路线 × 业务路线">
+          <span class="brand-badge">DA</span>
+          <span class="brand-title">Dev Atlas</span>
+        </div>
+
+        <!-- 自定义项目/工作区切换器（使用原生 popover，避免原生 select 闪烁与定位怪异） -->
+        <button id="btn-workspace" class="workspace-btn" type="button" popovertarget="recent-popover" title="切换项目或工作区">
+          <span id="workspace-name">加载中…</span>
+          <svg class="ui-icon chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+            <polyline points="4 6 8 10 12 6"></polyline>
+          </svg>
+        </button>
+
+        <button id="btn-index-status" class="index-pill" type="button" title="点击打开项目与索引管理">
+          <span class="index-dot"></span>
+          <span class="index-label">未索引</span>
+        </button>
+
+        <!-- 项目切换弹出菜单 -->
+        <div id="recent-popover" popover="auto" class="popover-menu">
+          <div id="recent-popover-body" class="popover-body"></div>
+        </div>
+      </div>
+
+      <!-- 顶部中央：三大核心视角切换（文件编辑 / 代码路线 / 业务路线） -->
+      <nav id="workspace-mode-group" class="mode-switcher" aria-label="工作模式切换">
+        <button type="button" class="mode-tab active" data-tab="editor">
+          <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M9.5 2.5H4a1.5 1.5 0 0 0-1.5 1.5v8A1.5 1.5 0 0 0 4 13.5h8a1.5 1.5 0 0 0 1.5-1.5V6.5L9.5 2.5z"></path>
+            <polyline points="9.5 2.5 9.5 6.5 13.5 6.5"></polyline>
+          </svg>
+          <span>文件编辑</span>
+        </button>
+        <button type="button" class="mode-tab" data-tab="code">
+          <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="3.5" cy="4" r="1.5"></circle>
+            <circle cx="12.5" cy="4" r="1.5"></circle>
+            <circle cx="8" cy="12" r="1.5"></circle>
+            <path d="M5 4h6M4.3 5.3l2.9 5.4M11.7 5.3l-2.9 5.4"></path>
+          </svg>
+          <span>代码路线</span>
+        </button>
+        <button type="button" class="mode-tab" data-tab="business">
+          <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="2" y="2.5" width="4.5" height="3.5" rx="1"></rect>
+            <rect x="9.5" y="2.5" width="4.5" height="3.5" rx="1"></rect>
+            <rect x="5.75" y="10" width="4.5" height="3.5" rx="1"></rect>
+            <path d="M6.5 4.25h3M4.25 6v2h7.5V6M8 8v2"></path>
+          </svg>
+          <span>业务路线</span>
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <!-- 已附带给 AI 对话的上下文计数胶囊 -->
+        <div id="attached-context-pill" class="context-pill" hidden>
+          <button id="btn-context-list" class="context-pill-btn" type="button" title="管理已附带给对话的上下文">
+            已附带 <strong id="attached-context-count">0</strong> 项
+          </button>
+          <button id="btn-clear-context" class="context-pill-clear" type="button" title="清空已附带上下文" aria-label="清空已附带上下文">×</button>
+        </div>
+
+        <button id="btn-open-projects" class="top-action-btn" type="button" title="查看并管理所有已索引项目">项目管理</button>
+        <button id="btn-rescan" class="top-action-btn primary" type="button" title="后台重建当前项目索引">重扫索引</button>
+      </div>
+    </header>
+
+    <!-- 后台扫描进度条（仅在扫描进行中或刚结束时展开） -->
+    <div id="scan-banner" class="scan-banner" hidden>
+      <div class="scan-banner-info">
+        <span id="scan-banner-title" class="scan-banner-title">正在索引项目…</span>
+        <span id="scan-banner-phase" class="scan-banner-phase">准备中</span>
+      </div>
+      <div class="scan-progress-track">
+        <div id="scan-banner-bar" class="scan-progress-bar" style="width: 0%"></div>
+      </div>
+      <span id="scan-banner-pct" class="scan-banner-pct">0%</span>
+      <button id="btn-cancel-scan" class="btn-ghost btn-xs" type="button">取消</button>
+    </div>
+
+    <!-- 主工作区容器：按模式切换展示文件编辑 / 代码路线 / 业务路线 -->
+    <main class="app-main">
+      <!-- ==================== 视角一：文件编辑 ==================== -->
+      <section id="view-editor" class="view-panel active" data-tab-panel="editor">
+        <div id="workspace" class="workspace">
+          <aside id="sidebar" class="sidebar">
+            <div class="sidebar-header">
+              <span class="sidebar-title">文件资源管理器</span>
+              <div class="sidebar-actions">
+                <button id="btn-new-file" class="icon-btn" type="button" title="新建文件">
+                  <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                    <path d="M9 2H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6L9 2z"></path>
+                    <line x1="8" y1="7" x2="8" y2="11"></line>
+                    <line x1="6" y1="9" x2="10" y2="9"></line>
+                  </svg>
+                </button>
+                <button id="btn-new-folder" class="icon-btn" type="button" title="新建文件夹">
+                  <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                    <path d="M2 4a1 1 0 0 1 1-1h3.2l1.2 1.4H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4z"></path>
+                    <line x1="8" y1="6.8" x2="8" y2="10.4"></line>
+                    <line x1="6.2" y1="8.6" x2="9.8" y2="8.6"></line>
+                  </svg>
+                </button>
+                <button id="btn-collapse-all" class="icon-btn" type="button" title="折叠全部文件夹">
+                  <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                    <polyline points="4 6 8 3 12 6"></polyline>
+                    <polyline points="4 12 8 9 12 12"></polyline>
+                  </svg>
+                </button>
+                <button id="btn-refresh-tree" class="icon-btn" type="button" title="刷新目录树">
+                  <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                    <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"></path>
+                    <polyline points="13.5 2.5 13.5 5.5 10.5 5.5"></polyline>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="sidebar-search">
+              <input id="search-input" type="search" placeholder="搜索文件名或全文 (⌘P / ⌘⇧F)" autocomplete="off" />
+              <button id="btn-search-mode" class="search-mode-btn" type="button" title="切换文件名搜索 / 全文内容搜索">文件</button>
+              <button id="btn-clear-search" class="search-clear-btn" type="button" title="清空搜索" hidden>×</button>
+            </div>
+
+            <div id="search-results" class="search-results" hidden></div>
+            <div id="tree-container" class="tree-container"></div>
+
+            <!-- 目录树右键菜单 -->
+            <div id="file-context-menu" class="context-menu" hidden>
+              <button type="button" data-action="inspect-route">查看此文件路线</button>
+              <hr />
+              <button type="button" data-action="new-file">在此新建文件</button>
+              <button type="button" data-action="new-folder">在此新建文件夹</button>
+              <button type="button" data-action="rename">重命名</button>
+              <button type="button" data-action="copy-path">复制相对路径</button>
+              <button type="button" data-action="attach-file">附带此文件到对话</button>
+              <hr />
+              <button type="button" class="danger" data-action="delete">删除</button>
+            </div>
+          </aside>
+
+          <div id="sidebar-resizer" class="sidebar-resizer" title="拖拽调整侧边栏宽度"></div>
+
+          <section class="editor-pane">
+            <div class="editor-toolbar">
+              <div class="editor-nav">
+                <button id="btn-nav-back" class="icon-btn" type="button" title="后退到上一个文件" disabled>
+                  <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                    <polyline points="10 3 5 8 10 13"></polyline>
+                  </svg>
+                </button>
+                <button id="btn-nav-forward" class="icon-btn" type="button" title="前进到下一个文件" disabled>
+                  <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                    <polyline points="6 3 11 8 6 13"></polyline>
+                  </svg>
+                </button>
+                <div id="breadcrumb" class="breadcrumb">
+                  <span class="breadcrumb-placeholder">未打开文件</span>
+                </div>
+                <span id="dirty-dot" class="dirty-dot" title="存在未保存改动" hidden></span>
+              </div>
+
+              <div class="editor-controls">
+                <div id="md-mode-group" class="segmented-group" hidden>
+                  <button type="button" class="seg-btn" data-md-mode="edit">源码</button>
+                  <button type="button" class="seg-btn" data-md-mode="split">双栏</button>
+                  <button type="button" class="seg-btn" data-md-mode="preview">预览</button>
+                </div>
+                <button id="btn-inspect-file-route" class="toolbar-btn" type="button" title="在代码路线中定位当前文件的执行流、路由或函数" hidden>查看此文件路线</button>
+                <button id="btn-attach-file" class="toolbar-btn" type="button" title="将当前文件附带到 AI 对话 (⌘L)" hidden>附带文件</button>
+                <button id="btn-save-file" class="toolbar-btn primary" type="button" title="保存当前文件 (⌘S)" hidden>保存</button>
+              </div>
+            </div>
+
+            <!-- 外部修改横幅提示 -->
+            <div id="external-banner" class="external-banner" hidden>
+              <span id="external-banner-text">文件在磁盘上已被外部修改。</span>
+              <div class="external-banner-actions">
+                <button id="btn-external-reload" class="btn-xs" type="button">重新加载</button>
+                <button id="btn-external-diff" class="btn-xs" type="button">对比差异</button>
+                <button id="btn-external-dismiss" class="btn-xs" type="button">忽略</button>
+              </div>
+            </div>
+
+            <div id="empty-state" class="empty-state">
+              <div class="empty-card">
+                <div class="empty-badge">Dev Atlas</div>
+                <h2>轻量编辑 × 立体代码地图</h2>
+                <p>从左侧目录树选择一个文件开始编辑，或切换到上方「代码路线」「业务路线」直接查看调用链与前后端接口映射。</p>
+                <div class="empty-shortcuts">
+                  <span><kbd>⌘S</kbd> 保存</span>
+                  <span><kbd>⌘L</kbd> 附带文件</span>
+                  <span><kbd>⌘⇧L</kbd> 附带选中片段</span>
+                  <span><kbd>⌘B</kbd> 切换侧边栏</span>
+                </div>
+              </div>
+            </div>
+
+            <div id="editor-stage" class="editor-stage" hidden>
+              <div id="cm-host" class="cm-host"></div>
+              <div id="split-resizer" class="split-resizer" hidden></div>
+              <div id="md-preview" class="md-preview" hidden></div>
+            </div>
+
+            <footer class="statusbar">
+              <div class="status-left">
+                <span id="status-lang" class="status-item">纯文本</span>
+                <span id="status-cursor" class="status-item">行 1, 列 1</span>
+                <span id="status-lines" class="status-item">0 行</span>
+                <span id="status-eol" class="status-item">LF</span>
+              </div>
+              <div class="status-right">
+                <span id="status-message" class="status-item"></span>
+              </div>
+            </footer>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== 视角二：代码路线 ==================== -->
+      <section id="view-code" class="view-panel" data-tab-panel="code" hidden>
+        <div id="code-workspace" class="atlas-workspace">
+          <!-- 左栏：目录树形式的执行流 / 接口路由 / 符号目录 -->
+          <aside id="code-sidebar" class="atlas-sidebar">
+            <div class="atlas-sidebar-top">
+              <div class="atlas-seg">
+                <button type="button" class="atlas-seg-btn active" data-mode="processes">执行流</button>
+                <button type="button" class="atlas-seg-btn" data-mode="routes">接口路由</button>
+                <button type="button" class="atlas-seg-btn" data-mode="symbols">符号搜索</button>
+              </div>
+
+              <div class="atlas-search-wrap">
+                <input id="code-search-input" type="search" placeholder="过滤目录、路径、接口 URL 或函数名…" autocomplete="off" />
+              </div>
+
+              <div class="atlas-filter-row">
+                <label class="chk-label" title="隐藏 public/cdn、node_modules、dist 等打包/第三方文件">
+                  <input id="chk-hide-vendor" type="checkbox" checked />
+                  <span>隐藏第三方/静态</span>
+                </label>
+                <label class="chk-label" title="包含测试文件节点">
+                  <input id="chk-include-tests" type="checkbox" />
+                  <span>含测试</span>
+                </label>
+                <span id="code-catalog-count" class="catalog-count">0 项</span>
+              </div>
+            </div>
+
+            <div id="code-atlas-tree" class="atlas-tree-scroll"></div>
+          </aside>
+
+          <div id="resizer-left" class="pane-resizer" title="拖拽调整左侧目录宽度"></div>
+
+          <!-- 中栏：n8n / FigJam 立体卡片画布 + 步骤卡片双切 -->
+          <section class="atlas-canvas-pane">
+            <div class="canvas-topbar">
+              <div class="canvas-heading">
+                <h2 id="code-graph-title" class="canvas-title">代码路线画布</h2>
+                <p id="code-graph-sub" class="canvas-sub">从左侧目录树选择执行流、接口路由或函数</p>
+              </div>
+
+              <div class="canvas-toolbar">
+                <div class="view-toggle-group" title="切换画布展示样式">
+                  <button id="btn-view-vertical" class="view-toggle-btn" aria-pressed="true" type="button" title="纵向流程图（从上到下，带分支）">↓ 纵向图</button>
+                  <button id="btn-view-horizontal" class="view-toggle-btn" aria-pressed="false" type="button" title="横向流程图（从左到右）">→ 横向图</button>
+                  <button id="btn-view-stack" class="view-toggle-btn" aria-pressed="false" type="button" title="调用栈步骤卡片（每步直接带核心代码预览）">☰ 步骤卡片</button>
+                </div>
+
+                <div id="canvas-zoom-controls" class="zoom-group">
+                  <button id="btn-code-zoom-out" class="icon-btn" type="button" title="缩小">−</button>
+                  <button id="btn-code-fit" class="btn-xs" type="button" title="居中适应画布">居中</button>
+                  <button id="btn-code-zoom-in" class="icon-btn" type="button" title="放大">+</button>
+                </div>
+
+                <button id="btn-attach-code-route" class="toolbar-btn" type="button" title="把当前路线摘要附带到 AI 对话">附带路线</button>
+                <button id="btn-derive-business" class="toolbar-btn primary" type="button" title="让 AI 基于当前代码路线反推业务流程并保存">AI 反推业务</button>
+              </div>
+            </div>
+
+            <div class="canvas-body">
+              <div id="code-canvas-stage" class="canvas-stage"></div>
+              <div id="code-stack-stage" class="stack-stage" hidden></div>
+              <div id="code-canvas-empty" class="canvas-empty" hidden>
+                <div class="canvas-empty-card">
+                  <h3 id="code-empty-title">当前项目尚未建立代码索引</h3>
+                  <p id="code-empty-desc">扫描一次即可浏览完整执行流、前后端 API 映射和源码级调用链。</p>
+                  <div id="code-empty-actions" class="canvas-empty-actions"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <div id="resizer-right" class="pane-resizer" title="拖拽调整右侧详情宽度"></div>
+
+          <!-- 右栏：节点详情、影响面与核心源码片段预览（带一键进编辑器） -->
+          <aside id="code-inspector" class="atlas-inspector">
+            <div class="inspector-card">
+              <div class="inspector-header">
+                <h3 id="code-inspector-title" class="inspector-title">节点详情</h3>
+                <p id="code-inspector-meta" class="inspector-meta">点击画布中的任意卡片查看定位、影响面与源码。</p>
+              </div>
+              <div class="inspector-actions">
+                <button id="btn-open-in-editor" class="btn-primary btn-sm" type="button" disabled>在编辑器中打开</button>
+                <button id="btn-pivot-symbol" class="btn-ghost btn-sm" type="button" disabled>以它为中心展开</button>
+              </div>
+            </div>
+
+            <div id="code-impact-box" class="inspector-card" hidden>
+              <div class="inspector-section-title">影响面与关联流</div>
+              <div id="code-impact-body" class="impact-body"></div>
+            </div>
+
+            <div id="code-linked-biz-box" class="inspector-card" hidden>
+              <div class="inspector-section-title">关联业务动作（改它会影响谁）</div>
+              <div id="code-linked-biz-list" class="linked-biz-list"></div>
+            </div>
+
+            <div class="inspector-card inspector-snippet-card">
+              <div id="code-snippet-title" class="inspector-section-title">源码片段</div>
+              <div id="code-snippet-view" class="code-viewer-wrap">
+                <div class="snippet-placeholder">选中画布节点后，这里会高亮展示对应核心源码（支持一键跳回编辑器精修）。</div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ==================== 视角三：业务路线 ==================== -->
+      <section id="view-business" class="view-panel" data-tab-panel="business" hidden>
+        <div id="biz-workspace" class="atlas-workspace">
+          <aside id="biz-sidebar" class="atlas-sidebar biz-outline-sidebar">
+            <div class="atlas-sidebar-top">
+              <div class="biz-sidebar-head">
+                <span class="sidebar-title">业务目录</span>
+              </div>
+              <div class="atlas-search-wrap">
+                <input id="biz-search-input" type="search" placeholder="搜索模块或业务…" autocomplete="off" />
+              </div>
+            </div>
+            <div id="biz-list" class="biz-list"></div>
+          </aside>
+
+          <section class="atlas-canvas-pane">
+            <div class="canvas-topbar">
+              <div class="canvas-heading">
+                <h2 id="biz-graph-title" class="canvas-title">业务思维导图</h2>
+                <p id="biz-graph-sub" class="canvas-sub">点击节点展开执行步骤，右侧阅读业务与源码</p>
+              </div>
+
+              <div class="canvas-toolbar">
+                <button id="btn-ai-discover-project" class="toolbar-btn primary" type="button" title="让 AI 扫描前后端目录与接口，自动整理项目定位和业务思维导图">✨ AI 梳理业务</button>
+                <button id="btn-biz-toggle-steps" class="toolbar-btn" type="button" title="一键展开或收起全部业务的执行步骤">展开步骤</button>
+                <button id="btn-biz-fit" class="btn-xs" type="button" title="居中适应画布">居中</button>
+                <button id="btn-export-biz-tree" class="toolbar-btn" type="button" title="导出完整业务思维导图上手手册">导出手册</button>
+                <button id="btn-new-business-flow" class="toolbar-btn" type="button" title="手动添加一条业务功能">+ 新建</button>
+              </div>
+            </div>
+
+            <div class="canvas-body">
+              <div id="biz-mindmap-stage" class="canvas-stage"></div>
+              <div id="biz-canvas-empty" class="canvas-empty" hidden>
+                <div class="canvas-empty-card">
+                  <h3>还没有梳理过项目业务</h3>
+                  <p>点下方按钮让 AI 自动扫通前后端代码并生成业务思维导图，或手动新建第一条业务。</p>
+                  <div class="canvas-empty-actions">
+                    <button id="btn-empty-ai-discover" class="btn-primary" type="button">✨ AI 梳理项目业务</button>
+                    <button id="btn-empty-new-flow" class="btn-ghost" type="button">+ 手动新建业务</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <aside id="biz-inspector" class="atlas-inspector">
+            <div id="biz-read-pane" class="biz-read-pane"></div>
+
+            <form id="biz-step-form" class="inspector-card biz-step-form" hidden>
+              <div class="inspector-section-title">编辑步骤说明</div>
+              <label class="field-label" for="edit-step-title">
+                <span>步骤名称</span>
+                <input id="edit-step-title" name="title" type="text" required />
+              </label>
+              <label class="field-label" for="edit-step-summary">
+                <span>业务说明</span>
+                <textarea id="edit-step-summary" name="summary" rows="4" placeholder="用大白话说明这一步干了什么"></textarea>
+              </label>
+              <label class="field-label" for="edit-step-condition">
+                <span>触发 / 分支条件（可选）</span>
+                <input id="edit-step-condition" name="condition" type="text" placeholder="例如：库存充足且未超时" />
+              </label>
+              <div class="checkbox-row">
+                <input id="edit-step-error" name="isErrorPath" type="checkbox" />
+                <label for="edit-step-error">标记为异常 / 失败分支</label>
+              </div>
+              <div class="form-actions">
+                <button id="btn-save-step" class="btn-primary btn-sm" type="submit">保存</button>
+                <button id="btn-cancel-step-edit" class="btn-ghost btn-sm" type="button">取消</button>
+                <button id="btn-add-step-after" class="btn-ghost btn-sm" type="button">+ 下一步</button>
+              </div>
+            </form>
+          </aside>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ==================== 文本编辑与冲突弹窗 ==================== -->
+  <dialog id="modal-prompt" class="modal-dialog">
+    <form method="dialog" class="modal-card">
+      <h3 id="modal-prompt-title" class="modal-title">输入名称</h3>
+      <p id="modal-prompt-desc" class="modal-desc"></p>
+      <input id="modal-prompt-input" class="modal-input" type="text" autocomplete="off" />
+      <p id="modal-prompt-error" class="modal-error" hidden></p>
+      <div class="modal-actions">
+        <button id="modal-prompt-cancel" type="button" class="btn-ghost">取消</button>
+        <button id="modal-prompt-confirm" type="submit" class="btn-primary">确定</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modal-delete" class="modal-dialog">
+    <form method="dialog" class="modal-card">
+      <h3 class="modal-title">确认删除</h3>
+      <p id="modal-delete-desc" class="modal-desc"></p>
+      <div class="modal-actions">
+        <button id="modal-delete-cancel" type="button" class="btn-ghost">取消</button>
+        <button id="modal-delete-confirm" type="submit" class="btn-danger">删除</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modal-unsaved" class="modal-dialog">
+    <div class="modal-card">
+      <h3 class="modal-title">当前文件有未保存的改动</h3>
+      <p id="modal-unsaved-desc" class="modal-desc"></p>
+      <div class="modal-actions">
+        <button id="modal-unsaved-cancel" type="button" class="btn-ghost">留在当前文件</button>
+        <button id="modal-unsaved-discard" type="button" class="btn-danger">放弃改动</button>
+        <button id="modal-unsaved-save" type="button" class="btn-primary">保存并继续</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="context-dialog" class="modal-dialog modal-wide">
+    <div class="modal-card">
+      <div class="modal-head-row">
+        <h3 class="modal-title">已附带给 AI 对话的上下文</h3>
+        <button id="context-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <div id="context-items" class="context-list"></div>
+      <div class="modal-actions">
+        <button id="context-cancel" type="button" class="btn-ghost">关闭</button>
+        <button id="context-apply" type="button" class="btn-primary">同步到对话上下文</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-conflict" class="modal-dialog modal-xl">
+    <div class="modal-card">
+      <div class="modal-head-row">
+        <h3 id="modal-conflict-title" class="modal-title">外部变更对比</h3>
+        <button id="modal-conflict-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <p id="modal-conflict-desc" class="modal-desc"></p>
+      <div id="modal-conflict-diff" class="conflict-diff"></div>
+      <div class="modal-actions">
+        <button id="modal-conflict-keep" type="button" class="btn-ghost">保留编辑器版本</button>
+        <button id="modal-conflict-overwrite" type="button" class="btn-danger">用编辑器版本覆盖磁盘</button>
+        <button id="modal-conflict-reload" type="button" class="btn-primary">采用磁盘最新版本</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ==================== 项目与索引管理弹窗 ==================== -->
+  <dialog id="modal-projects" class="modal-dialog modal-xl">
+    <div class="modal-card projects-modal-card">
+      <div class="modal-head-row">
+        <div>
+          <h3 class="modal-title">项目与代码索引管理</h3>
+          <p class="modal-desc">所有扫描均为「纯索引模式（--index-only）」，不会往你的仓库写入任何 AGENTS.md、CLAUDE.md 或配置目录。</p>
+        </div>
+        <button id="btn-close-projects" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+
+      <form id="scan-custom-form" class="scan-custom-form">
+        <input id="custom-repo-input" type="text" placeholder="输入本地 Git 仓库或项目绝对路径，立即建立索引并切换…" />
+        <button class="btn-primary" type="submit">扫描并导入</button>
+        <button id="btn-refresh-projects" class="btn-ghost" type="button">刷新列表</button>
+        <button id="btn-prune-missing" class="btn-ghost" type="button">清理失效目录</button>
+      </form>
+
+      <div id="scan-log-panel" class="scan-log-panel" hidden>
+        <div class="scan-log-head">
+          <span id="scan-log-title">扫描日志</span>
+          <span id="scan-log-status" class="badge">running</span>
+        </div>
+        <pre id="scan-log-pre" class="scan-log-pre"></pre>
+      </div>
+
+      <div id="project-grid" class="project-grid"></div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-atlas-delete" class="modal-dialog">
+    <div class="modal-card">
+      <h3 class="modal-title">删除项目索引</h3>
+      <p id="modal-atlas-delete-desc" class="modal-desc"></p>
+      <div class="modal-actions">
+        <button id="btn-atlas-del-cancel" type="button" class="btn-ghost">取消</button>
+        <button id="btn-atlas-del-index-only" type="button" class="btn-primary">仅删代码索引（保留业务路线）</button>
+        <button id="btn-atlas-del-all" type="button" class="btn-danger">全部删除</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-new-flow" class="modal-dialog" aria-labelledby="modal-new-flow-title">
+    <form id="new-flow-form" class="modal-card">
+      <h3 id="modal-new-flow-title" class="modal-title">新建业务功能</h3>
+      <label class="field-label" for="new-flow-title">
+        <span>业务名称</span>
+        <input id="new-flow-title" name="title" type="text" required autofocus placeholder="例如：用户取消待付款订单" />
+      </label>
+      <label class="field-label" for="new-flow-domain">
+        <span>所属模块（用 / 分隔）</span>
+        <input id="new-flow-domain" name="domainPath" type="text" placeholder="例如：交易 / 订单" />
+      </label>
+      <label class="field-label" for="new-flow-entry">
+        <span>触发入口（可选）</span>
+        <input id="new-flow-entry" name="entryLabel" type="text" placeholder="例如：订单详情页 → 取消订单按钮" />
+      </label>
+      <label class="field-label" for="new-flow-desc">
+        <span>业务说明</span>
+        <textarea id="new-flow-desc" name="description" rows="3" placeholder="简述这个业务解决什么问题、从哪开始、到哪结束"></textarea>
+      </label>
+      <div class="modal-actions">
+        <button id="btn-new-flow-cancel" type="button" class="btn-ghost">取消</button>
+        <button id="btn-new-flow-submit" class="btn-primary" type="submit">创建业务</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modal-project-overview" class="modal-dialog modal-wide" aria-labelledby="modal-overview-title">
+    <form id="project-overview-form" class="modal-card">
+      <h3 id="modal-overview-title" class="modal-title">编辑项目业务概览</h3>
+      <label class="field-label" for="ov-summary">
+        <span>一句话定位（项目是干嘛的）</span>
+        <input id="ov-summary" name="summary" type="text" required autofocus placeholder="例如：面向多端商城的订单与库存履约系统" />
+      </label>
+      <label class="field-label" for="ov-problem">
+        <span>核心解决什么问题</span>
+        <textarea id="ov-problem" name="problemSolved" rows="2" required placeholder="例如：打通前端下单交互、订单状态机校验与库存预占释放闭环"></textarea>
+      </label>
+      <label class="field-label" for="ov-actors">
+        <span>主要参与角色（逗号分隔）</span>
+        <input id="ov-actors" name="actors" type="text" placeholder="例如：买家, 运营人员, 定时调度任务" />
+      </label>
+      <label class="field-label" for="ov-modules">
+        <span>前后端模块分工（每行一条：目录 | 角色(frontend/backend/shared) | 技术栈 | 职责说明）</span>
+        <textarea id="ov-modules" name="modules" rows="4" placeholder="web-ui | frontend | Vue3 + Vite | 买家下单与订单详情交互页面&#10;java-serve | backend | Java Spring | 订单状态机、库存扣减与超时关单任务"></textarea>
+      </label>
+      <div class="modal-actions">
+        <button id="btn-overview-cancel" type="button" class="btn-ghost">取消</button>
+        <button class="btn-primary" type="submit">保存概览</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modal-export" class="modal-dialog modal-wide">
+    <div class="modal-card">
+      <div class="modal-head-row">
+        <h3 id="modal-export-title" class="modal-title">导出业务路线文档</h3>
+        <button id="btn-export-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <textarea id="modal-export-text" class="export-textarea" rows="16" readonly></textarea>
+      <div class="modal-actions">
+        <button id="btn-export-copy" type="button" class="btn-primary">复制 Markdown + Mermaid</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 编辑器选中文本浮动“附带到对话”胶囊 -->
+  <button id="selection-pill" class="selection-pill" type="button" hidden>
+    <span>附带选中片段到对话</span>
+    <kbd>⌘⇧L</kbd>
+  </button>
+
+  <!-- 全局轻提示 -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./main.ts"></script>
+</body>
+</html>
