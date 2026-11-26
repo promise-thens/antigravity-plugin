@@ -191,7 +191,11 @@ const editorUiTheme = EditorView.theme({
     borderLeftColor: 'var(--fg-accent)',
     borderLeftWidth: '2px',
   },
-  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': {
+  // 使用与 CodeMirror 内置 &light.cm-focused 同等级别的选择器权重，确保暗色下选区背景不会退回浅紫灰 #d7d4f0
+  '& > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground': {
+    backgroundColor: 'var(--editor-selection-unfocused)',
+  },
+  '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-content ::selection': {
     backgroundColor: 'var(--editor-selection)',
   },
   '.cm-gutters': {
@@ -205,10 +209,10 @@ const editorUiTheme = EditorView.theme({
     minWidth: '38px',
     fontSize: '11.5px',
   },
-  '.cm-activeLine': {
+  '&.cm-editor .cm-activeLine': {
     backgroundColor: 'var(--editor-active-line)',
   },
-  '.cm-activeLineGutter': {
+  '&.cm-editor .cm-activeLineGutter': {
     backgroundColor: 'transparent',
     color: 'var(--fg-primary)',
     fontWeight: '600',
@@ -217,6 +221,9 @@ const editorUiTheme = EditorView.theme({
     backgroundColor: 'var(--editor-match)',
     outline: '1px solid var(--bd-primary)',
     borderRadius: '2px',
+  },
+  '.cm-selectionMatch': {
+    backgroundColor: 'var(--editor-match)',
   },
   '.cm-panels': {
     backgroundColor: 'var(--bg-chrome)',

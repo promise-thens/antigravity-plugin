@@ -10,24 +10,53 @@ import type {
   GraphNodeData,
   GraphPayload,
   LinkedBusinessFlowRef,
+  PickFoldersResult,
   ProjectBusinessOverview,
   ProjectInfo,
   ProjectModuleNote,
+  RouteSummary,
   ScanJob,
+  SearchHit,
+  SearchResults,
+  SymbolGraphViewMode,
   SymbolHit,
+  TreeEntry,
+  WorkspaceGroup,
 } from '../shared/protocol.js';
 import { AtlasTreeView } from './atlas-tree.js';
 import type { AppBridge } from './bridge.js';
 import { GraphCanvas } from './graph-canvas.js';
 import { renderHighlightedSnippet } from './highlight.js';
+import { createFileIcon, createFolderIcon } from './icons.js';
 import {
   BusinessMindMap,
   buildBusinessMindMapTree,
   type MindMapNode,
 } from './mindmap-canvas.js';
+import type { Reference } from './references.js';
 import { StackView } from './stack-view.js';
 
+/** 将文件相对路径统一为 POSIX 正斜杠格式并去除前导斜杠 */
+function normalizeRelPath(rawPath?: string): string {
+  return (rawPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
+}
+
 export type CodeDisplayView = 'vertical' | 'horizontal' | 'stack';
+
+const BIZ_TRIGGER_LABELS: Record<string, string> = {
+  ui_action: '界面操作',
+  api: '接口调用',
+  cron: '定时任务',
+  event: '事件/消息',
+  webhook: '外部回调',
+  manual: '手工整理',
+};
+
+const BIZ_CONFIDENCE_META: Record<string, { label: string; cls: string }> = {
+  verified: { label: '✅ 源码实锤', cls: 'is-fresh' },
+  inferred: { label: '💡 合理推断', cls: 'is-info' },
+  unconfirmed: { label: '⚠️ 待确认', cls: 'is-stale' },
+};
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -60,8 +89,50 @@ export interface AtlasControllerCallbacks {
   onSwitchRoot: (repoPath: string) => Promise<void>;
   onSwitchTab: (tab: DevAtlasTab) => void;
   onProjectsUpdated: (projects: ProjectInfo[]) => void;
+  onGroupsUpdated: (groups: WorkspaceGroup[], switchToRoot?: string) => void;
+  onAttachReference: (item: Reference) => void;
   showToast: (message: string, kind?: 'info' | 'success' | 'error') => void;
 }
+
+/** 右键“研究此线”支持的分析视角 */
+export type ResearchAngle = 'deep' | 'trace' | 'risk' | 'impact' | 'contract';
+
+/** 各研究视角对应的展示标题与精细化提示词指令 */
+const RESEARCH_ANGLES: Record<ResearchAngle, { label: string; instruction: string }> = {
+  deep: {
+    label: '全面深度研究',
+    instruction:
+      '请围绕这条线展开全面深度研究：结合上下游源码与数据流，梳清触发入口、核心处理逻辑、持久化/副作用及返回结果，并总结关键设计与注意点。',
+  },
+  trace: {
+    label: '追通完整实现链路',
+    instruction:
+      '请顺着这条线把完整源码调用链追通：从前端交互/接口入口（或事件触发）一路追到后端处理、内部函数调用与数据存储读写，标注关键文件路径、符号名称及参数流转。',
+  },
+  risk: {
+    label: '排查边界与潜在隐患',
+    instruction:
+      '请重点排查这条线上的边界条件与潜在隐患：关注异常分支、空值与并发一致性、权限或参数校验遗漏、超时重试与失败兜底逻辑，并给出具体源码依据。',
+  },
+  impact: {
+    label: '评估改动影响面',
+    instruction:
+      '请评估修改这条线会影响哪些上下游模块：列出直接与间接调用方、共享数据结构或接口契约、跨端配对及关联业务流程，并给出修改与回归验证建议。',
+  },
+  contract: {
+    label: '核对字段与计算口径',
+    instruction:
+      '请重点核对这条线涉及的接口入参/出参字段、类型定义、状态枚举与关键计算/过滤口径，确认前后端或跨模块间是否存在命名差异、单位不一致或隐式默认值。',
+  },
+};
+
+/** 通用节点右键菜单挂载的目标实体描述 */
+type AtlasContextTarget =
+  | { source: 'biz-mindmap' | 'biz-outline'; node: MindMapNode }
+  | { source: 'biz-outline-root' }
+  | { source: 'biz-outline-domain'; domainPath: string }
+  | { source: 'biz-outline-flow'; flow: BusinessFlow }
+  | { source: 'code-graph' | 'code-stack'; node: GraphNodeData };
 
 /**
  * 代码路线 / 业务路线 / 索引管理子控制器：
@@ -72,9 +143,18 @@ export class AtlasController {
   private readonly callbacks: AtlasControllerCallbacks;
 
   private activeRepoPath = '';
+  private activeGroup: WorkspaceGroup | null = null;
+  private workspaceGroups: WorkspaceGroup[] = [];
+  private recentRoots: string[] = [];
+  private activeWorkspaces: string[] = [];
+  private editingGroupId: string | null = null;
+  private draftGroupFolders: Array<{ path: string; alias: string }> = [];
+  private groupNameManuallyEdited = false;
   private projects: ProjectInfo[] = [];
   private projectsLoaded = false;
-  private currentMode: CodeBrowseMode = 'processes';
+  private currentMode: CodeBrowseMode = 'files';
+  private symbolGraphViewMode: SymbolGraphViewMode = 'trace';
+  private lastSymbolTarget: { uid?: string; name?: string; filePath?: string } | null = null;
   private codeDisplayView: CodeDisplayView = 'vertical';
   private catalog: CodeCatalog | null = null;
   private symbolSearchHits: SymbolHit[] = [];
@@ -83,15 +163,33 @@ export class AtlasController {
   private activeSymbolUid = '';
   private currentCodeGraph: GraphPayload | null = null;
   private selectedCodeNode: GraphNodeData | null = null;
+  // 「项目文件」完整目录树缓存与展开状态
+  private fileDirCache = new Map<string, TreeEntry[]>();
+  private fileDirLoading = new Set<string>();
+  private expandedFileDirs = new Set<string>();
+  private expandedFiles = new Set<string>();
+  private fileSymbolsCache = new Map<string, SymbolHit[]>();
+  private fileSymbolsLoading = new Set<string>();
+  private fileSearchHits: SearchHit[] = [];
+  private fileSearchTruncated = false;
+  private fileSearchSeq = 0;
+  private activeFileRelPath = '';
+  private catalogRouteByFile = new Map<string, RouteSummary[]>();
+  private catalogEntryCountByDir = new Map<string, number>();
+  private lastRenderedMode: CodeBrowseMode = 'files';
   private businessFlows: BusinessFlow[] = [];
   private projectOverview: ProjectBusinessOverview | null = null;
   private editingFlowMetaId: string | null = null;
   private linkedBizSeq = 0;
+  private bizSnippetRenderToken = 0;
+  private readonly bizSnippetCache = new Map<string, CodeSnippetResult>();
   private selectedBizNodeId = 'root';
   private expandedBizNodes = new Set<string>();
   private bizExpandedInitialized = false;
   private allStepsExpanded = false;
   private isEditingBizStep = false;
+  /** 防止切回工作台触发并发静默刷新 */
+  private isRefreshingBizFlows = false;
   private currentMindMapRoot: MindMapNode | null = null;
   private pendingBizJump: { flowId: string; stepId?: string } | null = null;
   private pendingDeleteProject: ProjectInfo | null = null;
@@ -127,6 +225,9 @@ export class AtlasController {
   private readonly btnViewVertical = el<HTMLButtonElement>('btn-view-vertical');
   private readonly btnViewHorizontal = el<HTMLButtonElement>('btn-view-horizontal');
   private readonly btnViewStack = el<HTMLButtonElement>('btn-view-stack');
+  private readonly symbolScopeToggle = el<HTMLDivElement>('symbol-scope-toggle');
+  private readonly btnSymbolTrace = el<HTMLButtonElement>('btn-symbol-trace');
+  private readonly btnSymbolNeighbors = el<HTMLButtonElement>('btn-symbol-neighbors');
   private readonly canvasZoomControls = el<HTMLDivElement>('canvas-zoom-controls');
   private readonly btnCodeZoomOut = el<HTMLButtonElement>('btn-code-zoom-out');
   private readonly btnCodeFit = el<HTMLButtonElement>('btn-code-fit');
@@ -154,6 +255,7 @@ export class AtlasController {
   private readonly btnNewBusinessFlow = el<HTMLButtonElement>('btn-new-business-flow');
   private readonly btnExportBizTree = el<HTMLButtonElement>('btn-export-biz-tree');
   private readonly btnAiDiscoverProject = el<HTMLButtonElement>('btn-ai-discover-project');
+  private readonly btnBizSyncStale = el<HTMLButtonElement>('btn-biz-sync-stale');
   private readonly btnBizToggleSteps = el<HTMLButtonElement>('btn-biz-toggle-steps');
   private readonly btnBizFit = el<HTMLButtonElement>('btn-biz-fit');
   private readonly bizSearchInput = el<HTMLInputElement>('biz-search-input');
@@ -167,7 +269,11 @@ export class AtlasController {
   private readonly bizReadPane = el<HTMLDivElement>('biz-read-pane');
   private readonly bizStepForm = el<HTMLFormElement>('biz-step-form');
   private readonly editStepTitle = el<HTMLInputElement>('edit-step-title');
+  private readonly editStepLane = el<HTMLInputElement>('edit-step-lane');
   private readonly editStepSummary = el<HTMLTextAreaElement>('edit-step-summary');
+  private readonly editStepFormula = el<HTMLInputElement>('edit-step-formula');
+  private readonly editStepRules = el<HTMLTextAreaElement>('edit-step-rules');
+  private readonly editStepUiEffect = el<HTMLTextAreaElement>('edit-step-ui-effect');
   private readonly editStepCondition = el<HTMLInputElement>('edit-step-condition');
   private readonly editStepError = el<HTMLInputElement>('edit-step-error');
   private readonly btnCancelStepEdit = el<HTMLButtonElement>('btn-cancel-step-edit');
@@ -185,6 +291,23 @@ export class AtlasController {
   private readonly scanLogStatus = el<HTMLSpanElement>('scan-log-status');
   private readonly scanLogPre = el<HTMLPreElement>('scan-log-pre');
   private readonly projectGrid = el<HTMLDivElement>('project-grid');
+
+  // 组合多文件夹工作区弹窗 DOM
+  private readonly btnNewWorkspaceGroup = el<HTMLButtonElement>('btn-new-workspace-group');
+  private readonly modalWorkspaceGroup = el<HTMLDialogElement>('modal-workspace-group');
+  private readonly workspaceGroupForm = el<HTMLFormElement>('workspace-group-form');
+  private readonly modalGroupTitle = el<HTMLHeadingElement>('modal-group-title');
+  private readonly btnGroupClose = el<HTMLButtonElement>('btn-group-close');
+  private readonly groupNameInput = el<HTMLInputElement>('group-name-input');
+  private readonly btnPickNativeFolders = el<HTMLButtonElement>('btn-pick-native-folders');
+  private readonly groupFolderPathInput = el<HTMLInputElement>('group-folder-path-input');
+  private readonly btnAddGroupFolder = el<HTMLButtonElement>('btn-add-group-folder');
+  private readonly groupQuickPicksWrap = el<HTMLDivElement>('group-quick-picks-wrap');
+  private readonly groupQuickPicks = el<HTMLDivElement>('group-quick-picks');
+  private readonly groupSelectedFolders = el<HTMLDivElement>('group-selected-folders');
+  private readonly chkGroupAutoScan = el<HTMLInputElement>('chk-group-auto-scan');
+  private readonly btnDeleteGroup = el<HTMLButtonElement>('btn-delete-group');
+  private readonly btnGroupCancel = el<HTMLButtonElement>('btn-group-cancel');
 
   private readonly modalAtlasDelete = el<HTMLDialogElement>('modal-atlas-delete');
   private readonly modalAtlasDeleteDesc = el<HTMLParagraphElement>('modal-atlas-delete-desc');
@@ -215,6 +338,14 @@ export class AtlasController {
   private readonly modalExportText = el<HTMLTextAreaElement>('modal-export-text');
   private readonly btnExportCopy = el<HTMLButtonElement>('btn-export-copy');
   private readonly btnExportClose = el<HTMLButtonElement>('btn-export-close');
+  // 节点右键上下文菜单与左侧业务大纲容器引用
+  private readonly atlasContextMenu = el<HTMLDivElement>('atlas-context-menu');
+  private readonly atlasCtxTitle = el<HTMLDivElement>('atlas-ctx-title');
+  private readonly atlasCtxResearchWrap = el<HTMLDivElement>('atlas-ctx-research-wrap');
+  private readonly atlasCtxSepExtra = el<HTMLHRElement>('atlas-ctx-sep-extra');
+  private readonly atlasCtxOpenSource = el<HTMLButtonElement>('atlas-ctx-open-source');
+  private readonly bizOutlineList = el<HTMLElement>('biz-list');
+  private activeContextTarget: AtlasContextTarget | null = null;
 
   constructor(bridge: AppBridge, callbacks: AtlasControllerCallbacks) {
     this.bridge = bridge;
@@ -226,8 +357,6 @@ export class AtlasController {
     const onDoubleClickNode = (node: GraphNodeData) => {
       const linkedProc = node.meta?.processName;
       if (typeof linkedProc === 'string' && linkedProc) {
-        this.currentMode = 'processes';
-        this.syncModeButtons();
         void this.openProcessGraph(linkedProc);
         return;
       }
@@ -249,6 +378,9 @@ export class AtlasController {
           void this.renderCodeInspector(node);
         },
         onDoubleClickNode,
+        onContextMenuNode: (node, ev) => {
+          this.openContextMenu({ source: 'code-graph', node }, ev);
+        },
       },
       'vertical',
     );
@@ -260,6 +392,9 @@ export class AtlasController {
         void this.renderCodeInspector(node);
       },
       onDoubleClickNode,
+      onContextMenuNode: (node, ev) => {
+        this.openContextMenu({ source: 'code-stack', node }, ev);
+      },
     });
 
     this.bizMindMap = new BusinessMindMap(this.bizMindMapStage, {
@@ -272,10 +407,53 @@ export class AtlasController {
       onToggleExpand: (nodeId) => {
         this.toggleMindMapNodeExpand(nodeId);
       },
+      onContextMenuNode: (node, ev) => {
+        this.openContextMenu({ source: 'biz-mindmap', node }, ev);
+      },
     });
 
     this.bindEvents();
+    this.syncModeButtons();
     this.syncHostCapabilities();
+  }
+
+  /** 清空「项目文件」完整目录树的所有懒加载缓存与展开记忆 */
+  private resetFileTreeState(): void {
+    this.fileDirCache.clear();
+    this.fileDirLoading.clear();
+    this.expandedFileDirs.clear();
+    this.expandedFiles.clear();
+    this.fileSymbolsCache.clear();
+    this.fileSymbolsLoading.clear();
+    this.fileSearchHits = [];
+    this.fileSearchTruncated = false;
+    this.fileSearchSeq += 1;
+    this.activeFileRelPath = '';
+  }
+
+  /** 根据已加载的 CodeCatalog 重建按文件与目录归档的接口路由快捷索引 */
+  private rebuildCatalogFileIndex(): void {
+    this.catalogRouteByFile.clear();
+    this.catalogEntryCountByDir.clear();
+    if (!this.catalog) return;
+
+    const bumpDirCount = (relFile: string) => {
+      const parts = relFile.split('/').filter(Boolean);
+      let dir = '';
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        dir = dir ? `${dir}/${parts[i]}` : parts[i];
+        this.catalogEntryCountByDir.set(dir, (this.catalogEntryCountByDir.get(dir) ?? 0) + 1);
+      }
+    };
+
+    for (const route of this.catalog.routes) {
+      const fp = normalizeRelPath(route.handler);
+      if (!fp) continue;
+      const list = this.catalogRouteByFile.get(fp);
+      if (list) list.push(route);
+      else this.catalogRouteByFile.set(fp, [route]);
+      bumpDirCount(fp);
+    }
   }
 
   /** 根据宿主能力更新对话交互按钮显示状态 */
@@ -289,17 +467,38 @@ export class AtlasController {
     this.btnEmptyAiDiscover.textContent = aiLabel;
   }
 
-  /** 切换当前项目根目录时重置目录树与图谱缓存 */
-  setActiveRoot(repoPath: string): void {
-    if (this.activeRepoPath === repoPath) return;
+  /** 同步顶栏透传的组合项目、常用路径与活跃工作区元信息 */
+  setWorkspaceMeta(meta: {
+    workspaceGroups: WorkspaceGroup[];
+    recentRoots: string[];
+    activeWorkspaces: string[];
+  }): void {
+    this.workspaceGroups = meta.workspaceGroups;
+    this.recentRoots = meta.recentRoots;
+    this.activeWorkspaces = meta.activeWorkspaces;
+  }
+
+  /** 切换当前项目根目录时重置目录树与图谱缓存（支持组合项目原地变更成员时刷新） */
+  setActiveRoot(repoPath: string, activeGroup: WorkspaceGroup | null = null): void {
+    const sameRoot = this.activeRepoPath === repoPath;
+    const sameGroupVer =
+      (this.activeGroup?.updatedAt || '') === (activeGroup?.updatedAt || '') &&
+      (this.activeGroup?.folders.length || 0) === (activeGroup?.folders.length || 0);
+    if (sameRoot && (!activeGroup || sameGroupVer)) return;
     this.activeRepoPath = repoPath;
+    this.activeGroup = activeGroup;
     this.catalog = null;
     this.symbolSearchHits = [];
     this.activeProcessId = '';
     this.activeRouteName = '';
     this.activeSymbolUid = '';
+    this.lastSymbolTarget = null;
     this.currentCodeGraph = null;
     this.selectedCodeNode = null;
+    this.symbolScopeToggle.hidden = true;
+    this.resetFileTreeState();
+    this.catalogRouteByFile.clear();
+    this.catalogEntryCountByDir.clear();
     this.businessFlows = [];
     this.projectOverview = null;
     this.editingFlowMetaId = null;
@@ -308,6 +507,7 @@ export class AtlasController {
     this.bizExpandedInitialized = false;
     this.allStepsExpanded = false;
     this.isEditingBizStep = false;
+    this.bizSnippetCache.clear();
     this.currentMindMapRoot = null;
     this.pendingBizJump = null;
     this.codeLinkedBizBox.hidden = true;
@@ -367,17 +567,21 @@ export class AtlasController {
 
     await this.ensureProjectsLoaded();
     if (options?.mode) {
-      this.currentMode = options.mode;
+      // 历史调用传入 'processes' 时统一映射为「项目文件」，保持三栏简洁心智
+      this.currentMode = options.mode === 'processes' ? 'files' : options.mode;
       this.syncModeButtons();
     }
 
     if (tab === 'code') {
       if (this.codeDisplayView !== 'stack') this.codeCanvas.fitView();
+      if (this.currentMode === 'files' && this.activeRepoPath) {
+        void this.ensureFileDirLoaded('');
+      }
       await this.loadCodeCatalogIfNeeded();
       if (options?.target) {
-        if (this.currentMode === 'routes') await this.openRouteGraph(options.target);
-        else if (this.currentMode === 'symbols') await this.openSymbolGraph({ name: options.target });
-        else await this.openProcessGraph(options.target);
+        if (options.mode === 'routes') await this.openRouteGraph(options.target);
+        else if (options.mode === 'processes') await this.openProcessGraph(options.target);
+        else await this.openSymbolGraph({ name: options.target });
       }
     } else if (tab === 'business') {
       this.bizMindMap.fitView();
@@ -385,60 +589,46 @@ export class AtlasController {
     }
   }
 
-  /** 从文件编辑器一键跳转到该文件相关的代码路线 */
+  /** 从文件编辑器一键跳转到「项目文件」目录树定位并打开该文件的路由或首个实时执行流 */
   async inspectFileInCodeTab(relPath: string): Promise<void> {
-    const fileName = relPath.split('/').pop() || relPath;
-    this.codeSearchInput.value = fileName;
+    const norm = normalizeRelPath(relPath);
+    this.currentMode = 'files';
+    this.syncModeButtons();
+    this.codeSearchInput.value = '';
+    this.fileSearchHits = [];
+    this.fileSearchTruncated = false;
     this.callbacks.onSwitchTab('code');
+
     await this.ensureProjectsLoaded();
     await this.loadCodeCatalogIfNeeded();
 
-    const proj = this.currentProject();
-    if (!proj?.indexed || !this.catalog) return;
+    if (!norm || !this.activeRepoPath) return;
 
-    const matchProc = this.catalog.processes.find(
-      (p) => (!this.chkHideVendor.checked || !p.isVendor) && (p.entryFile || '').includes(relPath),
-    );
-    if (matchProc) {
-      this.currentMode = 'processes';
-      this.syncModeButtons();
-      this.renderCodeList();
-      await this.openProcessGraph(matchProc.name, matchProc.id);
-      return;
+    // 逐级展开文件所在的全部上级目录及目标文件自身
+    const parts = norm.split('/').filter(Boolean);
+    const dirsToLoad = [''];
+    let cur = '';
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i];
+      this.expandedFileDirs.add(cur);
+      dirsToLoad.push(cur);
     }
+    this.expandedFiles.add(norm);
+    this.activeFileRelPath = norm;
 
-    const matchRoute = this.catalog.routes.find((r) => r.handler.includes(relPath));
-    if (matchRoute) {
-      this.currentMode = 'routes';
-      this.syncModeButtons();
-      this.renderCodeList();
-      await this.openRouteGraph(matchRoute.route);
-      return;
-    }
-
-    this.currentMode = 'symbols';
-    this.syncModeButtons();
-    const res = await this.bridge
-      .callTool<{ hits: SymbolHit[] }>('app_search_symbols', {
-        repoPath: this.activeRepoPath,
-        query: relPath,
-        includeTests: this.chkIncludeTests.checked,
-      })
-      .catch(() => ({ hits: [] }));
-    this.symbolSearchHits = res.hits;
+    await Promise.all(dirsToLoad.map((d) => this.ensureFileDirLoaded(d)));
     this.renderCodeList();
-    if (res.hits[0]) {
-      await this.openSymbolGraph({
-        uid: res.hits[0].uid,
-        name: res.hits[0].name,
-        filePath: res.hits[0].filePath,
-      });
+
+    const proj = this.currentProject();
+    if (proj?.indexed) {
+      await this.ensureFileSymbolsLoaded(norm, false);
+      this.openFirstEntryInFile(norm);
     }
   }
 
   /** 打开「项目与索引管理」弹窗 */
   async openProjectsModal(): Promise<void> {
-    this.customRepoInput.value = this.activeRepoPath || '';
+    this.customRepoInput.value = this.activeRepoPath.startsWith('group:') ? '' : (this.activeRepoPath || '');
     this.modalProjects.showModal();
     await this.refreshProjects();
   }
@@ -462,12 +652,16 @@ export class AtlasController {
       return;
     }
     if (!proj.indexed) {
-      this.btnIndexStatus.textContent = '未建索引 · 点击扫描';
+      this.btnIndexStatus.textContent = proj.isGroup
+        ? `未建索引 (0/${proj.memberCount ?? 0})`
+        : '未建索引 · 点击扫描';
       this.btnIndexStatus.className = 'index-pill is-unindexed';
       return;
     }
     const badge = freshnessLabel(proj);
-    this.btnIndexStatus.textContent = badge.text;
+    this.btnIndexStatus.textContent = proj.isGroup
+      ? `${badge.text} (${proj.indexedMemberCount ?? 0}/${proj.memberCount ?? 0})`
+      : badge.text;
     this.btnIndexStatus.className = `index-pill ${badge.cls}`;
     this.btnIndexStatus.title = proj.freshnessHint || proj.repoPath;
   }
@@ -476,6 +670,7 @@ export class AtlasController {
     const proj = this.currentProject();
     if (!this.activeRepoPath || !proj?.indexed) {
       this.catalog = null;
+      this.rebuildCatalogFileIndex();
       this.renderCodeList();
       this.renderUnindexedGuide();
       return;
@@ -484,23 +679,53 @@ export class AtlasController {
       this.catalog = await this.bridge
         .callTool<CodeCatalog>('app_get_code_catalog', { repoPath: proj.repoPath })
         .catch(() => null);
+      this.rebuildCatalogFileIndex();
     }
     this.renderCodeList();
     if (this.catalog && !this.currentCodeGraph) {
-      const visibleProcs = this.chkHideVendor.checked
-        ? this.catalog.processes.filter((p) => !p.isVendor)
-        : this.catalog.processes;
-      const firstProc = visibleProcs[0] ?? this.catalog.processes[0];
-      if (this.currentMode === 'processes' && firstProc) {
-        await this.openProcessGraph(firstProc.name, firstProc.id);
-      } else if (this.currentMode === 'routes' && this.catalog.routes.length > 0) {
+      if (this.currentMode === 'routes' && this.catalog.routes.length > 0) {
         await this.openRouteGraph(this.catalog.routes[0].route);
+      } else if (this.currentMode === 'files') {
+        void this.ensureFileDirLoaded('');
+        this.renderIndexedReadyGuide(proj);
       }
+    }
+  }
+
+  /** 当项目已建立代码索引但尚未挑选具体文件或函数时，在画布展示清晰的使用引导 */
+  private renderIndexedReadyGuide(proj: ProjectInfo): void {
+    this.symbolScopeToggle.hidden = true;
+    this.codeCanvasEmpty.hidden = false;
+    this.codeCanvas.render(null);
+    this.stackView.render(null);
+    this.codeEmptyActions.textContent = '';
+
+    this.codeGraphTitle.textContent = `${proj.name} · 代码图谱已就绪`;
+    this.codeGraphSub.textContent =
+      '从左侧「项目文件」展开任意文件并选择函数，即可实时追踪多步执行流';
+    this.codeEmptyTitle.textContent = '已就绪 · 请从左侧选择项目文件与函数';
+    this.codeEmptyDesc.textContent =
+      '展开任意源码文件后，点击「函数 / 符号执行流」中的任意定义，将基于真实调用关系按需追踪完整多步调用链；也可切换「接口路由」查看跨端调用。';
+
+    if (this.catalog && this.catalog.routes.length > 0) {
+      const firstRoute = this.catalog.routes[0];
+      const routeBtn = document.createElement('button');
+      routeBtn.type = 'button';
+      routeBtn.className = 'btn btn-primary';
+      routeBtn.textContent = '查看首条接口路由';
+      routeBtn.addEventListener('click', () => {
+        this.currentMode = 'routes';
+        this.syncModeButtons();
+        this.renderCodeList();
+        void this.openRouteGraph(firstRoute.route);
+      });
+      this.codeEmptyActions.appendChild(routeBtn);
     }
   }
 
   /** 当当前对话项目尚未扫描索引时，提供一键扫描与已索引项目快捷跳转芯片 */
   private renderUnindexedGuide(): void {
+    this.symbolScopeToggle.hidden = true;
     this.codeCanvasEmpty.hidden = false;
     this.codeCanvas.render(null);
     this.stackView.render(null);
@@ -525,7 +750,9 @@ export class AtlasController {
       this.codeEmptyActions.appendChild(scanBtn);
     }
 
-    const otherIndexed = this.projects.filter((p) => p.indexed && p.repoPath !== targetPath);
+    const otherIndexed = this.projects.filter(
+      (p) => !p.isGroup && p.indexed && p.repoPath !== targetPath,
+    );
     if (otherIndexed.length > 0) {
       const wrap = document.createElement('div');
       wrap.className = 'quick-switch-chips';
@@ -559,8 +786,9 @@ export class AtlasController {
     }
   }
 
-  /** 从当前仓库路径提取可读项目名 */
+  /** 从当前仓库路径提取可读项目名（组合项目返回组合名称） */
   private currentRepoName(): string {
+    if (this.activeGroup) return this.activeGroup.name;
     const clean = this.activeRepoPath.replace(/[\\/]+$/, '');
     return clean.split('/').pop() || clean || '当前项目';
   }
@@ -603,6 +831,45 @@ export class AtlasController {
     this.rebuildAndRenderMindMap({ focusNodeId });
   }
 
+  /** 切回工作台时静默刷新业务路线，仅在数据确有变动时重绘，避免视图闪烁 */
+  async refreshBusinessFlowsSilently(): Promise<void> {
+    if (!this.activeRepoPath || this.isEditingBizStep || this.isRefreshingBizFlows) return;
+    const targetRepo = this.activeRepoPath;
+    this.isRefreshingBizFlows = true;
+    try {
+      const res = await this.bridge
+        .callTool<{ overview?: ProjectBusinessOverview | null; flows: BusinessFlow[] }>(
+          'app_list_business_flows',
+          { repoPath: targetRepo },
+        )
+        .catch(() => null);
+      if (!res || this.activeRepoPath !== targetRepo || this.isEditingBizStep) return;
+
+      const nextOverview = res.overview ?? null;
+      const prevSnapshot = JSON.stringify({
+        overview: this.projectOverview,
+        flows: this.businessFlows,
+      });
+      const nextSnapshot = JSON.stringify({
+        overview: nextOverview,
+        flows: res.flows,
+      });
+      if (prevSnapshot === nextSnapshot) return;
+
+      this.projectOverview = nextOverview;
+      this.businessFlows = res.flows;
+      if (!this.bizExpandedInitialized) {
+        for (const flow of this.businessFlows) {
+          this.ensureDomainExpanded(flow.domainPath || []);
+        }
+        this.bizExpandedInitialized = true;
+      }
+      this.rebuildAndRenderMindMap({ preserveViewport: true });
+    } finally {
+      this.isRefreshingBizFlows = false;
+    }
+  }
+
   /** 从代码视图一键跳转到业务思维导图中的对应业务功能或步骤 */
   private jumpToBusinessFlow(flowId: string, stepId?: string): void {
     this.pendingBizJump = { flowId, stepId };
@@ -626,10 +893,17 @@ export class AtlasController {
     this.modalProjectOverview.showModal();
   }
 
+  /** 同步代码浏览子模式（项目文件 / 接口路由 / 符号搜索）的激活态样式与搜索提示 */
   private syncModeButtons(): void {
     this.modeButtons.forEach((btn) => {
-      btn.classList.toggle('is-active', btn.dataset.mode === this.currentMode);
+      btn.classList.toggle('active', btn.dataset.mode === this.currentMode);
     });
+    const placeholderMap: Partial<Record<CodeBrowseMode, string>> = {
+      files: '搜索项目内任意文件名或目录路径…',
+      routes: '过滤接口 URL、控制器路径或函数名…',
+      symbols: '输入函数名、类名或文件路径搜索符号…',
+    };
+    this.codeSearchInput.placeholder = placeholderMap[this.currentMode] || placeholderMap.files!;
   }
 
   private setCodeDisplayView(view: CodeDisplayView): void {
@@ -651,47 +925,565 @@ export class AtlasController {
     }
   }
 
+  /** 创建单条接口路由的目录叶子按钮（供「项目文件」目录树及搜索结果复用） */
+  private createRouteLeafButton(route: RouteSummary): HTMLButtonElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `atlas-tree-leaf${route.route === this.activeRouteName ? ' is-selected' : ''}`;
+    btn.title = `${route.route}${route.fnName ? ` · ${route.fnName}()` : ''} (${route.handler})`;
+
+    const validMethodRe = /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|ALL|ANY|API|RPC|WS)$/i;
+    const rawRoute = route.route.trim();
+    const firstToken = rawRoute.split(/\s+/)[0] || '';
+    const explicitMethod = route.method?.trim() || '';
+    const methodName = (
+      validMethodRe.test(explicitMethod)
+        ? explicitMethod
+        : validMethodRe.test(firstToken)
+          ? firstToken
+          : 'API'
+    ).toUpperCase();
+    const mLower = methodName.toLowerCase();
+    const pill = document.createElement('span');
+    pill.className = `http-pill ${['get', 'post', 'put', 'patch', 'delete'].includes(mLower) ? `m-${mLower}` : ''}`;
+    pill.textContent = methodName;
+
+    const urlText = rawRoute.toUpperCase().startsWith(`${methodName} `)
+      ? rawRoute.slice(methodName.length + 1).trim()
+      : rawRoute;
+
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'atlas-leaf-title';
+    titleSpan.textContent = urlText;
+
+    btn.append(pill, titleSpan);
+    if (route.fnName) {
+      const fnSpan = document.createElement('span');
+      fnSpan.className = 'atlas-leaf-fn';
+      fnSpan.textContent = route.fnName;
+      btn.appendChild(fnSpan);
+    }
+    btn.addEventListener('click', () => {
+      void this.openRouteGraph(route.route);
+    });
+    return btn;
+  }
+
+  /** 按需拉取指定目录的直接子条目并缓存，供「项目文件」完整目录树展开 */
+  private async ensureFileDirLoaded(relPath: string): Promise<void> {
+    const repoPath = this.activeRepoPath;
+    if (!repoPath) return;
+    const norm = normalizeRelPath(relPath);
+    if (this.fileDirCache.has(norm) || this.fileDirLoading.has(norm)) return;
+
+    this.fileDirLoading.add(norm);
+    try {
+      const res = await this.bridge.callTool<{ relPath: string; entries: TreeEntry[] }>(
+        'app_list_dir',
+        { rootPath: repoPath, relPath: norm, showIgnored: false },
+      );
+      if (this.activeRepoPath !== repoPath) return;
+      this.fileDirCache.set(norm, res.entries || []);
+    } catch {
+      if (this.activeRepoPath !== repoPath) return;
+      this.fileDirCache.set(norm, []);
+    } finally {
+      this.fileDirLoading.delete(norm);
+      if (this.activeRepoPath === repoPath && this.currentMode === 'files') {
+        this.renderCodeList();
+      }
+    }
+  }
+
+  /** 按关键词搜索项目内真实文件与目录路径 */
+  private async searchProjectFiles(rawQuery: string): Promise<void> {
+    const repoPath = this.activeRepoPath;
+    const q = rawQuery.trim();
+    const seq = ++this.fileSearchSeq;
+    if (!repoPath || !q) {
+      this.fileSearchHits = [];
+      this.fileSearchTruncated = false;
+      if (this.currentMode === 'files') this.renderCodeList();
+      return;
+    }
+
+    try {
+      const res = await this.bridge.callTool<SearchResults>('app_search_files', {
+        rootPath: repoPath,
+        query: q,
+        mode: 'path',
+        showIgnored: false,
+      });
+      if (seq !== this.fileSearchSeq || this.activeRepoPath !== repoPath) return;
+      this.fileSearchHits = res.hits || [];
+      this.fileSearchTruncated = Boolean(res.truncated);
+    } catch {
+      if (seq !== this.fileSearchSeq || this.activeRepoPath !== repoPath) return;
+      this.fileSearchHits = [];
+      this.fileSearchTruncated = false;
+    }
+    if (this.currentMode === 'files') {
+      this.renderCodeList();
+    }
+  }
+
+  /** 按文件打开右侧画布中优先级最高的第一个代码入口（接口路由 -> 函数/方法实时执行流 -> 首个符号） */
+  private openFirstEntryInFile(relPath: string): void {
+    const routes = this.catalogRouteByFile.get(relPath) || [];
+    if (routes.length > 0) {
+      void this.openRouteGraph(routes[0].route);
+      return;
+    }
+    const syms = this.fileSymbolsCache.get(relPath) || [];
+    if (syms.length > 0) {
+      const primary =
+        syms.find((s) => s.kind === 'Function' || s.kind === 'Method') ?? syms[0];
+      void this.openSymbolGraph({
+        uid: primary.uid,
+        name: primary.name,
+        filePath: primary.filePath,
+      });
+    }
+  }
+
+  /** 按需拉取单个源码文件内部的全部函数/方法/类/路由符号并缓存 */
+  private async ensureFileSymbolsLoaded(relPath: string, autoOpenFirst = false): Promise<void> {
+    const repoPath = this.activeRepoPath;
+    const proj = this.currentProject();
+    if (!repoPath || !proj?.indexed) return;
+
+    const norm = normalizeRelPath(relPath);
+    if (!norm) return;
+    if (this.fileSymbolsCache.has(norm)) {
+      if (autoOpenFirst && this.activeFileRelPath === norm && this.expandedFiles.has(norm)) {
+        this.openFirstEntryInFile(norm);
+      }
+      return;
+    }
+    if (this.fileSymbolsLoading.has(norm)) return;
+
+    this.fileSymbolsLoading.add(norm);
+    try {
+      const res = await this.bridge.callTool<{ hits: SymbolHit[] }>('app_get_file_symbols', {
+        repoPath,
+        filePath: norm,
+        includeTests: this.chkIncludeTests.checked,
+      });
+      if (this.activeRepoPath !== repoPath) return;
+      this.fileSymbolsCache.set(norm, res.hits || []);
+      if (autoOpenFirst && this.activeFileRelPath === norm && this.expandedFiles.has(norm)) {
+        this.openFirstEntryInFile(norm);
+      }
+    } catch {
+      if (this.activeRepoPath !== repoPath) return;
+      this.fileSymbolsCache.set(norm, []);
+    } finally {
+      this.fileSymbolsLoading.delete(norm);
+      if (this.activeRepoPath === repoPath && this.currentMode === 'files') {
+        this.renderCodeList();
+      }
+    }
+  }
+
+  /** 构建「项目文件」模式下的单个文件可展开节点，展开后列出接口路由与函数/符号实时执行流入口 */
+  private buildProjectFileNode(
+    filePath: string,
+    displayName: string,
+    depth: number,
+    isIndexed: boolean,
+  ): HTMLElement {
+    const norm = normalizeRelPath(filePath);
+    const details = document.createElement('details');
+    details.className = 'atlas-tree-node is-file-group';
+    const isOpen = this.expandedFiles.has(norm);
+    if (isOpen) details.open = true;
+
+    const routes = this.catalogRouteByFile.get(norm) || [];
+    const cachedSyms = this.fileSymbolsCache.get(norm);
+    const symItems = cachedSyms
+      ? cachedSyms.filter(
+          (s) => s.kind !== 'Route' || !routes.some((r) => r.route.includes(s.name)),
+        )
+      : undefined;
+
+    const summary = document.createElement('summary');
+    summary.className = `atlas-tree-summary${this.activeFileRelPath === norm ? ' is-selected' : ''}`;
+    summary.style.paddingLeft = `${depth * 14 + 6}px`;
+
+    const chevron = document.createElement('span');
+    chevron.className = 'atlas-tree-chevron';
+    chevron.setAttribute('aria-hidden', 'true');
+    chevron.textContent = '▸';
+
+    const icon = createFileIcon(displayName);
+    const nameEl = document.createElement('span');
+    nameEl.className = 'atlas-tree-name';
+    nameEl.textContent = displayName;
+    nameEl.title = norm;
+
+    summary.append(chevron, icon, nameEl);
+
+    const badgeTotal = symItems
+      ? new Set([
+          ...routes.map((r) => `r:${r.route}`),
+          ...symItems.map((s) => `s:${s.uid}`),
+        ]).size
+      : routes.length;
+    if (badgeTotal > 0) {
+      const countEl = document.createElement('span');
+      countEl.className = 'atlas-tree-count';
+      countEl.textContent = String(badgeTotal);
+      summary.appendChild(countEl);
+    }
+
+    const leafBox = document.createElement('div');
+    leafBox.className = 'atlas-tree-leaves';
+    leafBox.style.paddingLeft = `${(depth + 1) * 14 + 8}px`;
+
+    const populateFileBody = () => {
+      leafBox.textContent = '';
+
+      if (routes.length > 0) {
+        const label = document.createElement('div');
+        label.className = 'atlas-file-section-label';
+        label.textContent = `接口路由 (${routes.length})`;
+        leafBox.appendChild(label);
+        for (const route of routes) {
+          leafBox.appendChild(this.createRouteLeafButton(route));
+        }
+      }
+
+      if (!isIndexed) {
+        const row = document.createElement('div');
+        row.className = 'atlas-file-empty-row';
+        const tip = document.createElement('span');
+        tip.textContent = '未建索引';
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'btn-ghost btn-xs';
+        openBtn.textContent = '打开源码';
+        openBtn.addEventListener('click', () => {
+          void this.callbacks.onOpenFileInEditor(norm);
+        });
+        row.append(tip, openBtn);
+        leafBox.appendChild(row);
+        return;
+      }
+
+      if (this.fileSymbolsLoading.has(norm) || symItems === undefined) {
+        if (isOpen && !this.fileSymbolsLoading.has(norm)) {
+          // 若文件处于展开状态但缓存被清空（如切换「含测试」或重扫后切回），自动补拉一次符号
+          void this.ensureFileSymbolsLoaded(norm, false);
+        }
+        const loading = document.createElement('div');
+        loading.className = 'atlas-file-empty-row';
+        loading.textContent = '正在加载文件内符号…';
+        leafBox.appendChild(loading);
+        return;
+      }
+
+      if (symItems.length > 0) {
+        const label = document.createElement('div');
+        label.className = 'atlas-file-section-label';
+        label.textContent = `函数 / 符号执行流 (${symItems.length})`;
+        leafBox.appendChild(label);
+        for (const sym of symItems) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `atlas-tree-leaf${sym.uid === this.activeSymbolUid ? ' is-selected' : ''}`;
+          btn.title = `${sym.name} (${sym.kind}) · ${norm}${sym.startLine ? `:${sym.startLine}` : ''}`;
+          const kindPill = document.createElement('span');
+          kindPill.className = 'atlas-kind-pill';
+          kindPill.textContent = sym.kind;
+          const titleSpan = document.createElement('span');
+          titleSpan.className = 'atlas-leaf-title';
+          titleSpan.textContent = sym.name;
+          btn.append(kindPill, titleSpan);
+          if (sym.startLine) {
+            const lineSpan = document.createElement('span');
+            lineSpan.className = 'atlas-leaf-badge';
+            lineSpan.textContent = `:${sym.startLine}`;
+            btn.appendChild(lineSpan);
+          }
+          btn.addEventListener('click', () => {
+            void this.openSymbolGraph({ uid: sym.uid, name: sym.name, filePath: sym.filePath });
+          });
+          leafBox.appendChild(btn);
+        }
+      } else if (routes.length === 0) {
+        const row = document.createElement('div');
+        row.className = 'atlas-file-empty-row';
+        const tip = document.createElement('span');
+        tip.textContent = '该文件无索引符号';
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'btn-ghost btn-xs';
+        openBtn.textContent = '打开源码';
+        openBtn.addEventListener('click', () => {
+          void this.callbacks.onOpenFileInEditor(norm);
+        });
+        row.append(tip, openBtn);
+        leafBox.appendChild(row);
+      }
+    };
+
+    if (isOpen) {
+      populateFileBody();
+    }
+
+    details.addEventListener('toggle', () => {
+      if (details.open) {
+        // 仅在由折叠转为展开时记录状态、按需加载符号并联动画布，避免重建树时重复触发
+        if (!this.expandedFiles.has(norm)) {
+          this.expandedFiles.add(norm);
+          this.activeFileRelPath = norm;
+          this.codeTreeHost
+            .querySelectorAll('.atlas-tree-summary.is-selected')
+            .forEach((el) => el.classList.remove('is-selected'));
+          summary.classList.add('is-selected');
+          populateFileBody();
+          const hasImmediateEntry = routes.length > 0;
+          if (hasImmediateEntry) {
+            this.openFirstEntryInFile(norm);
+            void this.ensureFileSymbolsLoaded(norm, false);
+          } else {
+            void this.ensureFileSymbolsLoaded(norm, true);
+          }
+        }
+      } else {
+        this.expandedFiles.delete(norm);
+      }
+    });
+
+    details.append(summary, leafBox);
+    return details;
+  }
+
+  /** 渲染「项目文件」完整磁盘目录树（或路径搜索结果） */
+  private renderProjectFilesMode(kw: string, isIndexed: boolean): void {
+    if (!this.activeRepoPath) {
+      this.codeCatalogCount.textContent = '0 项';
+      this.codeCatalogCount.title = '';
+      return;
+    }
+
+    // 带关键词时展示路径搜索结果：目录可跳转展开，文件可就地展开符号
+    if (kw) {
+      this.codeCatalogCount.textContent = `${this.fileSearchHits.length}${this.fileSearchTruncated ? '+' : ''} 项`;
+      this.codeCatalogCount.title = this.fileSearchTruncated
+        ? '已达搜索上限，仅展示部分匹配结果'
+        : '路径搜索结果';
+
+      if (this.fileSearchHits.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'meta-kv';
+        empty.style.padding = '10px';
+        empty.textContent = '未搜索到匹配的文件或目录';
+        this.codeTreeHost.appendChild(empty);
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      for (const hit of this.fileSearchHits) {
+        if (hit.isDir) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'atlas-tree-leaf';
+          btn.title = `定位并展开目录：${hit.relPath}`;
+          const icon = createFolderIcon(false);
+          const titleSpan = document.createElement('span');
+          titleSpan.className = 'atlas-leaf-title';
+          titleSpan.textContent = hit.relPath;
+          btn.append(icon, titleSpan);
+          btn.addEventListener('click', () => {
+            this.codeSearchInput.value = '';
+            this.fileSearchHits = [];
+            this.fileSearchTruncated = false;
+            const parts = normalizeRelPath(hit.relPath).split('/').filter(Boolean);
+            const dirsToLoad = [''];
+            let cur = '';
+            for (const seg of parts) {
+              cur = cur ? `${cur}/${seg}` : seg;
+              this.expandedFileDirs.add(cur);
+              dirsToLoad.push(cur);
+            }
+            void Promise.all(dirsToLoad.map((d) => this.ensureFileDirLoaded(d))).then(() => {
+              this.renderCodeList();
+            });
+          });
+          frag.appendChild(btn);
+        } else {
+          frag.appendChild(this.buildProjectFileNode(hit.relPath, hit.relPath, 0, isIndexed));
+        }
+      }
+      this.codeTreeHost.appendChild(frag);
+      return;
+    }
+
+    const rootEntries = this.fileDirCache.get('');
+    if (!rootEntries) {
+      this.codeCatalogCount.textContent = '加载中…';
+      this.codeCatalogCount.title = '';
+      void this.ensureFileDirLoaded('');
+      const loading = document.createElement('div');
+      loading.className = 'meta-kv';
+      loading.style.padding = '10px';
+      loading.textContent = '正在加载项目目录…';
+      this.codeTreeHost.appendChild(loading);
+      return;
+    }
+
+    this.codeCatalogCount.textContent = `${rootEntries.length} 项（完整目录）`;
+    this.codeCatalogCount.title = '完整真实项目目录树（已自动隐藏 .git / node_modules / dist 等构建目录）';
+
+    if (rootEntries.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'meta-kv';
+      empty.style.padding = '10px';
+      empty.textContent = '当前项目目录为空';
+      this.codeTreeHost.appendChild(empty);
+      return;
+    }
+
+    const buildDirNode = (entry: TreeEntry, depth: number): HTMLElement => {
+      const dirPath = normalizeRelPath(entry.relPath);
+      const details = document.createElement('details');
+      details.className = 'atlas-tree-node';
+      const shouldOpen = this.expandedFileDirs.has(dirPath);
+
+      const summary = document.createElement('summary');
+      summary.className = 'atlas-tree-summary';
+      summary.style.paddingLeft = `${depth * 14 + 6}px`;
+
+      const chevron = document.createElement('span');
+      chevron.className = 'atlas-tree-chevron';
+      chevron.setAttribute('aria-hidden', 'true');
+      chevron.textContent = '▸';
+
+      const icon = createFolderIcon(shouldOpen);
+      const nameEl = document.createElement('span');
+      nameEl.className = 'atlas-tree-name';
+      nameEl.textContent = entry.name;
+      nameEl.title = dirPath;
+
+      summary.append(chevron, icon, nameEl);
+
+      const entryCount = this.catalogEntryCountByDir.get(dirPath) ?? 0;
+      if (entryCount > 0) {
+        const countEl = document.createElement('span');
+        countEl.className = 'atlas-tree-count';
+        countEl.title = `目录下含 ${entryCount} 条接口路由`;
+        countEl.textContent = String(entryCount);
+        summary.appendChild(countEl);
+      }
+
+      const body = document.createElement('div');
+      body.className = 'atlas-tree-children';
+
+      let populated = false;
+      const populateDirBody = () => {
+        const children = this.fileDirCache.get(dirPath);
+        if (!children) {
+          if (shouldOpen && !this.fileDirLoading.has(dirPath)) {
+            // 若目录处于展开状态但缓存缺失，自动补拉目录子节点防止卡在加载提示
+            void this.ensureFileDirLoaded(dirPath);
+          }
+          body.textContent = '';
+          const loading = document.createElement('div');
+          loading.className = 'atlas-file-empty-row';
+          loading.style.paddingLeft = `${(depth + 1) * 14 + 10}px`;
+          loading.textContent = '正在加载目录…';
+          body.appendChild(loading);
+          return;
+        }
+        if (populated) return;
+        populated = true;
+        body.textContent = '';
+        if (children.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'atlas-file-empty-row';
+          empty.style.paddingLeft = `${(depth + 1) * 14 + 10}px`;
+          empty.textContent = '空目录';
+          body.appendChild(empty);
+          return;
+        }
+        const childFrag = document.createDocumentFragment();
+        for (const child of children) {
+          childFrag.appendChild(
+            child.isDir
+              ? buildDirNode(child, depth + 1)
+              : this.buildProjectFileNode(child.relPath, child.name, depth + 1, isIndexed),
+          );
+        }
+        body.appendChild(childFrag);
+      };
+
+      if (shouldOpen) {
+        details.open = true;
+        populateDirBody();
+      }
+
+      details.addEventListener('toggle', () => {
+        const folderSlot = summary.querySelector('.folder-icon');
+        if (folderSlot) {
+          folderSlot.replaceWith(createFolderIcon(details.open));
+        }
+        if (details.open) {
+          if (!this.expandedFileDirs.has(dirPath)) {
+            this.expandedFileDirs.add(dirPath);
+            if (!this.fileDirCache.has(dirPath)) {
+              populateDirBody();
+              void this.ensureFileDirLoaded(dirPath);
+            } else {
+              populateDirBody();
+            }
+          }
+        } else {
+          this.expandedFileDirs.delete(dirPath);
+        }
+      });
+
+      details.append(summary, body);
+      return details;
+    };
+
+    const frag = document.createDocumentFragment();
+    for (const entry of rootEntries) {
+      frag.appendChild(
+        entry.isDir
+          ? buildDirNode(entry, 0)
+          : this.buildProjectFileNode(entry.relPath, entry.name, 0, isIndexed),
+      );
+    }
+    this.codeTreeHost.appendChild(frag);
+  }
+
   /** 渲染左栏真正的嵌套目录树或符号搜索列表 */
   private renderCodeList(): void {
+    // 同一浏览模式下重绘（如点击条目更新高亮）保留当前滚动条位置
+    const sameMode = this.lastRenderedMode === this.currentMode;
+    const prevScrollTop = sameMode ? this.codeTreeHost.scrollTop : 0;
+    this.lastRenderedMode = this.currentMode;
+
     this.codeTreeHost.textContent = '';
     const kw = this.codeSearchInput.value.trim().toLowerCase();
     const proj = this.currentProject();
 
+    // 「项目文件」展示真实磁盘完整目录树，不强依赖索引或抽样限制
+    if (this.currentMode === 'files' || this.currentMode === 'processes') {
+      this.renderProjectFilesMode(kw, Boolean(proj?.indexed));
+      if (sameMode && prevScrollTop > 0) this.codeTreeHost.scrollTop = prevScrollTop;
+      return;
+    }
+
     if (!proj || !proj.indexed || !this.catalog) {
       this.codeCatalogCount.textContent = '0 项';
+      this.codeCatalogCount.title = '';
       const empty = document.createElement('div');
       empty.className = 'meta-kv';
       empty.style.padding = '10px';
       empty.textContent = proj && !proj.indexed ? '当前项目尚未建立代码索引' : '暂无索引数据';
       this.codeTreeHost.appendChild(empty);
-      return;
-    }
-
-    if (this.currentMode === 'processes') {
-      const hideVendor = this.chkHideVendor.checked;
-      const filtered = this.catalog.processes.filter(
-        (p) =>
-          (!hideVendor || !p.isVendor) &&
-          (!kw ||
-            p.label.toLowerCase().includes(kw) ||
-            p.name.toLowerCase().includes(kw) ||
-            (p.entryFile || '').toLowerCase().includes(kw)),
-      );
-      this.codeCatalogCount.textContent = `${filtered.length} 条`;
-      if (filtered.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'meta-kv';
-        empty.style.padding = '10px';
-        empty.textContent = hideVendor
-          ? '未匹配到业务执行流（可尝试取消勾选「隐藏第三方/静态资源」）'
-          : '未搜索到匹配的执行流';
-        this.codeTreeHost.appendChild(empty);
-        return;
-      }
-
-      this.atlasTree.renderProcesses(filtered, this.activeProcessId, Boolean(kw), (proc) => {
-        void this.openProcessGraph(proc.name, proc.id);
-      });
       return;
     }
 
@@ -703,7 +1495,10 @@ export class AtlasController {
           r.handler.toLowerCase().includes(kw) ||
           (r.fnName || '').toLowerCase().includes(kw),
       );
-      this.codeCatalogCount.textContent = `${filtered.length} 条`;
+      const totalRoutes = this.catalog.routes.length;
+      this.codeCatalogCount.textContent =
+        filtered.length < totalRoutes ? `${filtered.length} / ${totalRoutes} 条` : `${filtered.length} 条`;
+      this.codeCatalogCount.title = '';
       if (filtered.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'meta-kv';
@@ -718,6 +1513,7 @@ export class AtlasController {
       this.atlasTree.renderRoutes(filtered, this.activeRouteName, Boolean(kw), (route) => {
         void this.openRouteGraph(route.route);
       });
+      if (sameMode && prevScrollTop > 0) this.codeTreeHost.scrollTop = prevScrollTop;
       return;
     }
 
@@ -726,6 +1522,7 @@ export class AtlasController {
       ? this.symbolSearchHits.filter((h) => !h.isVendor)
       : this.symbolSearchHits;
     this.codeCatalogCount.textContent = `${visibleHits.length} 个`;
+    this.codeCatalogCount.title = '';
     if (visibleHits.length === 0) {
       const hint = document.createElement('div');
       hint.className = 'meta-kv';
@@ -753,6 +1550,7 @@ export class AtlasController {
       });
       this.codeTreeHost.appendChild(item);
     }
+    if (sameMode && prevScrollTop > 0) this.codeTreeHost.scrollTop = prevScrollTop;
   }
 
   private applyCodeGraph(graph: GraphPayload): void {
@@ -761,6 +1559,7 @@ export class AtlasController {
     this.codeGraphSub.textContent = graph.subtitle || '';
 
     if (graph.summary?.ambiguousCandidates && graph.summary.ambiguousCandidates.length > 0) {
+      this.symbolScopeToggle.hidden = true;
       this.symbolSearchHits = graph.summary.ambiguousCandidates;
       this.currentMode = 'symbols';
       this.syncModeButtons();
@@ -770,6 +1569,16 @@ export class AtlasController {
       this.stackView.render(null);
       this.callbacks.showToast('存在同名符号，请在左侧选择具体定义', 'info');
       return;
+    }
+
+    // 仅在展示符号调用图时显示「多步执行流 / 上下游影响」范围切换控件
+    const isSymbol = graph.sourceKind === 'symbol';
+    this.symbolScopeToggle.hidden = !isSymbol;
+    if (isSymbol) {
+      const mode = graph.summary?.viewMode ?? this.symbolGraphViewMode;
+      this.symbolGraphViewMode = mode;
+      this.btnSymbolTrace.setAttribute('aria-pressed', String(mode === 'trace'));
+      this.btnSymbolNeighbors.setAttribute('aria-pressed', String(mode === 'neighborhood'));
     }
 
     this.codeCanvasEmpty.hidden = graph.nodes.length > 0;
@@ -827,6 +1636,7 @@ export class AtlasController {
     if (!this.activeRepoPath) return;
     this.activeProcessId = '';
     this.activeRouteName = '';
+    this.lastSymbolTarget = target;
     if (target.uid) this.activeSymbolUid = target.uid;
     this.renderCodeList();
     try {
@@ -836,6 +1646,8 @@ export class AtlasController {
         ...(target.name ? { name: target.name } : {}),
         ...(target.filePath ? { filePath: target.filePath } : {}),
         includeTests: this.chkIncludeTests.checked,
+        viewMode: this.symbolGraphViewMode,
+        maxDepth: this.symbolGraphViewMode === 'trace' ? 5 : 2,
       });
       this.applyCodeGraph(graph);
     } catch (err) {
@@ -989,7 +1801,19 @@ export class AtlasController {
         f.steps.some(
           (s) =>
             s.title.toLowerCase().includes(kw) ||
-            s.summary.toLowerCase().includes(kw),
+            s.summary.toLowerCase().includes(kw) ||
+            (s.lane || '').toLowerCase().includes(kw) ||
+            (s.formula || '').toLowerCase().includes(kw) ||
+            (s.uiEffect || '').toLowerCase().includes(kw) ||
+            (s.rules || []).some((r) => r.toLowerCase().includes(kw)) ||
+            (s.inputs || []).some((i) => i.toLowerCase().includes(kw)) ||
+            (s.outputs || []).some((o) => o.toLowerCase().includes(kw)) ||
+            (s.dataSources || []).some(
+              (ds) =>
+                ds.source.toLowerCase().includes(kw) ||
+                (ds.filter || '').toLowerCase().includes(kw) ||
+                (ds.fields || []).some((fd) => fd.toLowerCase().includes(kw)),
+            ),
         ),
     );
     return { filtered, hasKeyword: true };
@@ -1063,6 +1887,7 @@ export class AtlasController {
       this.renderBusinessOutline(filtered, hasKeyword);
       this.renderBusinessReadPane();
       this.syncToggleStepsButton();
+      this.syncStaleFlowsButton();
       return;
     }
 
@@ -1107,6 +1932,7 @@ export class AtlasController {
     this.renderBusinessOutline(filtered, hasKeyword);
     this.renderBusinessReadPane();
     this.syncToggleStepsButton();
+    this.syncStaleFlowsButton();
   }
 
   /** 在导图树中查找指定节点 */
@@ -1141,6 +1967,70 @@ export class AtlasController {
     this.btnBizToggleSteps.textContent = this.allStepsExpanded ? '收起步骤' : '展开步骤';
   }
 
+  /** 按当前存在源码变更的业务数量刷新顶栏「同步变更」按钮 */
+  private syncStaleFlowsButton(): void {
+    const staleCount = this.businessFlows.filter((f) => f.stale).length;
+    this.btnBizSyncStale.hidden = staleCount === 0;
+    if (staleCount > 0) {
+      this.btnBizSyncStale.textContent = `🔄 同步变更 (${staleCount})`;
+    }
+  }
+
+  /** 派发局部增量同步任务：只核对源码已变更的业务条目与步骤，严禁全仓重生成 */
+  private async dispatchIncrementalSync(targetFlows: BusinessFlow[]): Promise<void> {
+    if (!this.activeRepoPath || targetFlows.length === 0) return;
+
+    const targetLines = targetFlows.map((f, idx) => {
+      const changedStepSet = new Set(f.changedStepIds || []);
+      const stepTitles = f.steps
+        .filter((s) => changedStepSet.has(s.id))
+        .map((s) => `${s.id}（${s.title}）`);
+      const filesText = f.changedFiles?.length ? f.changedFiles.join('、') : '需结合 git diff 核对';
+      const stepsText = stepTitles.length > 0 ? stepTitles.join('、') : '按变更文件核对相关步骤';
+      return `${idx + 1}. id: "${f.id}"｜标题:「${f.title}」｜变更文件: ${filesText}｜受影响步骤: ${stepsText}`;
+    });
+
+    const prompt = [
+      `请对项目 \`${this.activeRepoPath}\` 中源码已变更的 ${targetFlows.length} 条业务路线执行「局部增量同步」（严禁全仓重生成或覆盖无关业务）：`,
+      ...targetLines,
+      '',
+      '执行要求：',
+      '1. 先调用 `atlas_list_business_flows` 读取上述业务的现有结构，并结合 `git diff` 或直接读取变更文件最新源码，只核对受影响步骤的 `dataSources`、`inputs`、`outputs`、`formula`、`rules`、`uiEffect` 与行号；',
+      '2. 若业务逻辑、口径或代码锚点路径确实发生变化，务必携带原有 `id` 调用 `atlas_save_business_flow` 原地更新（完整保留原有 `domainPath` 与未改动步骤）；',
+      '3. 若改动仅为注释、日志、纯样式或无关重构且业务口径未变，严禁无意义改写步骤内容，直接批量调用 `atlas_ack_business_flows` 传入这些路线的 `flowIds` 自动刷新文件指纹清除变更标记，并在回复中逐条注明已核对无变化。',
+    ].join('\n');
+
+    if (this.bridge.canSendMessage()) {
+      const sent = await this.bridge.sendMessage(prompt);
+      if (sent) {
+        this.callbacks.showToast(
+          `已派发 ${targetFlows.length} 条业务的局部增量同步任务`,
+          'success',
+        );
+        return;
+      }
+    }
+
+    this.modalExportTitle.textContent = '复制下方局部增量同步指令发给对话即可更新';
+    this.modalExportText.value = prompt;
+    this.modalExport.showModal();
+  }
+
+  /** 0 Token 刷新业务路线锚定文件指纹并清除源码变更标记 */
+  private async acknowledgeFlowClean(flow: BusinessFlow): Promise<void> {
+    try {
+      const res = await this.bridge.callTool<{ flow: BusinessFlow }>(
+        'app_save_business_flow',
+        this.buildSaveFlowPayload(flow),
+      );
+      this.businessFlows = this.businessFlows.map((f) => (f.id === res.flow.id ? res.flow : f));
+      this.rebuildAndRenderMindMap({ preserveViewport: true });
+      this.callbacks.showToast('已刷新源码指纹，标记为最新', 'success');
+    } catch (err) {
+      this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
   /** 收集指定业务域路径下的所有业务功能 */
   private flowsUnderDomain(domainPath: string[]): BusinessFlow[] {
     const prefix = domainPath.join('/');
@@ -1154,10 +2044,18 @@ export class AtlasController {
     });
   }
 
-  /** 构造简洁统一的源码跳转卡片（打开源码 / 代码图） */
-  private createBizCodeRefCard(ref: BusinessCodeRef): HTMLElement {
+  /**
+   * 构造源码锚点卡片：保留「打开源码」「代码图」直达按钮，并支持按需或自动加载内联高亮源码片段。
+   */
+  private createBizCodeRefCard(
+    ref: BusinessCodeRef,
+    opts: { autoLoadSnippet?: boolean; renderToken?: number } = {},
+  ): HTMLElement {
     const card = document.createElement('div');
     card.className = 'biz-code-card';
+
+    const topRow = document.createElement('div');
+    topRow.className = 'biz-code-top';
 
     const info = document.createElement('div');
     info.className = 'biz-code-info';
@@ -1171,6 +2069,11 @@ export class AtlasController {
 
     const btns = document.createElement('div');
     btns.className = 'biz-code-btns';
+
+    const previewBtn = document.createElement('button');
+    previewBtn.type = 'button';
+    previewBtn.className = 'btn btn-ghost btn-xs';
+    previewBtn.textContent = opts.autoLoadSnippet ? '收起' : '预览';
 
     const openBtn = document.createElement('button');
     openBtn.type = 'button';
@@ -1195,9 +2098,99 @@ export class AtlasController {
       });
     });
 
-    btns.append(openBtn, graphBtn);
-    card.append(info, btns);
+    btns.append(previewBtn, openBtn, graphBtn);
+    topRow.append(info, btns);
+
+    const snippetBox = document.createElement('div');
+    snippetBox.className = 'biz-code-snippet-box';
+    snippetBox.hidden = !opts.autoLoadSnippet;
+    const snippetBody = document.createElement('div');
+    snippetBody.className = 'biz-code-snippet-body';
+    snippetBox.appendChild(snippetBody);
+
+    let loaded = false;
+    const loadSnippet = async () => {
+      if (loaded || !this.activeRepoPath || !ref.filePath) return;
+      const cacheKey = `${this.activeRepoPath}::${ref.filePath}::${ref.line || 0}`;
+      const cached = this.bizSnippetCache.get(cacheKey);
+      if (cached) {
+        loaded = true;
+        renderHighlightedSnippet(snippetBody, cached, { scrollIntoView: false });
+        return;
+      }
+
+      snippetBody.textContent = '';
+      const loading = document.createElement('div');
+      loading.className = 'snippet-placeholder';
+      loading.textContent = '正在加载相关源码…';
+      snippetBody.appendChild(loading);
+
+      try {
+        const snippet = await this.bridge.callTool<CodeSnippetResult>('app_read_code_snippet', {
+          repoPath: this.activeRepoPath,
+          filePath: ref.filePath,
+          ...(ref.line
+            ? {
+                targetLine: ref.line,
+                startLine: Math.max(1, ref.line - 6),
+                endLine: ref.line + 10,
+              }
+            : { startLine: 1, endLine: 20 }),
+        });
+        this.bizSnippetCache.set(cacheKey, snippet);
+        if (opts.renderToken !== undefined && opts.renderToken !== this.bizSnippetRenderToken) {
+          return;
+        }
+        loaded = true;
+        renderHighlightedSnippet(snippetBody, snippet, { scrollIntoView: false });
+      } catch {
+        if (opts.renderToken !== undefined && opts.renderToken !== this.bizSnippetRenderToken) {
+          return;
+        }
+        snippetBody.textContent = '';
+        const empty = document.createElement('div');
+        empty.className = 'snippet-placeholder';
+        empty.textContent = '暂无法内联预览该源码（可点击上方「打开源码」查看完整文件）';
+        snippetBody.appendChild(empty);
+      }
+    };
+
+    previewBtn.addEventListener('click', () => {
+      const nextHidden = !snippetBox.hidden;
+      snippetBox.hidden = nextHidden;
+      previewBtn.textContent = nextHidden ? '预览' : '收起';
+      if (!nextHidden && !loaded) {
+        void loadSnippet();
+      }
+    });
+
+    if (opts.autoLoadSnippet) {
+      void loadSnippet();
+    }
+
+    card.append(topRow, snippetBox);
     return card;
+  }
+
+  /** 构建状态徽章胶囊元素，统一用于泳道、触发类型和证据等级展示 */
+  private createBizBadge(text: string, variant = ''): HTMLSpanElement {
+    const badge = document.createElement('span');
+    badge.className = `status-badge${variant ? ` ${variant}` : ''}`;
+    badge.textContent = text;
+    return badge;
+  }
+
+  /** 渲染可复用的字段胶囊组（用于输入/输出/关键表字段） */
+  private createFieldChipList(items: string[], extraClass = ''): HTMLDivElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'biz-chip-list';
+    for (const item of items) {
+      const chip = document.createElement('span');
+      chip.className = `biz-field-chip${extraClass ? ` ${extraClass}` : ''}`;
+      chip.textContent = item;
+      wrap.appendChild(chip);
+    }
+    return wrap;
   }
 
   /** 打开编辑业务功能元信息弹窗 */
@@ -1250,13 +2243,18 @@ export class AtlasController {
    * 仅当用户在步骤卡片点击「编辑」时，才切换到极简步骤表单。
    */
   private renderBusinessReadPane(): void {
+    const renderToken = ++this.bizSnippetRenderToken;
     if (this.isEditingBizStep) {
       const node = this.findNodeInMindMap(this.currentMindMapRoot, this.selectedBizNodeId);
       if (node?.kind === 'step' && node.step && node.flow) {
         this.bizReadPane.hidden = true;
         this.bizStepForm.hidden = false;
         this.editStepTitle.value = node.step.title;
+        this.editStepLane.value = node.step.lane || '';
         this.editStepSummary.value = node.step.summary;
+        this.editStepFormula.value = node.step.formula || '';
+        this.editStepRules.value = (node.step.rules || []).join('\n');
+        this.editStepUiEffect.value = node.step.uiEffect || '';
         this.editStepCondition.value = node.step.condition || '';
         this.editStepError.checked = Boolean(node.step.isErrorPath);
         return;
@@ -1424,6 +2422,21 @@ export class AtlasController {
       const actions = document.createElement('div');
       actions.className = 'biz-read-actions';
 
+      if (flow.steps.length > 0) {
+        const walkBtn = document.createElement('button');
+        walkBtn.type = 'button';
+        walkBtn.className = 'btn-xs btn-secondary';
+        walkBtn.textContent = '逐步阅读';
+        walkBtn.addEventListener('click', () => {
+          const flowNodeId = `flow:${flow.id}`;
+          const firstStepId = `step:${flow.id}:${flow.steps[0].id}`;
+          this.expandedBizNodes.add(flowNodeId);
+          this.selectedBizNodeId = firstStepId;
+          this.rebuildAndRenderMindMap({ preserveViewport: true, focusNodeId: firstStepId });
+        });
+        actions.appendChild(walkBtn);
+      }
+
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'btn-xs';
@@ -1473,30 +2486,65 @@ export class AtlasController {
       head.append(titleBox, actions);
       card.appendChild(head);
 
+      const badgeRow = document.createElement('div');
+      badgeRow.className = 'biz-badge-row';
+      if (flow.triggerKind && BIZ_TRIGGER_LABELS[flow.triggerKind]) {
+        badgeRow.appendChild(this.createBizBadge(BIZ_TRIGGER_LABELS[flow.triggerKind], 'is-info'));
+      }
+      if (flow.actor) {
+        badgeRow.appendChild(this.createBizBadge(`角色：${flow.actor}`));
+      }
+      const unconfirmedCount = flow.steps.filter((s) => s.confidence === 'unconfirmed').length;
+      if (unconfirmedCount > 0) {
+        badgeRow.appendChild(this.createBizBadge(`⚠️ ${unconfirmedCount} 处待确认`, 'is-stale'));
+      }
+      if (badgeRow.childElementCount > 0) {
+        card.appendChild(badgeRow);
+      }
+
       const desc = document.createElement('p');
       desc.className = 'biz-read-desc';
       desc.textContent = flow.description;
       card.appendChild(desc);
 
-      const metaParts: string[] = [];
-      if (flow.entryLabel) metaParts.push(`入口：${flow.entryLabel}`);
-      if (flow.actor) metaParts.push(`发起方：${flow.actor}`);
-      if (metaParts.length > 0) {
+      if (flow.entryLabel) {
         const meta = document.createElement('div');
         meta.className = 'biz-read-meta';
-        meta.textContent = metaParts.join(' · ');
+        meta.textContent = `触发入口：${flow.entryLabel}`;
         card.appendChild(meta);
       }
 
       if (flow.stale) {
-        const staleNote = document.createElement('div');
-        staleNote.className = 'biz-read-note';
-        staleNote.textContent = '提示：相关源码近期有变动，建议核对步骤是否仍准确。';
-        card.appendChild(staleNote);
+        const staleBanner = document.createElement('div');
+        staleBanner.className = 'biz-stale-banner';
+        const staleMsg = document.createElement('div');
+        staleMsg.className = 'biz-stale-msg';
+        staleMsg.textContent =
+          flow.staleReason || '关联源码近期有变动，建议局部核对受影响步骤与口径。';
+        const staleBtns = document.createElement('div');
+        staleBtns.className = 'biz-stale-actions';
+
+        const syncBtn = document.createElement('button');
+        syncBtn.type = 'button';
+        syncBtn.className = 'btn-xs btn-primary';
+        syncBtn.textContent = '✨ 增量同步本条';
+        syncBtn.addEventListener('click', () => void this.dispatchIncrementalSync([flow]));
+
+        const ackBtn = document.createElement('button');
+        ackBtn.type = 'button';
+        ackBtn.className = 'btn-xs btn-secondary';
+        ackBtn.textContent = '标记已核对';
+        ackBtn.title = '若只改了注释/样式未变业务逻辑，直接刷新文件指纹';
+        ackBtn.addEventListener('click', () => void this.acknowledgeFlowClean(flow));
+
+        staleBtns.append(syncBtn, ackBtn);
+        staleBanner.append(staleMsg, staleBtns);
+        card.appendChild(staleBanner);
       }
 
-      // 执行步骤列表（点击直接展开并在导图选中步骤）
+      // 执行步骤列表（附带泳道与公式/取数/联动/待确认/变更速览标记，点击直达该步详情）
       if (flow.steps.length > 0) {
+        const changedStepSet = new Set(flow.changedStepIds || []);
         const stepSec = document.createElement('div');
         stepSec.className = 'biz-read-section';
         const sTitle = document.createElement('div');
@@ -1515,6 +2563,23 @@ export class AtlasController {
           sd.className = 'biz-step-summary-desc';
           sd.textContent = s.summary;
           itemBtn.append(st, sd);
+
+          const miniTags = document.createElement('div');
+          miniTags.className = 'biz-mini-tags';
+          const appendMiniTag = (label: string, cls = '') => {
+            const tag = document.createElement('span');
+            tag.className = `biz-mini-tag${cls ? ` ${cls}` : ''}`;
+            tag.textContent = label;
+            miniTags.appendChild(tag);
+          };
+          if (changedStepSet.has(s.id)) appendMiniTag('源码已变', 'is-warn');
+          if (s.lane) appendMiniTag(s.lane);
+          if (s.dataSources?.length) appendMiniTag(`取数 ×${s.dataSources.length}`);
+          if (s.formula) appendMiniTag('含计算公式');
+          if (s.uiEffect) appendMiniTag('页面联动');
+          if (s.confidence === 'unconfirmed') appendMiniTag('待确认', 'is-warn');
+          if (miniTags.childElementCount > 0) itemBtn.appendChild(miniTags);
+
           itemBtn.addEventListener('click', () => {
             const flowNodeId = `flow:${flow.id}`;
             const stepNodeId = `step:${flow.id}:${s.id}`;
@@ -1543,7 +2608,7 @@ export class AtlasController {
         cTitle.textContent = '涉及的核心代码';
         codeSec.appendChild(cTitle);
         for (const ref of uniqueRefs.values()) {
-          codeSec.appendChild(this.createBizCodeRefCard(ref));
+          codeSec.appendChild(this.createBizCodeRefCard(ref, { renderToken }));
         }
         card.appendChild(codeSec);
       }
@@ -1552,11 +2617,18 @@ export class AtlasController {
       return;
     }
 
-    // 4. 具体执行步骤节点：人话说明置前，关联源码紧跟其后，一键跳转编辑器/代码图
+    // 4. 具体执行步骤节点：结构化展示输入输出、表字段取数口径、公式、规则、页面联动与内联代码预览
     if (node.kind === 'step' && node.step && node.flow) {
       const flow = node.flow;
       const step = node.step;
-      const stepNum = (node.stepIndex ?? 0) + 1;
+      const stepIdx =
+        node.stepIndex !== undefined
+          ? node.stepIndex
+          : Math.max(
+              0,
+              flow.steps.findIndex((s) => s.id === step.id),
+            );
+      const stepNum = stepIdx + 1;
       const card = document.createElement('div');
       card.className = 'biz-read-card';
 
@@ -1565,7 +2637,7 @@ export class AtlasController {
       const titleBox = document.createElement('div');
       const crumb = document.createElement('div');
       crumb.className = 'biz-read-crumb';
-      crumb.textContent = `${flow.title} · 第 ${stepNum} 步`;
+      crumb.textContent = `${flow.title} · 第 ${stepNum} / ${flow.steps.length} 步`;
       const title = document.createElement('h3');
       title.className = 'biz-read-title';
       title.textContent = step.title;
@@ -1582,10 +2654,172 @@ export class AtlasController {
       head.append(titleBox, editBtn);
       card.appendChild(head);
 
+      // 泳道 + 证据可信度 + 异常分支 + 源码变更状态徽章行
+      const isStepStale = Boolean(flow.changedStepIds?.includes(step.id));
+      const badgeRow = document.createElement('div');
+      badgeRow.className = 'biz-badge-row';
+      if (step.lane) {
+        badgeRow.appendChild(this.createBizBadge(step.lane, 'is-info'));
+      }
+      if (step.confidence && BIZ_CONFIDENCE_META[step.confidence]) {
+        const meta = BIZ_CONFIDENCE_META[step.confidence];
+        badgeRow.appendChild(this.createBizBadge(meta.label, meta.cls));
+      }
+      if (isStepStale) {
+        badgeRow.appendChild(this.createBizBadge('⚠️ 源码已变更', 'is-stale'));
+      }
+      if (step.isErrorPath) {
+        badgeRow.appendChild(this.createBizBadge('异常 / 失败分支', 'is-missing'));
+      }
+      if (badgeRow.childElementCount > 0) {
+        card.appendChild(badgeRow);
+      }
+
+      if (isStepStale) {
+        const stepStaleBanner = document.createElement('div');
+        stepStaleBanner.className = 'biz-stale-banner';
+        const stepFiles = (step.codeRefs || [])
+          .map((r) => r.filePath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, ''))
+          .filter((p) => (flow.changedFiles || []).includes(p));
+        const msg = document.createElement('div');
+        msg.className = 'biz-stale-msg';
+        msg.textContent =
+          stepFiles.length > 0
+            ? `本步关联源码已发生修改（${stepFiles.join('、')}），建议局部同步核对。`
+            : '本步关联源码已发生修改，建议局部同步核对。';
+        const actions = document.createElement('div');
+        actions.className = 'biz-stale-actions';
+        const syncBtn = document.createElement('button');
+        syncBtn.type = 'button';
+        syncBtn.className = 'btn-xs btn-primary';
+        syncBtn.textContent = '✨ 增量同步本条';
+        syncBtn.addEventListener('click', () => void this.dispatchIncrementalSync([flow]));
+        const ackBtn = document.createElement('button');
+        ackBtn.type = 'button';
+        ackBtn.className = 'btn-xs btn-secondary';
+        ackBtn.textContent = '标记已核对';
+        ackBtn.addEventListener('click', () => void this.acknowledgeFlowClean(flow));
+        actions.append(syncBtn, ackBtn);
+        stepStaleBanner.append(msg, actions);
+        card.appendChild(stepStaleBanner);
+      }
+
       const desc = document.createElement('p');
       desc.className = 'biz-read-desc';
       desc.textContent = step.summary;
       card.appendChild(desc);
+
+      // 4.1 输入 → 输出字段流转块
+      if ((step.inputs && step.inputs.length > 0) || (step.outputs && step.outputs.length > 0)) {
+        const ioSec = document.createElement('div');
+        ioSec.className = 'biz-detail-block';
+        const ioTitle = document.createElement('div');
+        ioTitle.className = 'inspector-section-title';
+        ioTitle.textContent = '输入与产出字段';
+        const ioGrid = document.createElement('div');
+        ioGrid.className = 'biz-io-grid';
+
+        if (step.inputs && step.inputs.length > 0) {
+          const inCol = document.createElement('div');
+          inCol.className = 'biz-io-col';
+          const lbl = document.createElement('div');
+          lbl.className = 'biz-io-label';
+          lbl.textContent = '输入参数 / 依赖字段';
+          inCol.append(lbl, this.createFieldChipList(step.inputs));
+          ioGrid.appendChild(inCol);
+        }
+        if (step.outputs && step.outputs.length > 0) {
+          const outCol = document.createElement('div');
+          outCol.className = 'biz-io-col';
+          const lbl = document.createElement('div');
+          lbl.className = 'biz-io-label';
+          lbl.textContent = '产出字段 / 结果';
+          outCol.append(lbl, this.createFieldChipList(step.outputs, 'is-output'));
+          ioGrid.appendChild(outCol);
+        }
+
+        ioSec.append(ioTitle, ioGrid);
+        card.appendChild(ioSec);
+      }
+
+      // 4.2 取数来源（数据表 / 字典 / 接口及筛选口径）
+      if (step.dataSources && step.dataSources.length > 0) {
+        const dsSec = document.createElement('div');
+        dsSec.className = 'biz-detail-block';
+        const dsTitle = document.createElement('div');
+        dsTitle.className = 'inspector-section-title';
+        dsTitle.textContent = '取数来源（表 / 字典 / 接口）';
+        const dsList = document.createElement('div');
+        dsList.className = 'biz-ds-list';
+
+        for (const ds of step.dataSources) {
+          const item = document.createElement('div');
+          item.className = 'biz-ds-item';
+          const srcName = document.createElement('div');
+          srcName.className = 'biz-ds-source';
+          srcName.textContent = ds.source;
+          item.appendChild(srcName);
+          if (ds.fields && ds.fields.length > 0) {
+            item.appendChild(this.createFieldChipList(ds.fields));
+          }
+          if (ds.filter) {
+            const filterEl = document.createElement('div');
+            filterEl.className = 'biz-ds-filter';
+            filterEl.textContent = `筛选与排序口径：${ds.filter}`;
+            item.appendChild(filterEl);
+          }
+          dsList.appendChild(item);
+        }
+
+        dsSec.append(dsTitle, dsList);
+        card.appendChild(dsSec);
+      }
+
+      // 4.3 核心计算 / 换算公式
+      if (step.formula?.trim()) {
+        const fSec = document.createElement('div');
+        fSec.className = 'biz-read-section';
+        const fTitle = document.createElement('div');
+        fTitle.className = 'inspector-section-title';
+        fTitle.textContent = '计算公式 / 字段换算';
+        const fBox = document.createElement('div');
+        fBox.className = 'biz-formula-box';
+        fBox.textContent = step.formula;
+        fSec.append(fTitle, fBox);
+        card.appendChild(fSec);
+      }
+
+      // 4.4 业务规则与边界口径明细
+      if (step.rules && step.rules.length > 0) {
+        const rSec = document.createElement('div');
+        rSec.className = 'biz-detail-block';
+        const rTitle = document.createElement('div');
+        rTitle.className = 'inspector-section-title';
+        rTitle.textContent = '业务规则与口径明细';
+        const ul = document.createElement('ul');
+        ul.className = 'biz-rules-list';
+        for (const rule of step.rules) {
+          const li = document.createElement('li');
+          li.textContent = rule;
+          ul.appendChild(li);
+        }
+        rSec.append(rTitle, ul);
+        card.appendChild(rSec);
+      }
+
+      // 4.5 页面呈现与交互联动效果（字段如何驱动页面/Canvas）
+      if (step.uiEffect?.trim()) {
+        const uSec = document.createElement('div');
+        uSec.className = 'biz-read-section';
+        const uTitle = document.createElement('div');
+        uTitle.className = 'inspector-section-title';
+        uTitle.textContent = '页面呈现与交互联动';
+        const uBox = document.createElement('div');
+        uBox.className = 'biz-ui-effect-box';
+        uBox.textContent = step.uiEffect;
+        uSec.append(uTitle, uBox);
+        card.appendChild(uSec);
+      }
 
       if (step.condition) {
         const cond = document.createElement('div');
@@ -1594,32 +2828,42 @@ export class AtlasController {
         card.appendChild(cond);
       }
 
-      if (step.isErrorPath) {
-        const errMeta = document.createElement('div');
-        errMeta.className = 'biz-read-meta';
-        errMeta.textContent = '分支说明：异常 / 失败处理分支';
-        card.appendChild(errMeta);
-      }
-
       if (step.evidenceNote) {
         const note = document.createElement('div');
-        note.className = 'biz-read-note';
-        note.textContent = `补充说明：${step.evidenceNote}`;
+        note.className = `biz-read-note${step.confidence === 'unconfirmed' ? ' is-warn' : ''}`;
+        note.textContent = `${step.confidence === 'unconfirmed' ? '待确认缺口' : '证据说明'}：${step.evidenceNote}`;
         card.appendChild(note);
       }
 
-      // 关联源码直接置顶清晰呈现
+      if (step.collapsedNoise && step.collapsedNoise.length > 0) {
+        const details = document.createElement('details');
+        details.className = 'biz-noise-details';
+        const summary = document.createElement('summary');
+        summary.textContent = `已折叠 ${step.collapsedNoise.length} 项辅助代码噪音（日志/格式化等）`;
+        const list = document.createElement('div');
+        list.style.marginTop = '4px';
+        list.textContent = step.collapsedNoise.join('、');
+        details.append(summary, list);
+        card.appendChild(details);
+      }
+
+      // 4.6 关联源码与首条片段自动内联预览
       const codeSec = document.createElement('div');
       codeSec.className = 'biz-read-section';
       const cTitle = document.createElement('div');
       cTitle.className = 'inspector-section-title';
-      cTitle.textContent = '关联源码';
+      cTitle.textContent = '关联源码（可内联核对）';
       codeSec.appendChild(cTitle);
 
       if (step.codeRefs && step.codeRefs.length > 0) {
-        for (const ref of step.codeRefs) {
-          codeSec.appendChild(this.createBizCodeRefCard(ref));
-        }
+        step.codeRefs.forEach((ref, idx) => {
+          codeSec.appendChild(
+            this.createBizCodeRefCard(ref, {
+              autoLoadSnippet: idx === 0,
+              renderToken,
+            }),
+          );
+        });
       } else {
         const noRef = document.createElement('div');
         noRef.className = 'meta-kv';
@@ -1627,6 +2871,43 @@ export class AtlasController {
         codeSec.appendChild(noRef);
       }
       card.appendChild(codeSec);
+
+      // 4.7 底部「上一步 / 下一步」连贯阅读导航
+      if (flow.steps.length > 1) {
+        const nav = document.createElement('div');
+        nav.className = 'biz-step-nav';
+        const prevStep = stepIdx > 0 ? flow.steps[stepIdx - 1] : null;
+        const nextStep = stepIdx < flow.steps.length - 1 ? flow.steps[stepIdx + 1] : null;
+
+        const prevBtn = document.createElement('button');
+        prevBtn.type = 'button';
+        prevBtn.className = 'biz-step-nav-btn';
+        prevBtn.disabled = !prevStep;
+        prevBtn.textContent = prevStep ? `← ${stepIdx}. ${prevStep.title}` : '← 已是第一步';
+        if (prevStep) {
+          prevBtn.addEventListener('click', () => {
+            const targetId = `step:${flow.id}:${prevStep.id}`;
+            this.selectedBizNodeId = targetId;
+            this.rebuildAndRenderMindMap({ preserveViewport: true, focusNodeId: targetId });
+          });
+        }
+
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'biz-step-nav-btn is-next';
+        nextBtn.disabled = !nextStep;
+        nextBtn.textContent = nextStep ? `${stepIdx + 2}. ${nextStep.title} →` : '已是最后一步 →';
+        if (nextStep) {
+          nextBtn.addEventListener('click', () => {
+            const targetId = `step:${flow.id}:${nextStep.id}`;
+            this.selectedBizNodeId = targetId;
+            this.rebuildAndRenderMindMap({ preserveViewport: true, focusNodeId: targetId });
+          });
+        }
+
+        nav.append(prevBtn, nextBtn);
+        card.appendChild(nav);
+      }
 
       this.bizReadPane.appendChild(card);
     }
@@ -1707,7 +2988,15 @@ export class AtlasController {
           await this.refreshProjects();
           if (this.activeJob.repoPath === this.activeRepoPath) {
             this.catalog = null;
+            this.fileDirCache.clear();
+            this.fileSymbolsCache.clear();
             await this.loadCodeCatalogIfNeeded();
+            if (this.currentMode === 'files') {
+              void this.ensureFileDirLoaded('');
+              for (const fp of this.expandedFiles) {
+                void this.ensureFileSymbolsLoaded(fp, false);
+              }
+            }
           }
         } else if (this.activeJob.status === 'failed' || this.activeJob.status === 'cancelled') {
           window.clearInterval(this.scanPollTimer);
@@ -1723,19 +3012,192 @@ export class AtlasController {
     }, 900);
   }
 
+  /** 打开「组合多文件夹」创建或编辑弹窗 */
+  openWorkspaceGroupModal(group?: WorkspaceGroup): void {
+    this.editingGroupId = group?.id ?? null;
+    this.modalGroupTitle.textContent = group ? `编辑组合项目：${group.name}` : '组合多文件夹（联合检索）';
+    this.groupNameInput.value = group?.name ?? '';
+    this.groupNameManuallyEdited = Boolean(group?.name);
+    this.groupFolderPathInput.value = '';
+    this.draftGroupFolders = group
+      ? group.folders.map((f) => ({ path: f.path, alias: f.alias }))
+      : [];
+    this.btnDeleteGroup.hidden = !group;
+    this.chkGroupAutoScan.checked = !group;
+
+    // 新建时默认帮用户把当前打开的单仓放进草稿，减少重复点击
+    if (!group && this.activeRepoPath && !this.activeRepoPath.startsWith('group:')) {
+      this.addDraftGroupPaths([this.activeRepoPath]);
+    } else {
+      this.renderGroupModalQuickPicks();
+      this.renderGroupModalFolders();
+    }
+
+    this.modalWorkspaceGroup.showModal();
+    void this.ensureProjectsLoaded().then(() => {
+      if (this.modalWorkspaceGroup.open) {
+        this.renderGroupModalQuickPicks();
+        this.renderGroupModalFolders();
+      }
+    });
+  }
+
+  /** 将新增文件夹路径追加到草稿列表并去重、自动生成别名与建议组合名称 */
+  private addDraftGroupPaths(rawPaths: string[]): void {
+    let added = 0;
+    const cleanNorm = (p: string) => p.trim().replace(/[\\/]+$/, '');
+    const existingSet = new Set(this.draftGroupFolders.map((f) => cleanNorm(f.path)));
+    const usedAliases = new Set(this.draftGroupFolders.map((f) => f.alias));
+
+    for (const raw of rawPaths) {
+      const cleaned = cleanNorm(raw);
+      if (!cleaned || existingSet.has(cleaned)) continue;
+      existingSet.add(cleaned);
+      const baseAlias = cleaned.split(/[\\/]/).pop() || 'folder';
+      let alias = baseAlias;
+      let idx = 2;
+      while (usedAliases.has(alias)) {
+        alias = `${baseAlias}-${idx}`;
+        idx += 1;
+      }
+      usedAliases.add(alias);
+      this.draftGroupFolders.push({ path: cleaned, alias });
+      added += 1;
+    }
+
+    if (added > 0 && !this.groupNameManuallyEdited && !this.groupNameInput.value.trim()) {
+      const previewAliases = this.draftGroupFolders.slice(0, 2).map((f) => f.alias);
+      this.groupNameInput.value =
+        this.draftGroupFolders.length > 2
+          ? `${previewAliases.join(' + ')} 等 ${this.draftGroupFolders.length} 个目录`
+          : previewAliases.join(' + ');
+    }
+
+    this.renderGroupModalQuickPicks();
+    this.renderGroupModalFolders();
+  }
+
+  /** 渲染组合弹窗内「快速勾选已有 / 常用文件夹」芯片 */
+  private renderGroupModalQuickPicks(): void {
+    const cleanNorm = (p: string) => p.trim().replace(/[\\/]+$/, '');
+    const candidateMap = new Map<string, { path: string; label: string; indexed: boolean }>();
+
+    for (const p of this.projects) {
+      if (p.isGroup || !p.existsOnDisk) continue;
+      candidateMap.set(cleanNorm(p.repoPath), {
+        path: p.repoPath,
+        label: p.name,
+        indexed: p.indexed,
+      });
+    }
+    for (const wp of [...this.activeWorkspaces, ...this.recentRoots]) {
+      if (!wp || wp.startsWith('group:')) continue;
+      const key = cleanNorm(wp);
+      if (!candidateMap.has(key)) {
+        candidateMap.set(key, {
+          path: wp,
+          label: key.split(/[\\/]/).pop() || wp,
+          indexed: false,
+        });
+      }
+    }
+
+    const candidates = Array.from(candidateMap.values());
+    this.groupQuickPicksWrap.hidden = candidates.length === 0;
+    this.groupQuickPicks.textContent = '';
+
+    const selectedSet = new Set(this.draftGroupFolders.map((f) => cleanNorm(f.path)));
+    for (const item of candidates) {
+      const key = cleanNorm(item.path);
+      const isPicked = selectedSet.has(key);
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = `group-pick-chip${isPicked ? ' is-picked' : ''}`;
+      chip.title = item.path;
+      chip.textContent = `${isPicked ? '✓ ' : '+ '}${item.label}${item.indexed ? ' · 已索引' : ''}`;
+      chip.addEventListener('click', () => {
+        if (isPicked) {
+          this.draftGroupFolders = this.draftGroupFolders.filter((f) => cleanNorm(f.path) !== key);
+          this.renderGroupModalQuickPicks();
+          this.renderGroupModalFolders();
+        } else {
+          this.addDraftGroupPaths([item.path]);
+        }
+      });
+      this.groupQuickPicks.appendChild(chip);
+    }
+  }
+
+  /** 渲染组合弹窗中已加入的成员文件夹与可编辑别名行 */
+  private renderGroupModalFolders(): void {
+    this.groupSelectedFolders.textContent = '';
+    if (this.draftGroupFolders.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'meta-kv';
+      empty.textContent = '尚未添加任何文件夹，请点击上方按钮选目录、快捷勾选或粘贴本地路径。';
+      this.groupSelectedFolders.appendChild(empty);
+      return;
+    }
+
+    const cleanNorm = (p: string) => p.trim().replace(/[\\/]+$/, '');
+    const projByPath = new Map(
+      this.projects.filter((p) => !p.isGroup).map((p) => [cleanNorm(p.repoPath), p]),
+    );
+
+    this.draftGroupFolders.forEach((folder, idx) => {
+      const row = document.createElement('div');
+      row.className = 'group-folder-row';
+
+      const aliasInput = document.createElement('input');
+      aliasInput.type = 'text';
+      aliasInput.className = 'group-alias-input';
+      aliasInput.value = folder.alias;
+      aliasInput.placeholder = '别名';
+      aliasInput.title = '在组合目录树中显示的顶层文件夹名称';
+      aliasInput.addEventListener('input', () => {
+        this.draftGroupFolders[idx].alias = aliasInput.value;
+      });
+
+      const pathSpan = document.createElement('span');
+      pathSpan.className = 'group-folder-path';
+      pathSpan.textContent = folder.path;
+      pathSpan.title = folder.path;
+
+      const proj = projByPath.get(cleanNorm(folder.path));
+      const statusBadge = document.createElement('span');
+      statusBadge.className = `status-badge ${proj?.indexed ? 'is-fresh' : ''}`;
+      statusBadge.textContent = proj?.indexed ? '已索引' : '待扫描';
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'popover-remove-btn';
+      removeBtn.title = '移除此文件夹';
+      removeBtn.textContent = '×';
+      removeBtn.addEventListener('click', () => {
+        this.draftGroupFolders.splice(idx, 1);
+        this.renderGroupModalQuickPicks();
+        this.renderGroupModalFolders();
+      });
+
+      row.append(aliasInput, pathSpan, statusBadge, removeBtn);
+      this.groupSelectedFolders.appendChild(row);
+    });
+  }
+
   private renderProjectsGrid(): void {
     this.projectGrid.textContent = '';
     if (this.projects.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'card-box';
-      empty.textContent = '暂无已扫描或活跃的项目，可在上方输入本地目录路径立即扫描。';
+      empty.textContent = '暂无已扫描或活跃的项目，可在上方输入本地目录路径立即扫描，或点击「+ 组合多文件夹」。';
       this.projectGrid.appendChild(empty);
       return;
     }
 
     for (const proj of this.projects) {
       const card = document.createElement('div');
-      card.className = `project-card${proj.repoPath === this.activeRepoPath ? ' is-active-repo' : ''}`;
+      // 与 styles.css 中的 .project-card.is-active 保持一致，高亮当前正在查看的项目卡片
+      card.className = `project-card${proj.repoPath === this.activeRepoPath ? ' is-active' : ''}`;
 
       const badge = freshnessLabel(proj);
       const head = document.createElement('div');
@@ -1745,10 +3207,14 @@ export class AtlasController {
       titleWrap.style.minWidth = '0';
       const nameEl = document.createElement('div');
       nameEl.className = 'project-name';
-      nameEl.textContent = `${proj.name}${proj.isActiveWorkspace ? ' · 当前工作区' : ''}`;
+      nameEl.textContent = proj.isGroup
+        ? `📦 ${proj.name}（组合 · ${proj.memberCount ?? 0} 目录）`
+        : `${proj.name}${proj.isActiveWorkspace ? ' · 当前工作区' : ''}`;
       const pathEl = document.createElement('div');
       pathEl.className = 'project-path';
-      pathEl.textContent = proj.repoPath;
+      pathEl.textContent = proj.isGroup
+        ? `组合标识：${proj.repoPath}`
+        : proj.repoPath;
       titleWrap.append(nameEl, pathEl);
 
       const badgeEl = document.createElement('span');
@@ -1759,12 +3225,38 @@ export class AtlasController {
       head.append(titleWrap, badgeEl);
       card.appendChild(head);
 
+      // 组合项目卡片内明确列出各成员目录路径
+      if (proj.isGroup) {
+        const grp = this.workspaceGroups.find((g) => `group:${g.id}` === proj.repoPath);
+        if (grp && grp.folders.length > 0) {
+          const membersBox = document.createElement('div');
+          membersBox.className = 'project-card-members';
+          for (const f of grp.folders) {
+            const line = document.createElement('div');
+            line.className = 'project-member-line';
+            const aliasSpan = document.createElement('span');
+            aliasSpan.className = 'project-member-alias';
+            aliasSpan.textContent = `${f.alias}/`;
+            const fPathSpan = document.createElement('span');
+            fPathSpan.className = 'project-member-path';
+            fPathSpan.textContent = f.path;
+            fPathSpan.title = f.path;
+            line.append(aliasSpan, fPathSpan);
+            membersBox.appendChild(line);
+          }
+          card.appendChild(membersBox);
+        }
+      }
+
       const statsEl = document.createElement('div');
       statsEl.className = 'project-stats';
       const items = [
         `索引体积: ${proj.indexed ? formatBytes(proj.indexSizeBytes) : '无'}`,
         `业务路线: ${proj.businessFlowCount} 条`,
       ];
+      if (proj.isGroup) {
+        items.push(`已索引成员: ${proj.indexedMemberCount ?? 0}/${proj.memberCount ?? 0}`);
+      }
       if (proj.stats) {
         items.push(`文件: ${proj.stats.files}`);
         items.push(`执行流: ${proj.stats.processes}`);
@@ -1785,7 +3277,12 @@ export class AtlasController {
       const btnOpen = document.createElement('button');
       btnOpen.type = 'button';
       btnOpen.className = 'btn btn-primary btn-sm';
-      btnOpen.textContent = proj.repoPath === this.activeRepoPath ? '查看路线' : '切换至此项目';
+      btnOpen.textContent =
+        proj.repoPath === this.activeRepoPath
+          ? '查看路线'
+          : proj.isGroup
+            ? '切换至此组合'
+            : '切换至此项目';
       btnOpen.addEventListener('click', () => {
         this.modalProjects.close();
         if (proj.repoPath !== this.activeRepoPath) {
@@ -1798,11 +3295,32 @@ export class AtlasController {
       });
       actions.appendChild(btnOpen);
 
+      if (proj.isGroup) {
+        const grp = this.workspaceGroups.find((g) => `group:${g.id}` === proj.repoPath);
+        if (grp) {
+          const btnEdit = document.createElement('button');
+          btnEdit.type = 'button';
+          btnEdit.className = 'btn btn-secondary btn-sm';
+          btnEdit.textContent = '编辑文件夹';
+          btnEdit.addEventListener('click', () => {
+            this.modalProjects.close();
+            this.openWorkspaceGroupModal(grp);
+          });
+          actions.appendChild(btnEdit);
+        }
+      }
+
       if (proj.existsOnDisk) {
         const btnScan = document.createElement('button');
         btnScan.type = 'button';
         btnScan.className = 'btn btn-secondary btn-sm';
-        btnScan.textContent = proj.indexed ? '增量重扫' : '立即扫描';
+        btnScan.textContent = proj.isGroup
+          ? proj.indexedMemberCount === proj.memberCount
+            ? '增量检查'
+            : '补扫成员索引'
+          : proj.indexed
+            ? '增量重扫'
+            : '立即扫描';
         btnScan.addEventListener('click', () => {
           void this.startScan(proj.repoPath, false);
         });
@@ -1820,7 +3338,32 @@ export class AtlasController {
         }
       }
 
-      if (proj.indexed || proj.businessFlowCount > 0) {
+      if (proj.isGroup) {
+        const btnDelGroup = document.createElement('button');
+        btnDelGroup.type = 'button';
+        btnDelGroup.className = 'btn btn-danger btn-sm';
+        btnDelGroup.textContent = '解散组合';
+        btnDelGroup.title = '移除组合配置，保留各成员文件夹自身的源码与代码索引';
+        btnDelGroup.addEventListener('click', async () => {
+          try {
+            const res = await this.bridge.callTool<{
+              workspaceGroups: WorkspaceGroup[];
+              lastRoot: string;
+            }>('app_delete_workspace_group', {
+              groupId: proj.groupId || proj.repoPath,
+              deleteFlows: false,
+            });
+            this.workspaceGroups = res.workspaceGroups;
+            const needSwitch = this.activeRepoPath === proj.repoPath ? (res.lastRoot || '') : undefined;
+            this.callbacks.onGroupsUpdated(res.workspaceGroups, needSwitch);
+            await this.refreshProjects();
+            this.callbacks.showToast(`已解散组合「${proj.name}」（各成员索引已保留）`, 'info');
+          } catch (err) {
+            this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+          }
+        });
+        actions.appendChild(btnDelGroup);
+      } else if (proj.indexed || proj.businessFlowCount > 0) {
         const btnDel = document.createElement('button');
         btnDel.type = 'button';
         btnDel.className = 'btn btn-danger btn-sm';
@@ -1865,6 +3408,12 @@ export class AtlasController {
     this.btnViewStack.addEventListener('click', () => this.setCodeDisplayView('stack'));
 
     this.btnBizFit.addEventListener('click', () => this.bizMindMap.fitView());
+    this.btnBizSyncStale.addEventListener('click', () => {
+      const staleFlows = this.businessFlows.filter((f) => f.stale);
+      if (staleFlows.length > 0) {
+        void this.dispatchIncrementalSync(staleFlows);
+      }
+    });
     this.btnBizToggleSteps.addEventListener('click', () => {
       if (this.businessFlows.length === 0) return;
       if (this.allStepsExpanded) {
@@ -1885,10 +3434,32 @@ export class AtlasController {
       this.rebuildAndRenderMindMap({ preserveViewport: false });
     });
 
+    // 切换符号图的「多步执行流」与「上下游影响」展示范围
+    const switchSymbolScope = (mode: SymbolGraphViewMode) => {
+      if (this.symbolGraphViewMode === mode) return;
+      this.symbolGraphViewMode = mode;
+      this.btnSymbolTrace.setAttribute('aria-pressed', String(mode === 'trace'));
+      this.btnSymbolNeighbors.setAttribute('aria-pressed', String(mode === 'neighborhood'));
+      if (this.currentCodeGraph?.sourceKind === 'symbol') {
+        const target = this.lastSymbolTarget ?? { uid: this.currentCodeGraph.sourceRef };
+        void this.openSymbolGraph(target);
+      }
+    };
+    this.btnSymbolTrace.addEventListener('click', () => switchSymbolScope('trace'));
+    this.btnSymbolNeighbors.addEventListener('click', () => switchSymbolScope('neighborhood'));
+
     this.modeButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.currentMode = (btn.dataset.mode as CodeBrowseMode) || 'processes';
+        this.currentMode = (btn.dataset.mode as CodeBrowseMode) || 'files';
         this.syncModeButtons();
+        if (this.currentMode === 'files') {
+          const q = this.codeSearchInput.value.trim();
+          if (q) {
+            void this.searchProjectFiles(q);
+          } else {
+            void this.ensureFileDirLoaded('');
+          }
+        }
         this.renderCodeList();
         if (
           this.currentMode === 'routes' &&
@@ -1896,16 +3467,6 @@ export class AtlasController {
           this.currentCodeGraph?.sourceKind !== 'route'
         ) {
           void this.openRouteGraph(this.catalog.routes[0].route);
-        } else if (
-          this.currentMode === 'processes' &&
-          this.catalog?.processes.length &&
-          this.currentCodeGraph?.sourceKind !== 'process'
-        ) {
-          const visibleProcs = this.chkHideVendor.checked
-            ? this.catalog.processes.filter((p) => !p.isVendor)
-            : this.catalog.processes;
-          const firstProc = visibleProcs[0] ?? this.catalog.processes[0];
-          if (firstProc) void this.openProcessGraph(firstProc.name, firstProc.id);
         }
       });
     });
@@ -1913,13 +3474,18 @@ export class AtlasController {
     this.chkHideVendor.addEventListener('change', () => this.renderCodeList());
 
     this.codeSearchInput.addEventListener('input', () => {
-      if (this.currentMode !== 'symbols') {
+      if (this.currentMode === 'routes') {
         this.renderCodeList();
         return;
       }
       window.clearTimeout(this.searchTimer);
+      const targetMode = this.currentMode;
       this.searchTimer = window.setTimeout(async () => {
         const q = this.codeSearchInput.value.trim();
+        if (targetMode === 'files') {
+          await this.searchProjectFiles(q);
+          return;
+        }
         if (!this.activeRepoPath || !q) {
           this.symbolSearchHits = [];
           this.renderCodeList();
@@ -1941,6 +3507,14 @@ export class AtlasController {
     });
 
     this.chkIncludeTests.addEventListener('change', () => {
+      // 切换「含测试」时清掉单文件符号缓存并刷新当前展开中的文件条目
+      this.fileSymbolsCache.clear();
+      if (this.currentMode === 'files') {
+        for (const filePath of this.expandedFiles) {
+          void this.ensureFileSymbolsLoaded(filePath, false);
+        }
+        this.renderCodeList();
+      }
       if (!this.currentCodeGraph) return;
       if (this.currentCodeGraph.sourceKind === 'process') {
         void this.openProcessGraph(
@@ -1948,7 +3522,7 @@ export class AtlasController {
           this.activeProcessId || undefined,
         );
       } else if (this.currentCodeGraph.sourceKind === 'symbol') {
-        void this.openSymbolGraph({ uid: this.currentCodeGraph.sourceRef });
+        void this.openSymbolGraph(this.lastSymbolTarget ?? { uid: this.currentCodeGraph.sourceRef });
       }
     });
 
@@ -1967,8 +3541,6 @@ export class AtlasController {
 
     this.btnPivotSymbol.addEventListener('click', () => {
       if (!this.selectedCodeNode) return;
-      this.currentMode = 'symbols';
-      this.syncModeButtons();
       void this.openSymbolGraph({
         uid: this.selectedCodeNode.symbolUid,
         name: this.selectedCodeNode.label,
@@ -1976,18 +3548,21 @@ export class AtlasController {
       });
     });
 
-    this.btnAttachCodeRoute.addEventListener('click', async () => {
-      if (!this.currentCodeGraph || !this.bridge.canUpdateModelContext()) return;
+    // 统一将工具栏“附带当前代码路线”接入顶部 ReferenceList，支持多条叠加与移除
+    this.btnAttachCodeRoute.addEventListener('click', () => {
+      if (!this.currentCodeGraph) return;
       const stepsText = this.currentCodeGraph.nodes
         .map(
           (n, idx) =>
             `${idx + 1}. ${n.label} (${n.kind || n.role})${n.filePath ? ` - ${n.filePath}${n.startLine ? `:${n.startLine}` : ''}` : ''}`,
         )
         .join('\n');
-      await this.bridge.attachModelContext(
-        `[Dev Atlas 代码路线参考]\n项目：${this.activeRepoPath}\n入口：${this.currentCodeGraph.sourceKind}:${this.currentCodeGraph.sourceRef}\n标题：${this.currentCodeGraph.title}\n\n调用节点：\n${stepsText}`,
-      );
-      this.callbacks.showToast('已将当前代码路线附带到下一条消息', 'success');
+      const context = `[Dev Atlas 代码路线参考]\n项目：${this.activeRepoPath}\n入口：${this.currentCodeGraph.sourceKind}:${this.currentCodeGraph.sourceRef}\n标题：${this.currentCodeGraph.title}\n\n调用节点：\n${stepsText}`;
+      this.callbacks.onAttachReference({
+        label: `代码路线: ${this.currentCodeGraph.title}`,
+        text: `${this.currentCodeGraph.sourceKind}:${this.currentCodeGraph.sourceRef}`,
+        context,
+      });
     });
 
     this.btnDeriveBusiness.addEventListener('click', async () => {
@@ -1995,11 +3570,14 @@ export class AtlasController {
         this.callbacks.showToast('请先在左侧选择一条代码路线或接口路由', 'error');
         return;
       }
+      const groupHint = this.activeGroup
+        ? `（多文件夹组合「${this.activeGroup.name}」，成员：${this.activeGroup.folders.map((f) => `${f.alias}=${f.path}`).join('，')}）`
+        : '';
       const prompt = [
-        `请用 Dev Atlas 为项目 \`${this.activeRepoPath}\` 反推并保存一条业务动作卡片：`,
-        `1. 调用 \`atlas_inspect_route\` 读取 \`sourceKind: "${this.currentCodeGraph.sourceKind}"\`、\`target: "${this.currentCodeGraph.sourceRef}"\` 的完整调用链与源码片段；`,
-        '2. 若是前端或后端接口，追踪前后端两端实现并提炼成产品与新人都能秒懂的步骤（过滤日志/格式化等噪音记入 `collapsedNoise`）；',
-        '3. 调用 `atlas_save_business_flow` 保存，务必填清 `domainPath`（业务树分类）、`actor`（发起人）、`triggerKind`、`entryLabel`（入口）、每步的真实 `codeRefs`，以及 `confidence`（`verified`/`inferred`/`unconfirmed`）与 `evidenceNote`（严禁脑补未在源码中见到的校验或异步消费，缺口必须标 `unconfirmed`）。',
+        `请用 Dev Atlas 为项目 \`${this.activeRepoPath}\`${groupHint} 反推并保存一条业务动作卡片：`,
+        `1. 调用 \`atlas_inspect_route\` 读取 \`repoPath: "${this.activeRepoPath}"\`、\`sourceKind: "${this.currentCodeGraph.sourceKind}"\`、\`target: "${this.currentCodeGraph.sourceRef}"\` 的完整调用链与源码片段；`,
+        '2. 追通前后端两端实现与核心计算：后端必须通过 `dataSources` 写清查哪张表/字典、关键字段与筛选口径，前端必须通过 `inputs`/`outputs`/`formula`/`uiEffect` 写清用什么字段计算得出页面或 Canvas 展示（严禁写渲染框架 API 废话），禁止“请求业务接口”等空壳步骤名；',
+        '3. 调用 `atlas_save_business_flow` 保存（传入同一 `repoPath`，`codeRefs.filePath` 保留成员前缀），务必填清 `domainPath`、`actor`、`triggerKind`、`entryLabel`、`lane`、每步真实的 `codeRefs`，以及 `confidence`（`verified`/`inferred`/`unconfirmed`）与 `evidenceNote`（严禁脑补，前后端字段差异或缺失校验标 `unconfirmed`）。',
       ].join('\n');
 
       if (this.bridge.canSendMessage()) {
@@ -2020,12 +3598,15 @@ export class AtlasController {
         this.callbacks.showToast('请先选择或打开一个项目', 'error');
         return;
       }
+      const groupHint = this.activeGroup
+        ? `（多文件夹组合「${this.activeGroup.name}」，成员：${this.activeGroup.folders.map((f) => `${f.alias} -> ${f.path}`).join('；')}）`
+        : '';
       const prompt = [
-        `请用 Dev Atlas 帮助新接手的开发快速梳理项目 \`${this.activeRepoPath}\` 的业务全貌与前后端代码链路：`,
-        '1. 先调用 `atlas_project_overview` 获取自动识别的前后端子目录、已配对/未配对接口以及定时任务/事件入口；',
-        '2. 结合主要入口源码与文档，调用 `atlas_save_project_overview` 写清项目一句话定位、解决什么问题、主要角色与各子目录模块分工；',
-        '3. 针对核心业务动作（包括前端界面操作与后端定时任务/事件暗线），调用 `atlas_inspect_route` 逐条追通真实代码链路并用 `atlas_save_business_flow` 沉淀进业务思维导图；',
-        '4. 每条业务填好 `domainPath`、`actor`、`triggerKind`、`entryLabel` 与源码 `codeRefs`，没找到代码依据的细节直接用大白话写在步骤说明里，最后打开 `open_dev_atlas(tab="business")` 展示。',
+        `请用 Dev Atlas 帮助新接手的开发与后续 AI 工具梳理项目 \`${this.activeRepoPath}\`${groupHint} 的完整业务全貌与前后端代码口径：`,
+        `1. 先调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}")\` 获取自动识别的前后端子目录、跨端已配对/未配对接口以及定时任务/事件入口；`,
+        `2. 结合主要入口源码与文档，调用 \`atlas_save_project_overview(repoPath="${this.activeRepoPath}", ...)\` 写清项目一句话定位、解决什么问题、主要角色与各子目录模块分工；`,
+        `3. 针对核心业务动作（含前端重交互/Canvas/实时测算页面与后端定时任务/事件暗线），追通真实源码并用 \`atlas_save_business_flow(repoPath="${this.activeRepoPath}", ...)\` 沉淀进业务思维导图；每一步按源码依据填清 \`dataSources\`、\`inputs\`、\`outputs\`、\`formula\`、\`rules\`、\`uiEffect\` 与带路径的 \`codeRefs\`；`,
+        `4. 禁止使用空壳步骤名，前后端字段契约差异或源码缺口标 \`unconfirmed\` 并写明 \`evidenceNote\`，最后打开 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 展示。`,
       ].join('\n');
 
       if (this.bridge.canSendMessage()) {
@@ -2106,12 +3687,20 @@ export class AtlasController {
       const flow = node.flow;
       const targetStepId = node.step.id;
 
+      const nextRules = this.editStepRules.value
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
       const updatedSteps: BusinessFlowStep[] = flow.steps.map((s) =>
         s.id === targetStepId
           ? {
               ...s,
               title: this.editStepTitle.value.trim() || s.title,
+              lane: this.editStepLane.value.trim() || undefined,
               summary: this.editStepSummary.value.trim() || s.summary,
+              formula: this.editStepFormula.value.trim() || undefined,
+              rules: nextRules.length > 0 ? nextRules : undefined,
+              uiEffect: this.editStepUiEffect.value.trim() || undefined,
               condition: this.editStepCondition.value.trim() || undefined,
               isErrorPath: this.editStepError.checked,
             }
@@ -2280,7 +3869,109 @@ export class AtlasController {
       this.rebuildAndRenderMindMap({ preserveViewport: false });
     });
 
-    // 索引管家弹窗表单与两档删除
+    // 索引管家弹窗表单、组合多文件夹弹窗与两档删除
+    this.btnNewWorkspaceGroup.addEventListener('click', () => {
+      this.modalProjects.close();
+      this.openWorkspaceGroupModal();
+    });
+
+    this.btnGroupClose.addEventListener('click', () => this.modalWorkspaceGroup.close());
+    this.btnGroupCancel.addEventListener('click', () => this.modalWorkspaceGroup.close());
+
+    this.groupNameInput.addEventListener('input', () => {
+      this.groupNameManuallyEdited = this.groupNameInput.value.trim().length > 0;
+    });
+
+    this.btnPickNativeFolders.addEventListener('click', async () => {
+      this.btnPickNativeFolders.disabled = true;
+      try {
+        const res = await this.bridge.callTool<PickFoldersResult>('app_pick_folders');
+        if (!res.supported && res.message) {
+          this.callbacks.showToast(res.message, 'info');
+          return;
+        }
+        if (res.paths && res.paths.length > 0) {
+          this.addDraftGroupPaths(res.paths);
+        }
+      } catch (err) {
+        this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+      } finally {
+        this.btnPickNativeFolders.disabled = false;
+      }
+    });
+
+    const addTypedFolder = () => {
+      const val = this.groupFolderPathInput.value.trim();
+      if (!val) return;
+      this.addDraftGroupPaths([val]);
+      this.groupFolderPathInput.value = '';
+    };
+    this.btnAddGroupFolder.addEventListener('click', addTypedFolder);
+    this.groupFolderPathInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.isComposing) {
+        ev.preventDefault();
+        addTypedFolder();
+      }
+    });
+
+    this.btnDeleteGroup.addEventListener('click', async () => {
+      if (!this.editingGroupId) return;
+      const targetId = this.editingGroupId;
+      try {
+        const res = await this.bridge.callTool<{
+          workspaceGroups: WorkspaceGroup[];
+          lastRoot: string;
+        }>('app_delete_workspace_group', { groupId: targetId, deleteFlows: false });
+        this.modalWorkspaceGroup.close();
+        this.workspaceGroups = res.workspaceGroups;
+        const switchTo =
+          this.activeRepoPath === `group:${targetId}` ? (res.lastRoot || '') : undefined;
+        this.callbacks.onGroupsUpdated(res.workspaceGroups, switchTo);
+        await this.refreshProjects();
+        this.callbacks.showToast('已解散该组合项目（各成员代码索引保留）', 'info');
+      } catch (err) {
+        this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+    });
+
+    this.workspaceGroupForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const name = this.groupNameInput.value.trim();
+      if (!name) {
+        this.callbacks.showToast('请填写组合项目名称', 'error');
+        return;
+      }
+      if (this.draftGroupFolders.length === 0) {
+        this.callbacks.showToast('请至少添加一个文件夹', 'error');
+        return;
+      }
+      try {
+        const res = await this.bridge.callTool<{
+          group: WorkspaceGroup;
+          workspaceGroups: WorkspaceGroup[];
+        }>('app_save_workspace_group', {
+          ...(this.editingGroupId ? { id: this.editingGroupId } : {}),
+          name,
+          folders: this.draftGroupFolders,
+        });
+        this.modalWorkspaceGroup.close();
+        this.workspaceGroups = res.workspaceGroups;
+        const groupRef = `group:${res.group.id}`;
+        this.callbacks.onGroupsUpdated(res.workspaceGroups, groupRef);
+        await this.refreshProjects();
+        this.callbacks.showToast(`已保存组合项目「${res.group.name}」`, 'success');
+
+        if (this.chkGroupAutoScan.checked) {
+          const groupProj = this.projects.find((p) => p.repoPath === groupRef);
+          if (!groupProj || (groupProj.indexedMemberCount ?? 0) < (groupProj.memberCount ?? 0)) {
+            void this.startScan(groupRef, false);
+          }
+        }
+      } catch (err) {
+        this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+    });
+
     this.scanCustomForm.addEventListener('submit', (ev) => {
       ev.preventDefault();
       const target = this.customRepoInput.value.trim();
@@ -2329,7 +4020,11 @@ export class AtlasController {
         this.projects = res.projects;
         if (this.activeRepoPath.replace(/\/+$/, '') === target.repoPath.replace(/\/+$/, '')) {
           this.catalog = null;
+          this.fileSymbolsCache.clear();
+          this.rebuildCatalogFileIndex();
+          this.lastSymbolTarget = null;
           this.currentCodeGraph = null;
+          this.symbolScopeToggle.hidden = true;
           this.codeCanvas.render(null);
           this.stackView.render(null);
           this.renderCodeList();
@@ -2372,5 +4067,386 @@ export class AtlasController {
       }
     });
     this.btnExportClose.addEventListener('click', () => this.modalExport.close());
+
+    // 绑定左侧业务大纲树节点的右键菜单触发（支持已折叠的业务域或流程节点）
+    this.bizOutlineList.addEventListener('contextmenu', (ev) => {
+      const row = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-node-id]');
+      const nodeId = row?.dataset.nodeId;
+      if (!nodeId) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      this.selectedBizNodeId = nodeId;
+      this.isEditingBizStep = false;
+      this.renderBusinessOutlineOnly();
+      this.renderBusinessReadPane();
+      this.bizMindMap.selectNode(nodeId, false);
+
+      const target = this.resolveBizOutlineTarget(nodeId);
+      if (target) {
+        this.openContextMenu(target, ev);
+      }
+    });
+
+    // 绑定节点右键菜单内各项按钮操作与视图外关闭逻辑
+    this.atlasContextMenu.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    this.atlasContextMenu.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('button');
+      if (!btn || !this.activeContextTarget) return;
+
+      const angle = btn.dataset.researchAngle as ResearchAngle | undefined;
+      const action = btn.dataset.action;
+      const target = this.activeContextTarget;
+      this.hideContextMenu();
+
+      if (angle && angle in RESEARCH_ANGLES) {
+        void this.dispatchResearch(target, angle);
+        return;
+      }
+      if (action === 'research-default') {
+        void this.dispatchResearch(target, 'deep');
+        return;
+      }
+      if (action === 'attach') {
+        this.callbacks.onAttachReference(this.buildTargetContext(target));
+        return;
+      }
+      if (action === 'copy') {
+        void this.copyTextToClipboard(this.buildTargetContext(target).context, '已复制节点上下文');
+        return;
+      }
+      if (action === 'open-source') {
+        const loc = this.getTargetSourceLocation(target);
+        if (loc) {
+          void this.callbacks.onOpenFileInEditor(loc.filePath, loc.line);
+        }
+      }
+    });
+
+    document.addEventListener('pointerdown', (ev) => {
+      if (this.atlasContextMenu.hidden) return;
+      if (ev.target instanceof Node && this.atlasContextMenu.contains(ev.target)) return;
+      this.hideContextMenu();
+    });
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && !this.atlasContextMenu.hidden) {
+        this.hideContextMenu();
+      }
+    });
+    document.addEventListener('wheel', () => this.hideContextMenu(), { passive: true });
+    window.addEventListener('resize', () => this.hideContextMenu());
+  }
+
+  /** 收起节点右键上下文菜单并清空暂存目标 */
+  hideContextMenu(): void {
+    this.atlasContextMenu.hidden = true;
+    this.atlasCtxResearchWrap.classList.remove('flip-left', 'flip-up');
+    this.activeContextTarget = null;
+  }
+
+  /** 解析业务大纲节点 ID，兼容导图已折叠的业务域与流程节点 */
+  private resolveBizOutlineTarget(nodeId: string): AtlasContextTarget | null {
+    const visibleNode = this.findNodeInMindMap(this.currentMindMapRoot, nodeId);
+    if (visibleNode) {
+      return { source: 'biz-outline', node: visibleNode };
+    }
+    if (nodeId === 'root') {
+      return { source: 'biz-outline-root' };
+    }
+    if (nodeId.startsWith('domain:')) {
+      return { source: 'biz-outline-domain', domainPath: nodeId.slice('domain:'.length) };
+    }
+    if (nodeId.startsWith('flow:')) {
+      const flowId = nodeId.slice('flow:'.length);
+      const flow = this.businessFlows.find((item) => item.id === flowId);
+      if (flow) {
+        return { source: 'biz-outline-flow', flow };
+      }
+    }
+    return null;
+  }
+
+  /** 在鼠标坐标处弹出节点右键菜单，并按视口边界自动防遮挡及翻转子菜单 */
+  private openContextMenu(target: AtlasContextTarget, ev: MouseEvent): void {
+    this.activeContextTarget = target;
+    this.atlasCtxTitle.textContent = this.formatContextTitle(target);
+
+    const sourceLoc = this.getTargetSourceLocation(target);
+    this.atlasCtxSepExtra.hidden = !sourceLoc;
+    this.atlasCtxOpenSource.hidden = !sourceLoc;
+
+    this.atlasCtxResearchWrap.classList.remove('flip-left', 'flip-up');
+    this.atlasContextMenu.hidden = false;
+
+    const rect = this.atlasContextMenu.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.max(8, Math.min(ev.clientX, vw - rect.width - 8));
+    const top = Math.max(8, Math.min(ev.clientY, vh - rect.height - 8));
+    this.atlasContextMenu.style.left = `${left}px`;
+    this.atlasContextMenu.style.top = `${top}px`;
+
+    // 靠近右缘或下缘时向左/向上翻转二级研究菜单，避免被右侧详情面板或视口裁切
+    if (left + rect.width + 190 > vw) {
+      this.atlasCtxResearchWrap.classList.add('flip-left');
+    }
+    if (top + rect.height + 160 > vh) {
+      this.atlasCtxResearchWrap.classList.add('flip-up');
+    }
+  }
+
+  /** 生成菜单顶部简短标题 */
+  private formatContextTitle(target: AtlasContextTarget): string {
+    switch (target.source) {
+      case 'code-graph':
+      case 'code-stack':
+        return `代码节点 · ${target.node.label}`;
+      case 'biz-outline-root':
+        return '项目全貌 · 根节点';
+      case 'biz-outline-domain':
+        return `业务域 · ${target.domainPath}`;
+      case 'biz-outline-flow':
+        return `业务流程 · ${target.flow.title}`;
+      case 'biz-mindmap':
+      case 'biz-outline': {
+        const prefix =
+          target.node.kind === 'step'
+            ? `步骤 ${(target.node.stepIndex ?? 0) + 1}`
+            : target.node.kind === 'flow'
+              ? '业务流程'
+              : target.node.kind === 'domain'
+                ? '业务域'
+                : '项目全貌';
+        return `${prefix} · ${target.node.title}`;
+      }
+    }
+  }
+
+  /** 提取节点直接关联的源码文件定位（用于快速跳转） */
+  private getTargetSourceLocation(
+    target: AtlasContextTarget,
+  ): { filePath: string; line?: number } | null {
+    if (target.source === 'code-graph' || target.source === 'code-stack') {
+      return target.node.filePath
+        ? { filePath: target.node.filePath, line: target.node.startLine }
+        : null;
+    }
+    if (target.source === 'biz-outline-flow') {
+      const ref = target.flow.steps.find((s) => s.codeRefs?.[0]?.filePath)?.codeRefs?.[0];
+      return ref ? { filePath: ref.filePath, line: ref.line } : null;
+    }
+    if (target.source === 'biz-mindmap' || target.source === 'biz-outline') {
+      const stepRef = target.node.step?.codeRefs?.[0];
+      if (stepRef) return { filePath: stepRef.filePath, line: stepRef.line };
+      const flowRef = target.node.flow?.steps.find((s) => s.codeRefs?.[0]?.filePath)?.codeRefs?.[0];
+      if (flowRef) return { filePath: flowRef.filePath, line: flowRef.line };
+    }
+    return null;
+  }
+
+  /** 格式化单个业务流程的完整步骤、公式口径与源码锚点文本 */
+  private formatFlowContextLines(flow: BusinessFlow, highlightStepIndex?: number): string[] {
+    const domain = flow.domainPath?.join('/') || '';
+    const lines = [
+      `流程名称：${flow.title} (id: ${flow.id})`,
+      domain ? `所属业务域：${domain}` : '',
+      flow.entryLabel ? `触发入口：${flow.entryLabel}` : '',
+      flow.description ? `流程说明：${flow.description}` : '',
+      flow.steps.length > 0 ? '流程步骤与源码锚点：' : '流程步骤：暂无记录',
+    ].filter(Boolean);
+
+    flow.steps.forEach((step, idx) => {
+      const marker = highlightStepIndex === idx ? ' [当前右键焦点]' : '';
+      const refs = (step.codeRefs || [])
+        .map((r) => `${r.filePath}${r.line ? `:${r.line}` : ''}${r.symbolName ? ` (${r.symbolName})` : ''}`)
+        .join(', ');
+      const extras = [
+        step.summary ? ` — ${step.summary}` : '',
+        step.formula ? `；公式：${step.formula}` : '',
+        step.inputs?.length ? `；入参：${step.inputs.join('、')}` : '',
+        step.outputs?.length ? `；出参：${step.outputs.join('、')}` : '',
+      ].join('');
+      lines.push(`  ${idx + 1}. ${step.title}${extras}${refs ? ` [${refs}]` : ''}${marker}`);
+    });
+    return lines;
+  }
+
+  /** 统一聚合某个业务域下属的所有流程并构建 Reference 上下文 */
+  private buildDomainReference(domainPrefix: string, displayTitle: string, subtitle?: string): Reference {
+    const normalizedPrefix = domainPrefix.split(/\s*\/\s*/).join('/').trim();
+    const related = this.businessFlows.filter((f) => {
+      const d = (f.domainPath || []).map((s) => s.trim()).join('/');
+      return d === normalizedPrefix || d.startsWith(`${normalizedPrefix}/`);
+    });
+    const list = related
+      .map((f) => `- ${f.title} (${f.steps.length} 步)${f.entryLabel ? `｜入口：${f.entryLabel}` : ''}`)
+      .join('\n');
+    return {
+      label: `业务域: ${displayTitle}`,
+      text: subtitle || `${related.length} 条相关流程`,
+      context: [
+        '[Dev Atlas 业务域参考]',
+        `工作区：${this.activeRepoPath}`,
+        `业务域路径：${normalizedPrefix}`,
+        list ? `域内业务流程（共 ${related.length} 条）：\n${list}` : '该业务域下暂无具体流程',
+      ].join('\n'),
+    };
+  }
+
+  /** 将任意右键目标节点组装为标准 Reference 结构，用于附带对话、复制或发起研究 */
+  private buildTargetContext(target: AtlasContextTarget): Reference {
+    const wsLine = `工作区：${this.activeRepoPath}`;
+
+    switch (target.source) {
+      case 'code-graph':
+      case 'code-stack': {
+        const node = target.node;
+        const loc = node.filePath
+          ? `${node.filePath}${node.startLine ? `:${node.startLine}` : ''}`
+          : '未知文件';
+        const routeNodes = this.currentCodeGraph
+          ? this.currentCodeGraph.nodes
+              .map(
+                (n, idx) =>
+                  `  ${idx + 1}. ${n.label} (${n.kind || n.role})${n.filePath ? ` - ${n.filePath}${n.startLine ? `:${n.startLine}` : ''}` : ''}${n.id === node.id ? ' [当前焦点节点]' : ''}`,
+              )
+              .join('\n')
+          : '';
+        return {
+          label: `节点: ${node.label}`,
+          text: `${node.kind || node.role} · ${loc}`,
+          context: [
+            '[Dev Atlas 代码路线节点参考]',
+            wsLine,
+            this.currentCodeGraph
+              ? `所属路线：${this.currentCodeGraph.title} (${this.currentCodeGraph.sourceKind}:${this.currentCodeGraph.sourceRef})`
+              : '',
+            `焦点节点：${node.label} (${node.kind || node.role})`,
+            `源码位置：${loc}`,
+            routeNodes ? `整条代码路线节点：\n${routeNodes}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        };
+      }
+
+      case 'biz-outline-root': {
+        const domainSummary = this.businessFlows
+          .map((f) => `- [${f.domainPath?.join('/') || '未分组'}] ${f.title} (${f.steps.length} 步)`)
+          .join('\n');
+        return {
+          label: '业务全貌',
+          text: `${this.businessFlows.length} 条业务流程`,
+          context: [
+            '[Dev Atlas 项目业务全貌参考]',
+            wsLine,
+            this.projectOverview?.summary ? `项目概览：${this.projectOverview.summary}` : '',
+            domainSummary ? `已沉淀业务流程（共 ${this.businessFlows.length} 条）：\n${domainSummary}` : '暂无沉淀流程',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        };
+      }
+
+      case 'biz-outline-domain':
+        return this.buildDomainReference(target.domainPath, target.domainPath);
+
+      case 'biz-outline-flow':
+        return {
+          label: `流程: ${target.flow.title}`,
+          text: `${target.flow.domainPath?.join('/') || '业务流程'} · ${target.flow.steps.length} 步`,
+          context: [
+            '[Dev Atlas 业务流程参考]',
+            wsLine,
+            ...this.formatFlowContextLines(target.flow),
+          ].join('\n'),
+        };
+
+      case 'biz-mindmap':
+      case 'biz-outline': {
+        const mNode = target.node;
+        if (mNode.kind === 'step' && mNode.flow) {
+          return {
+            label: `步骤: ${mNode.title}`,
+            text: `${mNode.flow.title} · 第 ${(mNode.stepIndex ?? 0) + 1} 步`,
+            context: [
+              '[Dev Atlas 业务步骤与所属主线参考]',
+              wsLine,
+              `焦点节点：第 ${(mNode.stepIndex ?? 0) + 1} 步 - ${mNode.title}${mNode.isError ? '（异常/兜底分支）' : ''}`,
+              ...this.formatFlowContextLines(mNode.flow, mNode.stepIndex),
+            ].join('\n'),
+          };
+        }
+        if (mNode.kind === 'flow' && mNode.flow) {
+          return {
+            label: `流程: ${mNode.flow.title}`,
+            text: mNode.subtitle || `${mNode.flow.steps.length} 步`,
+            context: [
+              '[Dev Atlas 业务流程参考]',
+              wsLine,
+              ...this.formatFlowContextLines(mNode.flow),
+            ].join('\n'),
+          };
+        }
+        if (mNode.kind === 'domain') {
+          return this.buildDomainReference(
+            mNode.domainPath?.length ? mNode.domainPath.join('/') : mNode.title,
+            mNode.title,
+            mNode.subtitle,
+          );
+        }
+        return this.buildTargetContext({ source: 'biz-outline-root' });
+      }
+    }
+  }
+
+  /** 按选定视角直接发送“研究此线”提示词，无对话通道时降级为复制并弹窗展示 */
+  private async dispatchResearch(target: AtlasContextTarget, angle: ResearchAngle): Promise<void> {
+    const meta = RESEARCH_ANGLES[angle];
+    const ref = this.buildTargetContext(target);
+    const prompt = [
+      `[Dev Atlas 深度研究任务｜视角：${meta.label}]`,
+      ref.context,
+      '',
+      `研究指令：${meta.instruction}`,
+      '要求：请结合工作区实际源码核实每一处结论，附上对应的文件路径与关键符号名；如涉及多文件夹组合项目，请顺带串联跨端或跨库调用关系。',
+    ].join('\n');
+
+    if (this.bridge.canSendMessage()) {
+      try {
+        await this.bridge.sendMessage(prompt);
+        this.callbacks.showToast(`已发送「${meta.label}」研究指令给 AI`, 'success');
+        return;
+      } catch {
+        // 发送失败时降级为剪贴板+弹窗兜底，避免丢掉构建好的研究上下文
+      }
+    }
+
+    await this.copyTextToClipboard(
+      prompt,
+      '当前宿主不支持直接发送消息，已复制研究提示词',
+    );
+    this.modalExportTitle.textContent = `AI 深度研究提示词（${meta.label}）`;
+    this.modalExportText.value = prompt;
+    this.modalExport.showModal();
+  }
+
+  /** 将文本写入剪贴板并给出轻提示 */
+  private async copyTextToClipboard(text: string, toastMsg: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      this.callbacks.showToast(toastMsg, 'success');
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      this.callbacks.showToast(toastMsg, 'success');
+    }
   }
 }

@@ -96,12 +96,14 @@ export class GraphCanvas {
 
   private readonly onSelectNode: (node: GraphNodeData | null) => void;
   private readonly onDoubleClickNode?: (node: GraphNodeData) => void;
+  private readonly onContextMenuNode?: (node: GraphNodeData, event: MouseEvent) => void;
 
   constructor(
     host: HTMLElement,
     callbacks: {
       onSelectNode: (node: GraphNodeData | null) => void;
       onDoubleClickNode?: (node: GraphNodeData) => void;
+      onContextMenuNode?: (node: GraphNodeData, event: MouseEvent) => void;
     },
     initialLayout: GraphLayoutDirection = 'vertical',
   ) {
@@ -109,6 +111,7 @@ export class GraphCanvas {
     this.layout = initialLayout;
     this.onSelectNode = callbacks.onSelectNode;
     this.onDoubleClickNode = callbacks.onDoubleClickNode;
+    this.onContextMenuNode = callbacks.onContextMenuNode;
 
     this.svg = svgEl('svg', { class: 'atlas-svg' });
 
@@ -616,6 +619,14 @@ export class GraphCanvas {
     g.addEventListener('dblclick', (ev) => {
       ev.stopPropagation();
       this.onDoubleClickNode?.(node);
+    });
+
+    // 绑定代码节点右键事件，先选中节点再触发右键上下文菜单
+    g.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.selectNode(node.id, true);
+      this.onContextMenuNode?.(node, ev);
     });
 
     this.nodeLayer.appendChild(g);

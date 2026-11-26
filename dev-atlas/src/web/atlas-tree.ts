@@ -1,6 +1,5 @@
 import type {
   BusinessFlow,
-  ProcessSummary,
   RouteSummary,
 } from '../shared/protocol.js';
 import { createFileIcon, createFolderIcon } from './icons.js';
@@ -118,52 +117,6 @@ export class AtlasTreeView {
     this.initializedDefaultExpand = false;
   }
 
-  /** 渲染执行流目录树 */
-  renderProcesses(
-    processes: ProcessSummary[],
-    selectedProcessId: string,
-    expandAll: boolean,
-    onSelect: (proc: ProcessSummary) => void,
-  ): void {
-    this.host.textContent = '';
-    const root: TreeDirNode<ProcessSummary> = {
-      kind: 'dir',
-      name: '',
-      fullPath: '',
-      children: new Map(),
-      totalCount: 0,
-    };
-
-    for (const proc of processes) {
-      insertTreeItem(root, proc.entryFile, proc);
-    }
-
-    const compacted = compactDirectoryNode(root);
-    this.renderTreeRoot(
-      compacted,
-      expandAll,
-      (items) => items.some((p) => p.id === selectedProcessId),
-      (proc) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `atlas-tree-leaf${proc.id === selectedProcessId ? ' is-selected' : ''}`;
-        btn.title = `${proc.label || proc.name} (${proc.entryFile || ''})`;
-
-        const nameSpan = document.createElement('span');
-        nameSpan.className = 'atlas-leaf-title';
-        nameSpan.textContent = `${proc.isVendor ? '[第三方] ' : ''}${proc.label || proc.name}`;
-
-        const stepBadge = document.createElement('span');
-        stepBadge.className = 'atlas-leaf-badge';
-        stepBadge.textContent = `${proc.stepCount}步`;
-
-        btn.append(nameSpan, stepBadge);
-        btn.addEventListener('click', () => onSelect(proc));
-        return btn;
-      },
-    );
-  }
-
   /** 渲染接口路由（后端路由 + 前端 API + 跨端配对标识）目录树 */
   renderRoutes(
     routes: RouteSummary[],
@@ -195,15 +148,26 @@ export class AtlasTreeView {
         btn.className = `atlas-tree-leaf${route.route === selectedRoute ? ' is-selected' : ''}`;
         btn.title = `${route.route}${route.fnName ? ` · ${route.fnName}()` : ''} (${route.handler})`;
 
-        const methodName = (route.method || route.route.split(' ')[0] || 'API').toUpperCase();
+        // 仅采纳合法 HTTP/协议动词作为左侧方法徽章，避免无方法前缀的 URL 路径被直接渲染成徽章文字
+        const validMethodRe = /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|ALL|ANY|API|RPC|WS)$/i;
+        const rawRoute = route.route.trim();
+        const firstToken = rawRoute.split(/\s+/)[0] || '';
+        const explicitMethod = route.method?.trim() || '';
+        const methodName = (
+          validMethodRe.test(explicitMethod)
+            ? explicitMethod
+            : validMethodRe.test(firstToken)
+              ? firstToken
+              : 'API'
+        ).toUpperCase();
         const mLower = methodName.toLowerCase();
         const pill = document.createElement('span');
         pill.className = `http-pill ${['get', 'post', 'put', 'patch', 'delete'].includes(mLower) ? `m-${mLower}` : ''}`;
         pill.textContent = methodName;
 
-        const urlText = route.route.startsWith(`${methodName} `)
-          ? route.route.slice(methodName.length + 1)
-          : route.route;
+        const urlText = rawRoute.toUpperCase().startsWith(`${methodName} `)
+          ? rawRoute.slice(methodName.length + 1).trim()
+          : rawRoute;
 
         const titleSpan = document.createElement('span');
         titleSpan.className = 'atlas-leaf-title';
@@ -382,14 +346,24 @@ export class AtlasTreeView {
           const btn = document.createElement('button');
           btn.type = 'button';
           const isLeafSelected = activeFlowId === flow.id;
-          btn.className = `atlas-tree-leaf${isLeafSelected ? ' is-selected' : ''}`;
+          btn.className = `atlas-tree-leaf${isLeafSelected ? ' is-selected' : ''}${flow.stale ? ' is-stale' : ''}`;
           btn.dataset.nodeId = `flow:${flow.id}`;
-          btn.title = `${flow.title} — ${flow.description}`;
+          btn.title =
+            flow.stale && flow.staleReason
+              ? `${flow.title}（${flow.staleReason}）`
+              : `${flow.title} — ${flow.description}`;
 
           const titleSpan = document.createElement('span');
           titleSpan.className = 'atlas-leaf-title';
           titleSpan.textContent = flow.title;
           btn.appendChild(titleSpan);
+
+          if (flow.stale) {
+            const staleTag = document.createElement('span');
+            staleTag.className = 'biz-tree-stale-tag';
+            staleTag.textContent = '已变更';
+            btn.appendChild(staleTag);
+          }
 
           btn.addEventListener('click', () => callbacks.onSelectFlow(flow));
           leafBox.appendChild(btn);
@@ -451,10 +425,6 @@ export class AtlasTreeView {
           isHit ||
           this.expandedDirs.has(node.fullPath) ||
           (!this.initializedDefaultExpand && depth === 0 && defaultOpenBudget-- > 0);
-        if (shouldOpen) {
-          details.open = true;
-          this.expandedDirs.add(node.fullPath);
-        }
 
         const summary = document.createElement('summary');
         summary.className = 'atlas-tree-summary';
@@ -465,7 +435,7 @@ export class AtlasTreeView {
         chevron.setAttribute('aria-hidden', 'true');
         chevron.textContent = '▸';
 
-        const icon = createFolderIcon(details.open);
+        const icon = createFolderIcon(shouldOpen);
         const nameEl = document.createElement('span');
         nameEl.className = 'atlas-tree-name';
         nameEl.textContent = node.name;
@@ -480,12 +450,26 @@ export class AtlasTreeView {
         const body = document.createElement('div');
         body.className = 'atlas-tree-children';
 
-        const sortedChildren = Array.from(node.children.values()).sort((a, b) => {
-          if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
-          return a.name.localeCompare(b.name);
-        });
-        for (const child of sortedChildren) {
-          body.appendChild(buildNode(child, depth + 1));
+        // 按需懒渲染子目录和文件，避免几千条执行流一次性挂载海量 DOM 导致卡顿
+        let populated = false;
+        const populateChildren = () => {
+          if (populated) return;
+          populated = true;
+          const sortedChildren = Array.from(node.children.values()).sort((a, b) => {
+            if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
+            return a.name.localeCompare(b.name);
+          });
+          const childFrag = document.createDocumentFragment();
+          for (const child of sortedChildren) {
+            childFrag.appendChild(buildNode(child, depth + 1));
+          }
+          body.appendChild(childFrag);
+        };
+
+        if (shouldOpen) {
+          details.open = true;
+          this.expandedDirs.add(node.fullPath);
+          populateChildren();
         }
 
         details.addEventListener('toggle', () => {
@@ -493,26 +477,27 @@ export class AtlasTreeView {
           if (folderSlot) {
             folderSlot.replaceWith(createFolderIcon(details.open));
           }
-          if (details.open) this.expandedDirs.add(node.fullPath);
-          else this.expandedDirs.delete(node.fullPath);
+          if (details.open) {
+            populateChildren();
+            this.expandedDirs.add(node.fullPath);
+          } else {
+            this.expandedDirs.delete(node.fullPath);
+          }
         });
 
         details.append(summary, body);
         return details;
       }
 
-      // 文件分组节点
+      // 文件分组节点（同样按需延迟创建叶子按钮，降低初始 DOM 数量）
       const fileDetails = document.createElement('details');
       fileDetails.className = 'atlas-tree-node is-file-group';
       const isHit = containsSelected(node.items);
-      if (
+      const shouldOpen =
         expandAll ||
         isHit ||
         this.expandedDirs.has(`file:${node.fullPath}`) ||
-        node.items.length <= 2
-      ) {
-        fileDetails.open = true;
-      }
+        node.items.length <= 2;
 
       const summary = document.createElement('summary');
       summary.className = 'atlas-tree-summary';
@@ -538,13 +523,30 @@ export class AtlasTreeView {
       const leafBox = document.createElement('div');
       leafBox.className = 'atlas-tree-leaves';
       leafBox.style.paddingLeft = `${(depth + 1) * 14 + 8}px`;
-      for (const item of node.items) {
-        leafBox.appendChild(renderLeaf(item));
+
+      let populated = false;
+      const populateLeaves = () => {
+        if (populated) return;
+        populated = true;
+        const leafFrag = document.createDocumentFragment();
+        for (const item of node.items) {
+          leafFrag.appendChild(renderLeaf(item));
+        }
+        leafBox.appendChild(leafFrag);
+      };
+
+      if (shouldOpen) {
+        fileDetails.open = true;
+        populateLeaves();
       }
 
       fileDetails.addEventListener('toggle', () => {
-        if (fileDetails.open) this.expandedDirs.add(`file:${node.fullPath}`);
-        else this.expandedDirs.delete(`file:${node.fullPath}`);
+        if (fileDetails.open) {
+          populateLeaves();
+          this.expandedDirs.add(`file:${node.fullPath}`);
+        } else {
+          this.expandedDirs.delete(`file:${node.fullPath}`);
+        }
       });
 
       fileDetails.append(summary, leafBox);

@@ -12,6 +12,11 @@ import type {
   SearchResults,
   TreeEntry,
 } from '../shared/protocol.js';
+import {
+  joinMemberRelPath,
+  type ResolvedGroupMember,
+  splitGroupRelPath,
+} from './workspace-resolver.js';
 
 /** 默认过滤的常见噪音目录与系统元数据文件 */
 export const DEFAULT_IGNORED_NAMES = new Set([
@@ -485,4 +490,225 @@ export async function mutateFs(
   // delete
   await fs.rm(target.targetPath, { recursive: true, force: false });
   return { ok: true, relPath: target.relPath };
+}
+
+// ============================================================================
+// 组合项目（多文件夹）文件系统代理方法：
+// 顶层按成员别名映射为虚拟根目录，内部读写与 CRUD 透传给对应真实成员目录。
+// ============================================================================
+
+/** 在组合项目中列出目录内容：空路径返回全部存在的成员别名目录，子路径路由到对应成员 */
+export async function listDirForGroup(
+  members: ResolvedGroupMember[],
+  relPath = '',
+  showIgnored = false,
+): Promise<TreeEntry[]> {
+  const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+  if (!cleaned) {
+    const topEntries: TreeEntry[] = [];
+    for (const member of members) {
+      if (!member.exists) continue;
+      const st = await fs.stat(member.realPath).catch(() => null);
+      topEntries.push({
+        name: member.alias,
+        relPath: member.alias,
+        isDir: true,
+        size: 0,
+        mtimeMs: st?.mtimeMs ?? 0,
+      });
+    }
+    return topEntries;
+  }
+
+  const { member, innerRelPath } = splitGroupRelPath(members, cleaned);
+  const entries = await listDir(member.realPath, innerRelPath, showIgnored);
+  return entries.map((entry) => ({
+    ...entry,
+    relPath: joinMemberRelPath(member.alias, entry.relPath),
+  }));
+}
+
+/** 并发检索组合项目所有成员文件夹的路径或文本内容，并将命中路径加上 <alias>/ 前缀后统一排序 */
+export async function searchFilesForGroup(
+  members: ResolvedGroupMember[],
+  query: string,
+  showIgnored = false,
+  mode: 'path' | 'content' = 'path',
+): Promise<SearchResults> {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return { hits: [], truncated: false };
+
+  const existing = members.filter((m) => m.exists);
+  const perMemberResults = await Promise.all(
+    existing.map(async (member) => {
+      const res = await searchFiles(member.realPath, query, showIgnored, mode).catch(() => ({
+        hits: [] as SearchHit[],
+        truncated: false,
+      }));
+      return { member, res };
+    }),
+  );
+
+  const mergedHits: SearchHit[] = [];
+  let truncated = false;
+  for (const { member, res } of perMemberResults) {
+    if (res.truncated) truncated = true;
+    for (const hit of res.hits) {
+      mergedHits.push({
+        ...hit,
+        relPath: joinMemberRelPath(member.alias, hit.relPath),
+      });
+    }
+  }
+
+  mergedHits.sort((a, b) => {
+    const aNameMatch = a.name.toLowerCase().includes(needle) ? 0 : 1;
+    const bNameMatch = b.name.toLowerCase().includes(needle) ? 0 : 1;
+    if (aNameMatch !== bNameMatch) return aNameMatch - bNameMatch;
+    if (a.isDir !== b.isDir) return a.isDir ? 1 : -1;
+    return a.relPath.localeCompare(b.relPath, undefined, { sensitivity: 'base' });
+  });
+
+  if (mergedHits.length > SEARCH_MAX_HITS) {
+    truncated = true;
+  }
+  return {
+    hits: mergedHits.slice(0, SEARCH_MAX_HITS),
+    truncated,
+  };
+}
+
+/** 在组合项目中安全读取对应成员文件夹内的文件 */
+export async function readFileForGroup(
+  members: ResolvedGroupMember[],
+  relPath: string,
+): Promise<FileReadResult> {
+  const { member, innerRelPath } = splitGroupRelPath(members, relPath);
+  if (!innerRelPath) {
+    throw new Error(`目标是组合项目成员文件夹而非文件：${member.alias}`);
+  }
+  const file = await readFileSafe(member.realPath, innerRelPath);
+  return {
+    ...file,
+    relPath: joinMemberRelPath(member.alias, file.relPath),
+  };
+}
+
+/** 在组合项目中轻量检查对应成员文件的状态 */
+export async function statFileForGroup(
+  members: ResolvedGroupMember[],
+  relPath: string,
+): Promise<FileStatResult> {
+  const { member, innerRelPath } = splitGroupRelPath(members, relPath);
+  if (!innerRelPath) {
+    return { exists: false, relPath: member.alias };
+  }
+  const stat = await statFileSafe(member.realPath, innerRelPath);
+  return {
+    ...stat,
+    relPath: joinMemberRelPath(member.alias, stat.relPath),
+  };
+}
+
+/** 在组合项目中带哈希冲突检测地写入对应成员文件 */
+export async function writeFileForGroup(
+  members: ResolvedGroupMember[],
+  relPath: string,
+  content: string,
+  expectedHash?: string,
+  force = false,
+): Promise<FileWriteResult> {
+  const { member, innerRelPath } = splitGroupRelPath(members, relPath);
+  if (!innerRelPath) {
+    throw new Error(`不能把成员文件夹当成文件写入：${member.alias}`);
+  }
+  const res = await writeFileSafe(member.realPath, innerRelPath, content, expectedHash, force);
+  return {
+    ...res,
+    relPath: joinMemberRelPath(member.alias, res.relPath),
+  };
+}
+
+/** 在组合项目中执行文件/文件夹 CRUD，拦截直接删除/重命名顶层成员与跨成员移动 */
+export async function mutateFsForGroup(
+  members: ResolvedGroupMember[],
+  action: 'create_file' | 'create_dir' | 'rename' | 'delete',
+  targetRelPath: string,
+  newRelPath?: string,
+): Promise<{ ok: true; relPath: string }> {
+  const { member, innerRelPath } = splitGroupRelPath(members, targetRelPath);
+  if (!innerRelPath) {
+    throw new Error('不能直接删除或重命名组合项目的顶层成员文件夹，请通过「项目管理 → 编辑组合」调整成员目录');
+  }
+
+  let innerNewPath: string | undefined;
+  if (action === 'rename') {
+    if (!newRelPath?.trim()) {
+      throw new Error('重命名缺少目标路径 newRelPath');
+    }
+    const dest = splitGroupRelPath(members, newRelPath);
+    if (dest.member.alias !== member.alias) {
+      throw new Error('不支持跨不同成员文件夹移动，请在同一成员目录内重命名');
+    }
+    if (!dest.innerRelPath) {
+      throw new Error('目标路径不能是顶层成员文件夹本身');
+    }
+    innerNewPath = dest.innerRelPath;
+  }
+
+  const res = await mutateFs(member.realPath, action, innerRelPath, innerNewPath);
+  return {
+    ok: true,
+    relPath: joinMemberRelPath(member.alias, res.relPath),
+  };
+}
+
+/** 在 macOS Finder 中定位组合项目中的成员文件夹或内部条目 */
+export async function revealFileForGroup(
+  members: ResolvedGroupMember[],
+  relPath: string,
+): Promise<void> {
+  if (process.platform !== 'darwin') throw new Error('此功能需要 macOS Finder');
+  const { member, innerRelPath } = splitGroupRelPath(members, relPath);
+  if (!innerRelPath) {
+    await promisify(execFile)('/usr/bin/open', ['-R', member.realPath]);
+    return;
+  }
+  await revealFile(member.realPath, innerRelPath);
+}
+
+/** 在组合项目中复制相对路径（含 <alias>/ 前缀）或真实磁盘绝对路径到 macOS 剪贴板 */
+export async function copyEntryPathForGroup(
+  members: ResolvedGroupMember[],
+  relPath: string,
+  format: 'absolute' | 'relative',
+): Promise<void> {
+  if (process.platform !== 'darwin') throw new Error('此功能需要 macOS 剪贴板');
+  const { member, innerRelPath } = splitGroupRelPath(members, relPath);
+  if (!innerRelPath) {
+    const value = format === 'absolute' ? member.realPath : member.alias;
+    await new Promise<void>((resolve, reject) => {
+      const child = execFile(
+        '/usr/bin/pbcopy',
+        { env: { ...process.env, LC_ALL: 'en_US.UTF-8' } },
+        (error) => (error ? reject(error) : resolve()),
+      );
+      child.stdin!.on('error', reject).end(value, 'utf8');
+    });
+    return;
+  }
+  if (format === 'absolute') {
+    await copyEntryPath(member.realPath, innerRelPath, 'absolute');
+    return;
+  }
+  const safe = await resolveSafePath(member.realPath, innerRelPath);
+  const value = joinMemberRelPath(member.alias, safe.relPath);
+  await new Promise<void>((resolve, reject) => {
+    const child = execFile(
+      '/usr/bin/pbcopy',
+      { env: { ...process.env, LC_ALL: 'en_US.UTF-8' } },
+      (error) => (error ? reject(error) : resolve()),
+    );
+    child.stdin!.on('error', reject).end(value, 'utf8');
+  });
 }

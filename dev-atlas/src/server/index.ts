@@ -16,26 +16,46 @@ import type {
   DevAtlasTab,
   GraphPayload,
   OpenWorkspaceResult,
+  WorkspaceGroup,
 } from '../shared/protocol.js';
 import { EngineService } from './engine-service.js';
 import { FlowStore } from './flow-store.js';
 import {
   copyEntryPath,
+  copyEntryPathForGroup,
   listDir,
+  listDirForGroup,
   mutateFs,
+  mutateFsForGroup,
   readFileSafe,
+  readFileForGroup,
   revealFile,
+  revealFileForGroup,
   resolveRootDir,
   resolveSafePath,
   searchFiles,
+  searchFilesForGroup,
   statFileSafe,
+  statFileForGroup,
   writeFileSafe,
+  writeFileForGroup,
 } from './fs-service.js';
-import { readCodeSnippet } from './snippet-service.js';
+import { readCodeSnippet, readCodeSnippetInGroup } from './snippet-service.js';
 import { StateStore } from './state-store.js';
+import {
+  buildGroupRef,
+  isGroupRef,
+  pickNativeFolders,
+  type ResolvedGroupMember,
+  resolveGroupMembers,
+  resolveMemberAbsFile,
+} from './workspace-resolver.js';
 
 const APP_URI = 'ui://dev-atlas/app.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
+
+/** 提前捕获原始 stdout.write，避免 GitNexus 并发查询期间 silenceStdout 吞掉 MCP JSON-RPC 响应 */
+const realStdoutWrite = process.stdout.write.bind(process.stdout);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -63,10 +83,15 @@ function resolveHtmlPath(): string {
   return path.resolve(__dirname, 'app.html');
 }
 
-/** 从候选列表中挑选第一个真实存在且不属于插件自身目录的根目录 */
+/** 从候选列表中挑选第一个真实存在且不属于插件自身目录的根目录（支持 group:<id> 组合） */
 async function pickFallbackRoot(store: StateStore, candidates: string[]): Promise<string> {
   for (const candidate of candidates) {
     if (!candidate) continue;
+    if (isGroupRef(candidate)) {
+      const grp = await store.getGroup(candidate);
+      if (grp) return buildGroupRef(grp.id);
+      continue;
+    }
     try {
       const resolved = await resolveRootDir(candidate);
       if (store.isExcludedRoot(resolved)) continue;
@@ -160,14 +185,19 @@ async function discoverActiveWorkspaces(
   return uniqueValid;
 }
 
-/** 为模型入参或入口点击规范化 rootPath、活跃工作区列表与可选 filePath */
+/** 为模型入参或入口点击规范化 rootPath（支持组合项目 group:<id> 与名称匹配）、活跃工作区与可选 filePath */
 async function resolveOpenTarget(
   server: Server,
   store: StateStore,
   rawRoot?: string,
   rawFile?: string,
   conversationId = '',
-): Promise<{ rootPath: string; filePath?: string; activeWorkspaces: string[] }> {
+): Promise<{
+  rootPath: string;
+  filePath?: string;
+  activeWorkspaces: string[];
+  activeGroup?: WorkspaceGroup;
+}> {
   const [state, activeWorkspaces] = await Promise.all([
     store.load(),
     discoverActiveWorkspaces(server, store, conversationId),
@@ -176,9 +206,30 @@ async function resolveOpenTarget(
   let targetRoot = rawRoot?.trim() || '';
   let targetFile = rawFile?.trim() || '';
 
+  // 1. 优先检查传入的 root 是否指向已保存的组合项目（group:<id> 或组名称）
+  if (targetRoot) {
+    const matchedGroup = await store.findGroupByRefOrName(targetRoot);
+    if (matchedGroup) {
+      const groupRef = buildGroupRef(matchedGroup.id);
+      if (!targetFile) {
+        return { rootPath: groupRef, activeWorkspaces, activeGroup: matchedGroup };
+      }
+      const members = await resolveGroupMembers(matchedGroup);
+      const fileHit = await resolveMemberAbsFile(members, targetFile);
+      return {
+        rootPath: groupRef,
+        filePath: fileHit ? fileHit.relPath : targetFile.replace(/\\/g, '/').replace(/^\/+/, ''),
+        activeWorkspaces,
+        activeGroup: matchedGroup,
+      };
+    }
+  }
+
   if (!targetRoot && targetFile && path.isAbsolute(targetFile)) {
     const absFile = path.resolve(targetFile);
-    const knownRoots = [...activeWorkspaces, state.lastRoot, ...state.recentRoots].filter(Boolean);
+    const knownRoots = [...activeWorkspaces, state.lastRoot, ...state.recentRoots].filter(
+      (r) => Boolean(r) && !isGroupRef(r),
+    );
     for (const candidate of knownRoots) {
       try {
         const realCandidate = await resolveRootDir(candidate);
@@ -209,6 +260,21 @@ async function resolveOpenTarget(
         os.homedir(),
       ]);
 
+  if (isGroupRef(rootPath)) {
+    const activeGroup = (await store.getGroup(rootPath)) ?? undefined;
+    if (!targetFile || !activeGroup) {
+      return { rootPath, activeWorkspaces, activeGroup };
+    }
+    const members = await resolveGroupMembers(activeGroup);
+    const fileHit = await resolveMemberAbsFile(members, targetFile);
+    return {
+      rootPath,
+      filePath: fileHit ? fileHit.relPath : targetFile.replace(/\\/g, '/').replace(/^\/+/, ''),
+      activeWorkspaces,
+      activeGroup,
+    };
+  }
+
   if (!targetFile) {
     return { rootPath, activeWorkspaces };
   }
@@ -220,6 +286,19 @@ async function resolveOpenTarget(
   return { rootPath: safe.realRoot, filePath: safe.relPath || undefined, activeWorkspaces };
 }
 
+/** 辅助解析组合项目成员列表（非组合项目返回 null） */
+async function resolveGroupMembersIfNeeded(
+  store: StateStore,
+  rootPath: string,
+): Promise<ResolvedGroupMember[] | null> {
+  if (!isGroupRef(rootPath)) return null;
+  const group = await store.getGroup(rootPath);
+  if (!group) {
+    throw new Error(`组合项目不存在：${rootPath}`);
+  }
+  return resolveGroupMembers(group);
+}
+
 // ============================================================================
 // Zod 工具入参校验定义
 // ============================================================================
@@ -228,7 +307,7 @@ const OpenSchema = z.object({
   rootPath: z.string().optional(),
   filePath: z.string().optional(),
   tab: z.enum(['editor', 'code', 'business']).optional(),
-  mode: z.enum(['processes', 'routes', 'symbols']).optional(),
+  mode: z.enum(['files', 'processes', 'routes', 'symbols']).optional(),
   target: z.string().optional(),
 });
 const EmptySchema = z.object({});
@@ -294,8 +373,30 @@ const RouteGraphSchema = z.object({
   route: z.string().min(1),
 });
 const SearchSymbolsSchema = z.object({
-  repoPath: z.string().min(1),
+  repoPath: z.string().optional(),
   query: z.string(),
+  includeTests: z.boolean().optional().default(true),
+});
+const SaveGroupSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().min(1),
+  folders: z
+    .array(
+      z.object({
+        path: z.string().min(1),
+        alias: z.string().optional(),
+      }),
+    )
+    .min(1),
+});
+const DeleteGroupSchema = z.object({
+  groupId: z.string().min(1),
+  deleteFlows: z.boolean().optional().default(false),
+});
+/** 单个文件符号列表入参校验 */
+const GetFileSymbolsSchema = z.object({
+  repoPath: z.string().min(1),
+  filePath: z.string().min(1),
   includeTests: z.boolean().optional().default(true),
 });
 const SymbolGraphSchema = z.object({
@@ -304,7 +405,8 @@ const SymbolGraphSchema = z.object({
   name: z.string().optional(),
   filePath: z.string().optional(),
   includeTests: z.boolean().optional().default(false),
-  maxDepth: z.number().int().min(1).max(4).optional().default(2),
+  maxDepth: z.number().int().min(1).max(8).optional(),
+  viewMode: z.enum(['trace', 'neighborhood']).optional().default('trace'),
 });
 const ReadSnippetSchema = z.object({
   repoPath: z.string().min(1),
@@ -321,6 +423,11 @@ const BusinessCodeRefSchema = z.object({
   line: z.number().int().positive().optional(),
   role: z.string().optional(),
 });
+const BusinessDataSourceSchema = z.object({
+  source: z.string().min(1),
+  fields: z.array(z.string()).optional(),
+  filter: z.string().optional(),
+});
 const BusinessStepSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
@@ -329,9 +436,24 @@ const BusinessStepSchema = z.object({
   condition: z.string().optional(),
   isErrorPath: z.boolean().optional(),
   collapsedNoise: z.array(z.string()).optional(),
+  dataSources: z.array(BusinessDataSourceSchema).optional(),
+  inputs: z.array(z.string()).optional(),
+  outputs: z.array(z.string()).optional(),
+  formula: z.string().optional(),
+  rules: z.array(z.string()).optional(),
+  uiEffect: z.string().optional(),
   confidence: z.enum(['verified', 'inferred', 'unconfirmed']).optional(),
   evidenceNote: z.string().optional(),
   codeRefs: z.array(BusinessCodeRefSchema).default([]),
+});
+const ListBusinessFlowsSchema = z.object({
+  repoPath: z.string().optional(),
+  query: z.string().optional(),
+});
+/** 批量确认业务路线无变更并仅刷新源码指纹的入参校验 */
+const AckBusinessFlowsSchema = z.object({
+  repoPath: z.string().optional(),
+  flowIds: z.array(z.string().min(1)).min(1),
 });
 const BusinessEdgeSchema = z.object({
   from: z.string().min(1),
@@ -387,15 +509,15 @@ const InspectRouteSchema = z.object({
 
 const APP_ONLY_META = { ui: { visibility: ['app'] } };
 
-// 对话与工作台共用符号搜索参数，保持查询行为一致。
+// 对话与工作台共用符号搜索参数，模型侧支持省略 repoPath 自动识别当前工作区或组合项目。
 const searchSymbolsInput = {
   type: 'object',
   properties: {
-    repoPath: { type: 'string' },
+    repoPath: { type: 'string', description: '可选：单仓路径或组合标识 group:<id>' },
     query: { type: 'string' },
     includeTests: { type: 'boolean' },
   },
-  required: ['repoPath', 'query'],
+  required: ['query'],
   additionalProperties: false,
 };
 
@@ -418,7 +540,7 @@ const TOOLS = [
         },
         mode: {
           type: 'string',
-          enum: ['processes', 'routes', 'symbols'],
+          enum: ['files', 'processes', 'routes', 'symbols'],
           description: '可选：代码路线入口模式',
         },
         target: { type: 'string', description: '可选：要立即定位的执行流名、路由或符号名称' },
@@ -438,10 +560,22 @@ const TOOLS = [
     },
   },
   {
+    name: 'atlas_list_workspaces',
+    title: '列出可用项目与组合工作区',
+    description:
+      '列出当前对话活跃工作区、所有多文件夹组合项目（含 group:<id> 与各成员别名/绝对路径）以及已建立代码索引的单仓项目，方便在跨独立文件夹检索时选择正确的 repoPath。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
     name: 'atlas_search_symbols',
     title: '查找代码入口',
     description:
-      '按符号名或文件路径片段搜索项目索引，返回候选名称、UID 与源码位置。用于定位实现，再用 atlas_inspect_route 查看调用关系。',
+      '按符号名或文件路径片段搜索项目（或 group:<id> 组合项目）索引，返回候选名称、UID 与源码位置。用于定位实现，再用 atlas_inspect_route 查看调用关系。',
     inputSchema: searchSymbolsInput,
     annotations: { readOnlyHint: true },
   },
@@ -470,7 +604,7 @@ const TOOLS = [
     name: 'atlas_project_overview',
     title: '全仓业务与跨端接口侦察',
     description:
-      '自动探测项目子目录（前端 UI、Java Spring、Node Express 等）、前后端已配对/未配对接口清单、后台定时任务/事件消费入口以及已有业务逻辑树，用于帮助新接手研发快速掌握全貌。',
+      '自动探测项目子目录（含多模块微服务与前端子项目）、前后端已配对/未配对接口清单、后台定时任务/事件消费入口（含 @Scheduled、XXL-JOB、Quartz、MQ 消费者等）以及已有业务逻辑树，用于帮助新接手研发快速掌握全貌。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -520,7 +654,11 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        id: { type: 'string', description: '可选：更新已有业务路线时传入其 id' },
+        id: {
+          type: 'string',
+          description:
+            '可选：局部增量更新已有业务路线时务必传入原 id（保留原有业务域并自动刷新锚定文件 SHA-256 指纹）',
+        },
         repoPath: { type: 'string', description: '可选：所属项目根目录，省略则自动识别当前项目' },
         title: { type: 'string', description: '业务动作标题，如「用户取消订单」' },
         description: { type: 'string', description: '一句话业务说明' },
@@ -551,6 +689,42 @@ const TOOLS = [
               condition: { type: 'string' },
               isErrorPath: { type: 'boolean' },
               collapsedNoise: { type: 'array', items: { type: 'string' } },
+              dataSources: {
+                type: 'array',
+                description: '取数来源清单：写清数据表/字典/时序库名称、关键字段名及筛选/排序/时间窗口径',
+                items: {
+                  type: 'object',
+                  properties: {
+                    source: { type: 'string', description: '表名、字典编码或外部数据源名称' },
+                    fields: { type: 'array', items: { type: 'string' }, description: '涉及的关键字段名' },
+                    filter: { type: 'string', description: '查询条件、排序规则、时间窗口或去重口径' },
+                  },
+                  required: ['source'],
+                },
+              },
+              inputs: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '这一步接收的输入字段或用户交互参数（精确到字段名与含义）',
+              },
+              outputs: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '这一步产出的返回字段或计算结果（精确到字段名与含义）',
+              },
+              formula: {
+                type: 'string',
+                description: '核心计算/换算公式（精确到字段四则运算或汇总逻辑，如液位高度、温压均值怎么算）',
+              },
+              rules: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '关键业务规则、单位换算、阈值判定、空值兜底或前后端字段契约差异',
+              },
+              uiEffect: {
+                type: 'string',
+                description: '页面/Canvas/图表呈现与交互联动效果（只写字段如何驱动展示变化，不写渲染框架 API 细节）',
+              },
               confidence: {
                 type: 'string',
                 enum: ['verified', 'inferred', 'unconfirmed'],
@@ -599,12 +773,37 @@ const TOOLS = [
   {
     name: 'atlas_list_business_flows',
     title: '列出已保存的业务路线',
-    description: '查看指定项目在 Dev Atlas 中已沉淀的项目概览、业务树动作清单及其过期状态。',
+    description:
+      '读取指定项目在 Dev Atlas 中已沉淀的项目概览与完整业务路线（含取数表字段、计算公式、页面联动口径、源码锚点以及文件级精准标脏信息 stale/changedFiles/changedStepIds）。后续在理解业务、排查口径不一致或局部增量同步变更代码时，可先调用本工具并可选传入 query 检索。',
     inputSchema: {
       type: 'object',
       properties: {
         repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
+        query: {
+          type: 'string',
+          description: '可选：按业务名称、模块、表名、字段名或公式关键词过滤已保存的业务路线',
+        },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'atlas_ack_business_flows',
+    title: '确认业务路线无变更并刷新指纹',
+    description:
+      '核对确认业务口径未变化（如仅修改注释、日志、纯样式或无关重构）后，按 flowIds 批量重算并刷新锚定源码文件的 SHA-256 指纹（fileHashes），直接清除「源码已变更」黄标；绝对不修改任何业务步骤、公式、取数口径或说明内容。若锚定文件缺失会如实标记 stillStale: true，提示改用 atlas_save_business_flow 更新代码锚点。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
+        flowIds: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string' },
+          description: '需要刷新指纹并清除变更标记的业务路线 id 列表',
+        },
+      },
+      required: ['flowIds'],
       additionalProperties: false,
     },
   },
@@ -898,9 +1097,26 @@ const TOOLS = [
     _meta: APP_ONLY_META,
   },
   {
+    name: 'app_get_file_symbols',
+    title: '获取文件内符号列表',
+    description: '按文件相对路径查询该文件内的所有函数/方法/类/接口/路由符号（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string' },
+        filePath: { type: 'string' },
+        includeTests: { type: 'boolean' },
+      },
+      required: ['repoPath', 'filePath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
     name: 'app_get_symbol_graph',
-    title: '获取符号上下游调用图',
-    description: '查询符号的 Callers/Callees 与上游影响面（仅 UI 内部调用）',
+    title: '获取符号实时执行流或上下游影响图',
+    description:
+      '查询符号的按需实时多步执行流（trace）或 1 跳上下游影响面（neighborhood）（仅 UI 内部调用）',
     inputSchema: {
       type: 'object',
       properties: {
@@ -910,6 +1126,11 @@ const TOOLS = [
         filePath: { type: 'string' },
         includeTests: { type: 'boolean' },
         maxDepth: { type: 'number' },
+        viewMode: {
+          type: 'string',
+          enum: ['trace', 'neighborhood'],
+          description: '视图范围：trace（多步执行流，默认）或 neighborhood（1 跳上下游影响）',
+        },
       },
       required: ['repoPath'],
       additionalProperties: false,
@@ -1046,6 +1267,55 @@ const TOOLS = [
     },
     _meta: APP_ONLY_META,
   },
+  {
+    name: 'app_pick_folders',
+    title: '打开系统原生文件夹选择器',
+    description: '调用 macOS / Windows / Linux 原生对话框多选或选择本地文件夹路径（仅 UI 内部调用）',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_save_workspace_group',
+    title: '保存多文件夹组合项目',
+    description: '创建或更新由多个独立文件夹逻辑聚合的组合项目（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        folders: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              alias: { type: 'string' },
+            },
+            required: ['path'],
+          },
+        },
+      },
+      required: ['name', 'folders'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_delete_workspace_group',
+    title: '删除多文件夹组合项目',
+    description: '移除组合项目配置并可选清理其挂接的业务路线，绝不删除成员文件夹代码索引（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        groupId: { type: 'string' },
+        deleteFlows: { type: 'boolean' },
+      },
+      required: ['groupId'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
 ];
 
 function appJsonResult(payload: Record<string, unknown>, textSummary?: string) {
@@ -1055,9 +1325,23 @@ function appJsonResult(payload: Record<string, unknown>, textSummary?: string) {
   };
 }
 
+/** 统一解析单仓路径或组合项目标识/名称，返回规范化的 group:<id> 或仓库路径 */
+async function resolveRepoOrGroupRef(
+  store: StateStore,
+  engine: EngineService,
+  rawRepoPath: string,
+): Promise<string> {
+  const matchedGroup = await store.findGroupByRefOrName(rawRepoPath);
+  if (matchedGroup) {
+    return buildGroupRef(matchedGroup.id);
+  }
+  return engine.canonicalizeRepoPath(rawRepoPath);
+}
+
 /** 构造用于模型阅读的精简路线骨架与关键源码片段 */
 async function buildInspectPayload(
   engine: EngineService,
+  store: StateStore,
   repoPath: string,
   sourceKind: 'process' | 'route' | 'symbol',
   target: string,
@@ -1069,8 +1353,10 @@ async function buildInspectPayload(
   } else if (sourceKind === 'route') {
     graph = await engine.getRouteGraph(repoPath, target);
   } else {
-    // 搜索结果的 UID 带节点类型前缀，可精确区分不同文件里的同名定义。
-    const symbol = /^(?:Function|Method|Class|Interface|Route):/.test(target) ? { uid: target } : { name: target };
+    // 搜索结果的 UID 带节点类型或组内成员 wsg:<alias>:: 前缀，可精确区分不同文件里的同名定义。
+    const symbol = /^(?:wsg:|(?:Function|Method|Class|Interface|Route):)/.test(target)
+      ? { uid: target }
+      : { name: target };
     graph = await engine.getSymbolGraph(repoPath, symbol, { includeTests: false });
   }
 
@@ -1083,6 +1369,7 @@ async function buildInspectPayload(
   }> = [];
 
   const maxSnippets = sourceKind === 'route' ? 8 : 6;
+  const groupMembers = await resolveGroupMembersIfNeeded(store, repoPath).catch(() => null);
   if (includeSnippets && graph.nodes.length > 0) {
     const seenFiles = new Set<string>();
     for (const node of graph.nodes) {
@@ -1092,10 +1379,15 @@ async function buildInspectPayload(
       if (seenFiles.has(key)) continue;
       seenFiles.add(key);
       try {
-        const sn = await readCodeSnippet(repoPath, node.filePath, {
-          targetLine: node.startLine,
-          contextLines: 22,
-        });
+        const sn = groupMembers
+          ? await readCodeSnippetInGroup(repoPath, groupMembers, node.filePath, {
+              targetLine: node.startLine,
+              contextLines: 22,
+            })
+          : await readCodeSnippet(repoPath, node.filePath, {
+              targetLine: node.startLine,
+              contextLines: 22,
+            });
         snippets.push({
           symbolName: node.label,
           filePath: sn.relPath,
@@ -1122,11 +1414,18 @@ async function main() {
   }
 
   const store = new StateStore(dataDir, excludedRoots);
-  const flowStore = new FlowStore(dataDir);
-  const engine = new EngineService(flowStore);
+  // 注入组合工作区解析回调，供 FlowStore 对 group:<id> 按成员目录做文件级哈希校验与可读名称导出
+  const flowStore = new FlowStore(dataDir, async (repoPath) => {
+    if (!isGroupRef(repoPath)) return null;
+    const grp = await store.getGroup(repoPath);
+    if (!grp) return null;
+    const members = await resolveGroupMembers(grp);
+    return { name: grp.name, members };
+  });
+  const engine = new EngineService(flowStore, store);
 
   const server = new Server(
-    { name: 'dev-atlas', version: '0.1.0' },
+    { name: 'dev-atlas', version: '1.5.0' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -1177,7 +1476,7 @@ async function main() {
         // -------------------- 模型可见工具 --------------------
         case 'open_dev_atlas': {
           const args = OpenSchema.parse(rawArgs);
-          const { rootPath, filePath, activeWorkspaces } = await resolveOpenTarget(
+          const { rootPath, filePath, activeWorkspaces, activeGroup } = await resolveOpenTarget(
             server,
             store,
             args.rootPath,
@@ -1185,7 +1484,10 @@ async function main() {
             convId,
           );
           const shouldPersist =
-            Boolean(args.rootPath) || activeWorkspaces.includes(rootPath) || rootPath !== os.homedir();
+            Boolean(args.rootPath) ||
+            Boolean(activeGroup) ||
+            activeWorkspaces.includes(rootPath) ||
+            rootPath !== os.homedir();
           const nextState = shouldPersist ? await store.recordRoot(rootPath) : await store.load();
           const initialTab: DevAtlasTab = args.tab ?? 'editor';
           const payload: OpenWorkspaceResult = {
@@ -1193,16 +1495,48 @@ async function main() {
             ...(filePath ? { filePath } : {}),
             activeWorkspaces,
             recentRoots: nextState.recentRoots,
+            workspaceGroups: nextState.workspaceGroups,
+            ...(activeGroup ? { activeGroup } : {}),
             mdViewMode: nextState.mdViewMode,
             showIgnored: nextState.showIgnored,
             initialTab,
             ...(args.mode ? { initialMode: args.mode as CodeBrowseMode } : {}),
             ...(args.target ? { initialTarget: args.target } : {}),
           };
+          const displayTarget = activeGroup ? `${activeGroup.name} (${rootPath})` : rootPath;
           const summary = filePath
-            ? `已在 Dev Atlas 中打开目录 ${rootPath} 并定位文件 ${filePath}`
-            : `已在 Dev Atlas 中打开项目 ${rootPath}（视图：${initialTab}）`;
+            ? `已在 Dev Atlas 中打开 ${displayTarget} 并定位文件 ${filePath}`
+            : `已在 Dev Atlas 中打开项目 ${displayTarget}（视图：${initialTab}）`;
           return appJsonResult(payload as unknown as Record<string, unknown>, summary);
+        }
+
+        case 'atlas_list_workspaces': {
+          EmptySchema.parse(rawArgs);
+          const [activeWorkspaces, state] = await Promise.all([
+            discoverActiveWorkspaces(server, store, convId),
+            store.load(),
+          ]);
+          const projects = await engine.listProjects(activeWorkspaces);
+          const workspaceGroups = state.workspaceGroups.map((g) => ({
+            repoPath: buildGroupRef(g.id),
+            id: g.id,
+            name: g.name,
+            folders: g.folders,
+          }));
+          const indexedProjects = projects
+            .filter((p) => !p.isGroup && p.indexed)
+            .map((p) => ({
+              repoPath: p.repoPath,
+              name: p.name,
+              freshness: p.freshness,
+              stats: p.stats,
+            }));
+          const result = {
+            activeWorkspaces,
+            workspaceGroups,
+            indexedProjects,
+          };
+          return appJsonResult(result, JSON.stringify(result, null, 2));
         }
 
         case 'atlas_inspect_route': {
@@ -1216,6 +1550,7 @@ async function main() {
           );
           const inspected = await buildInspectPayload(
             engine,
+            store,
             rootPath,
             args.sourceKind,
             args.target,
@@ -1252,16 +1587,18 @@ async function main() {
             undefined,
             convId,
           );
-          const canonical = await engine.canonicalizeRepoPath(rootPath);
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
           const overview = await flowStore.saveOverview(canonical, {
             summary: args.summary,
             problemSolved: args.problemSolved,
             actors: args.actors,
             modules: args.modules,
           });
+          const grp = isGroupRef(canonical) ? await store.getGroup(canonical) : null;
+          const displayName = grp?.name || path.basename(canonical);
           return appJsonResult(
             { repoPath: canonical, overview },
-            `已保存项目「${path.basename(canonical)}」的业务概览（定位：${overview.summary}）。`,
+            `已保存项目「${displayName}」的业务概览（定位：${overview.summary}）。`,
           );
         }
 
@@ -1274,7 +1611,7 @@ async function main() {
             undefined,
             convId,
           );
-          const canonical = await engine.canonicalizeRepoPath(rootPath);
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
           const anchoredCommit = await engine.getIndexedCommit(canonical);
           const saved = await flowStore.saveFlow({
             id: args.id,
@@ -1299,7 +1636,7 @@ async function main() {
         }
 
         case 'atlas_list_business_flows': {
-          const args = RepoPathOptionalSchema.parse(rawArgs);
+          const args = ListBusinessFlowsSchema.parse(rawArgs);
           const { rootPath } = await resolveOpenTarget(
             server,
             store,
@@ -1307,11 +1644,11 @@ async function main() {
             undefined,
             convId,
           );
-          const canonical = await engine.canonicalizeRepoPath(rootPath);
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
           const currentCommit = await engine.getIndexedCommit(canonical);
           const [overview, flows] = await Promise.all([
             flowStore.getOverview(canonical),
-            flowStore.listFlows(canonical, currentCommit),
+            flowStore.listFlows(canonical, currentCommit, args.query),
           ]);
           return appJsonResult(
             { repoPath: canonical, overview, flows },
@@ -1319,10 +1656,48 @@ async function main() {
           );
         }
 
+        case 'atlas_ack_business_flows': {
+          const args = AckBusinessFlowsSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
+          const currentCommit = await engine.getIndexedCommit(canonical);
+          const result = await flowStore.acknowledgeFlows(canonical, args.flowIds, currentCommit);
+
+          const cleanItems = result.acknowledged.filter((item) => !item.stillStale);
+          const staleItems = result.acknowledged.filter((item) => item.stillStale);
+          const summaryParts: string[] = [];
+          if (cleanItems.length > 0) {
+            summaryParts.push(
+              `已为 ${cleanItems.length} 条业务路线刷新源码指纹并清除变更标记：${cleanItems
+                .map((item) => `「${item.title}」(${item.hashedFileCount} 个文件)`)
+                .join('、')}`,
+            );
+          }
+          if (staleItems.length > 0) {
+            summaryParts.push(
+              `以下 ${staleItems.length} 条业务路线存在缺失锚定文件，仍保留变更标记，请改用 atlas_save_business_flow 更新代码锚点：${staleItems
+                .map((item) => `「${item.title}」(缺失: ${item.missingFiles.join(', ')})`)
+                .join('；')}`,
+            );
+          }
+          if (result.notFoundIds.length > 0) {
+            summaryParts.push(`未找到以下业务路线 ID：${result.notFoundIds.join(', ')}`);
+          }
+          const summary = summaryParts.join('；') || '未匹配到需要刷新指纹的业务路线。';
+
+          return appJsonResult(result as unknown as Record<string, unknown>, summary);
+        }
+
         // -------------------- App-Only 文件工作台工具 --------------------
         case 'app_get_state': {
           EmptySchema.parse(rawArgs);
-          const { rootPath, activeWorkspaces } = await resolveOpenTarget(
+          const { rootPath, activeWorkspaces, activeGroup } = await resolveOpenTarget(
             server,
             store,
             undefined,
@@ -1332,12 +1707,19 @@ async function main() {
           const state = await store.load();
           const shouldPersist =
             state.lastRoot !== rootPath &&
-            (activeWorkspaces.includes(rootPath) || rootPath !== os.homedir());
+            (Boolean(activeGroup) || activeWorkspaces.includes(rootPath) || rootPath !== os.homedir());
           const nextState = shouldPersist ? await store.recordRoot(rootPath) : state;
+          const resolvedActiveGroup =
+            activeGroup ??
+            (isGroupRef(rootPath)
+              ? (nextState.workspaceGroups.find((g) => buildGroupRef(g.id) === rootPath) ?? undefined)
+              : undefined);
           const payload: OpenWorkspaceResult = {
             rootPath,
             activeWorkspaces,
             recentRoots: nextState.recentRoots,
+            workspaceGroups: nextState.workspaceGroups,
+            ...(resolvedActiveGroup ? { activeGroup: resolvedActiveGroup } : {}),
             mdViewMode: nextState.mdViewMode,
             showIgnored: nextState.showIgnored,
           };
@@ -1346,7 +1728,10 @@ async function main() {
 
         case 'app_set_root': {
           const args = SetRootSchema.parse(rawArgs);
-          const rootPath = await resolveRootDir(args.rootPath);
+          const matchedGroup = await store.findGroupByRefOrName(args.rootPath);
+          const rootPath = matchedGroup
+            ? buildGroupRef(matchedGroup.id)
+            : await resolveRootDir(args.rootPath);
           const [nextState, activeWorkspaces] = await Promise.all([
             store.recordRoot(rootPath),
             discoverActiveWorkspaces(server, store, convId),
@@ -1355,10 +1740,42 @@ async function main() {
             rootPath,
             activeWorkspaces,
             recentRoots: nextState.recentRoots,
+            workspaceGroups: nextState.workspaceGroups,
+            ...(matchedGroup ? { activeGroup: matchedGroup } : {}),
             mdViewMode: nextState.mdViewMode,
             showIgnored: nextState.showIgnored,
           };
           return appJsonResult(payload as unknown as Record<string, unknown>);
+        }
+
+        case 'app_pick_folders': {
+          EmptySchema.parse(rawArgs);
+          const result = await pickNativeFolders();
+          return appJsonResult(result as unknown as Record<string, unknown>);
+        }
+
+        case 'app_save_workspace_group': {
+          const args = SaveGroupSchema.parse(rawArgs);
+          const group = await store.saveGroup(args);
+          const state = await store.load();
+          return appJsonResult({ group, workspaceGroups: state.workspaceGroups });
+        }
+
+        case 'app_delete_workspace_group': {
+          const args = DeleteGroupSchema.parse(rawArgs);
+          const { deleted, state } = await store.deleteGroup(args.groupId);
+          if (args.deleteFlows) {
+            const ref = isGroupRef(args.groupId)
+              ? args.groupId.trim()
+              : buildGroupRef(args.groupId);
+            await flowStore.deleteAllForRepo(ref);
+          }
+          return appJsonResult({
+            deleted,
+            workspaceGroups: state.workspaceGroups,
+            lastRoot: state.lastRoot,
+            recentRoots: state.recentRoots,
+          });
         }
 
         case 'app_remove_recent': {
@@ -1378,60 +1795,89 @@ async function main() {
 
         case 'app_list_dir': {
           const args = ListDirSchema.parse(rawArgs);
-          const entries = await listDir(args.rootPath, args.relPath, args.showIgnored);
+          const members = await resolveGroupMembersIfNeeded(store, args.rootPath);
+          const entries = members
+            ? await listDirForGroup(members, args.relPath, args.showIgnored)
+            : await listDir(args.rootPath, args.relPath, args.showIgnored);
           return appJsonResult({ relPath: args.relPath, entries });
         }
 
         case 'app_search_files': {
           const args = SearchFilesSchema.parse(rawArgs);
-          const result = await searchFiles(args.rootPath, args.query, args.showIgnored, args.mode);
+          const members = await resolveGroupMembersIfNeeded(store, args.rootPath);
+          const result = members
+            ? await searchFilesForGroup(members, args.query, args.showIgnored, args.mode)
+            : await searchFiles(args.rootPath, args.query, args.showIgnored, args.mode);
           return appJsonResult({ query: args.query, ...result });
         }
 
         case 'app_reveal_file': {
           const { rootPath, relPath } = ReadFileSchema.parse(rawArgs);
-          await revealFile(rootPath, relPath);
+          const members = await resolveGroupMembersIfNeeded(store, rootPath);
+          if (members) {
+            await revealFileForGroup(members, relPath);
+          } else {
+            await revealFile(rootPath, relPath);
+          }
           return appJsonResult({ ok: true });
         }
 
         case 'app_copy_path': {
           const { rootPath, relPath, format } = CopyPathSchema.parse(rawArgs);
-          await copyEntryPath(rootPath, relPath, format);
+          const members = await resolveGroupMembersIfNeeded(store, rootPath);
+          if (members) {
+            await copyEntryPathForGroup(members, relPath, format);
+          } else {
+            await copyEntryPath(rootPath, relPath, format);
+          }
           return appJsonResult({ ok: true });
         }
 
         case 'app_read_file': {
           const args = ReadFileSchema.parse(rawArgs);
-          const file = await readFileSafe(args.rootPath, args.relPath);
+          const members = await resolveGroupMembersIfNeeded(store, args.rootPath);
+          const file = members
+            ? await readFileForGroup(members, args.relPath)
+            : await readFileSafe(args.rootPath, args.relPath);
           return appJsonResult(file as unknown as Record<string, unknown>);
         }
 
         case 'app_write_file': {
           const args = WriteFileSchema.parse(rawArgs);
-          const result = await writeFileSafe(
-            args.rootPath,
-            args.relPath,
-            args.content,
-            args.expectedHash,
-            args.force,
-          );
+          const members = await resolveGroupMembersIfNeeded(store, args.rootPath);
+          const result = members
+            ? await writeFileForGroup(
+                members,
+                args.relPath,
+                args.content,
+                args.expectedHash,
+                args.force,
+              )
+            : await writeFileSafe(
+                args.rootPath,
+                args.relPath,
+                args.content,
+                args.expectedHash,
+                args.force,
+              );
           return appJsonResult(result as unknown as Record<string, unknown>);
         }
 
         case 'app_stat_file': {
           const args = StatFileSchema.parse(rawArgs);
-          const result = await statFileSafe(args.rootPath, args.relPath);
+          const members = await resolveGroupMembersIfNeeded(store, args.rootPath);
+          const result = members
+            ? await statFileForGroup(members, args.relPath)
+            : await statFileSafe(args.rootPath, args.relPath);
           return appJsonResult(result as unknown as Record<string, unknown>);
         }
 
         case 'app_fs_mutate': {
           const args = MutateFsSchema.parse(rawArgs);
-          const result = await mutateFs(
-            args.rootPath,
-            args.action,
-            args.targetRelPath,
-            args.newRelPath,
-          );
+          const members = await resolveGroupMembersIfNeeded(store, args.rootPath);
+          const result = members
+            ? await mutateFsForGroup(members, args.action, args.targetRelPath, args.newRelPath)
+            : await mutateFs(args.rootPath, args.action, args.targetRelPath, args.newRelPath);
           return appJsonResult(result as unknown as Record<string, unknown>);
         }
 
@@ -1504,12 +1950,22 @@ async function main() {
           return appJsonResult(graph as unknown as Record<string, unknown>);
         }
 
-        // 搜索只读索引，对话和界面使用同一查询实现。
+        // 搜索只读索引，对话和界面使用同一查询实现；对话侧省略 repoPath 时自动识别当前工作区或组合项目。
         case 'atlas_search_symbols':
         case 'app_search_symbols': {
           const args = SearchSymbolsSchema.parse(rawArgs);
-          const hits = await engine.searchSymbols(args.repoPath, args.query, args.includeTests);
+          const targetRepo = args.repoPath?.trim()
+            ? await resolveRepoOrGroupRef(store, engine, args.repoPath)
+            : (await resolveOpenTarget(server, store, undefined, undefined, convId)).rootPath;
+          const hits = await engine.searchSymbols(targetRepo, args.query, args.includeTests);
           return appJsonResult({ hits });
+        }
+
+        // 查询单文件内的符号，用于「项目文件」完整目录树展开具体文件
+        case 'app_get_file_symbols': {
+          const args = GetFileSymbolsSchema.parse(rawArgs);
+          const hits = await engine.getFileSymbols(args.repoPath, args.filePath, args.includeTests);
+          return appJsonResult({ filePath: args.filePath, hits });
         }
 
         case 'app_get_symbol_graph': {
@@ -1517,24 +1973,31 @@ async function main() {
           const graph = await engine.getSymbolGraph(
             args.repoPath,
             { uid: args.uid, name: args.name, filePath: args.filePath },
-            { includeTests: args.includeTests, maxDepth: args.maxDepth },
+            { includeTests: args.includeTests, maxDepth: args.maxDepth, viewMode: args.viewMode },
           );
           return appJsonResult(graph as unknown as Record<string, unknown>);
         }
 
         case 'app_read_code_snippet': {
           const args = ReadSnippetSchema.parse(rawArgs);
-          const snippet = await readCodeSnippet(args.repoPath, args.filePath, {
-            targetLine: args.targetLine,
-            startLine: args.startLine,
-            endLine: args.endLine,
-          });
+          const members = await resolveGroupMembersIfNeeded(store, args.repoPath);
+          const snippet = members
+            ? await readCodeSnippetInGroup(args.repoPath, members, args.filePath, {
+                targetLine: args.targetLine,
+                startLine: args.startLine,
+                endLine: args.endLine,
+              })
+            : await readCodeSnippet(args.repoPath, args.filePath, {
+                targetLine: args.targetLine,
+                startLine: args.startLine,
+                endLine: args.endLine,
+              });
           return appJsonResult(snippet as unknown as Record<string, unknown>);
         }
 
         case 'app_list_business_flows': {
           const args = RepoPathRequiredSchema.parse(rawArgs);
-          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
           const currentCommit = await engine.getIndexedCommit(canonical);
           const [overview, flows] = await Promise.all([
             flowStore.getOverview(canonical),
@@ -1545,7 +2008,7 @@ async function main() {
 
         case 'app_save_business_flow': {
           const args = SaveBusinessFlowSchema.extend({ repoPath: z.string().min(1) }).parse(rawArgs);
-          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
           const anchoredCommit = await engine.getIndexedCommit(canonical);
           const saved = await flowStore.saveFlow({
             id: args.id,
@@ -1570,7 +2033,7 @@ async function main() {
           const args = SaveProjectOverviewSchema.extend({ repoPath: z.string().min(1) }).parse(
             rawArgs,
           );
-          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
           const overview = await flowStore.saveOverview(canonical, {
             summary: args.summary,
             problemSolved: args.problemSolved,
@@ -1582,19 +2045,26 @@ async function main() {
 
         case 'app_export_business_tree_md': {
           const args = RepoPathRequiredSchema.parse(rawArgs);
-          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
           const currentCommit = await engine.getIndexedCommit(canonical);
-          const [overview, flows] = await Promise.all([
+          const [overview, flows, grp] = await Promise.all([
             flowStore.getOverview(canonical),
             flowStore.listFlows(canonical, currentCommit),
+            isGroupRef(canonical) ? store.getGroup(canonical) : Promise.resolve(null),
           ]);
-          const markdown = flowStore.exportProjectTreeMarkdown(canonical, overview, flows);
-          return appJsonResult({ markdown, repoName: path.basename(canonical) || canonical });
+          const displayName = grp?.name || path.basename(canonical) || canonical;
+          const markdown = flowStore.exportProjectTreeMarkdown(
+            canonical,
+            overview,
+            flows,
+            displayName,
+          );
+          return appJsonResult({ markdown, repoName: displayName });
         }
 
         case 'app_find_business_by_code': {
           const args = FindBusinessByCodeSchema.parse(rawArgs);
-          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
           const refs = await flowStore.findFlowsByCodeRef(canonical, {
             symbolUid: args.symbolUid,
             symbolName: args.symbolName,
@@ -1605,14 +2075,14 @@ async function main() {
 
         case 'app_delete_business_flow': {
           const args = FlowIdSchema.parse(rawArgs);
-          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
           const deleted = await flowStore.deleteFlow(canonical, args.flowId);
           return appJsonResult({ deleted });
         }
 
         case 'app_export_business_flow_md': {
           const args = FlowIdSchema.parse(rawArgs);
-          const canonical = await engine.canonicalizeRepoPath(args.repoPath);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
           const flow = await flowStore.getFlow(canonical, args.flowId);
           if (!flow) throw new Error(`未找到业务路线：${args.flowId}`);
           const markdown = flowStore.exportMarkdown(flow);
@@ -1644,7 +2114,15 @@ async function main() {
     void cleanup().finally(() => process.exit(0));
   });
 
-  const transport = new StdioServerTransport();
+  // 为 MCP 传输层隔离写通道，防止 GitNexus 临时静音 process.stdout.write 时吞掉并发响应帧
+  const protectedStdout = new Proxy(process.stdout, {
+    get(target, prop) {
+      if (prop === 'write') return realStdoutWrite;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const transport = new StdioServerTransport(process.stdin, protectedStdout);
   await server.connect(transport);
 }
 

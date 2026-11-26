@@ -1,6 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { CodeSnippetResult } from '../shared/protocol.js';
+import {
+  joinMemberRelPath,
+  type ResolvedGroupMember,
+  resolveMemberAbsFile,
+  splitGroupRelPath,
+} from './workspace-resolver.js';
 
 const MAX_SNIPPET_LINES = 180;
 
@@ -120,5 +126,47 @@ export async function readCodeSnippet(
       : {}),
     content: slice,
     language: detectLanguage(relPosix),
+  };
+}
+
+/**
+ * 在组合项目（多文件夹）内安全读取带 `<alias>/` 前缀的源码片段，
+ * 保留真实磁盘 `absPath`，并将返回的 `repoPath` 保持为组合标识、`relPath` 保留成员前缀。
+ */
+export async function readCodeSnippetInGroup(
+  groupRef: string,
+  members: ResolvedGroupMember[],
+  rawFilePath: string,
+  options?: {
+    targetLine?: number;
+    startLine?: number;
+    endLine?: number;
+    contextLines?: number;
+  },
+): Promise<CodeSnippetResult> {
+  // 优先按 <alias>/<innerPath> 拆分；若传入了成员内绝对路径则用 resolveMemberAbsFile 自动匹配
+  let member: ResolvedGroupMember;
+  let innerRelPath: string;
+  if (path.isAbsolute(rawFilePath.trim())) {
+    const matched = await resolveMemberAbsFile(members, rawFilePath);
+    if (!matched) {
+      throw new Error(`安全拦截：文件路径不属于组合项目任何成员目录（${rawFilePath}）`);
+    }
+    member = matched.member;
+    innerRelPath = path.relative(member.realPath, matched.absPath).split(path.sep).join('/');
+  } else {
+    const split = splitGroupRelPath(members, rawFilePath);
+    if (!split.innerRelPath) {
+      throw new Error(`目标不是可读取的文本文件：${split.member.alias}`);
+    }
+    member = split.member;
+    innerRelPath = split.innerRelPath;
+  }
+
+  const snippet = await readCodeSnippet(member.realPath, innerRelPath, options);
+  return {
+    ...snippet,
+    repoPath: groupRef,
+    relPath: joinMemberRelPath(member.alias, snippet.relPath),
   };
 }

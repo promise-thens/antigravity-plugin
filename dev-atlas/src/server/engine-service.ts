@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import type {
   BackgroundEntry,
   CodeCatalog,
+  CrossEndRoutePair,
   DeleteProjectMode,
   GraphEdgeData,
   GraphNodeData,
@@ -17,7 +18,9 @@ import type {
   ProjectOverviewSnapshot,
   RouteSummary,
   ScanJob,
+  SymbolGraphViewMode,
   SymbolHit,
+  WorkspaceGroup,
 } from '../shared/protocol.js';
 import type { FlowStore } from './flow-store.js';
 import {
@@ -26,6 +29,7 @@ import {
   findFrontendApiCallers,
 } from './frontend-routes.js';
 import {
+  detectBackendContextPrefixes,
   detectSubprojects,
   extractExpressEntries,
   extractJavaSpringEntries,
@@ -37,10 +41,26 @@ import {
   type GitNexusBackend,
   type LoadedGitNexus,
 } from './gitnexus-loader.js';
+import type { StateStore } from './state-store.js';
+import {
+  buildGroupRef,
+  buildMemberScopedId,
+  isGroupRef,
+  joinMemberRelPath,
+  parseMemberScopedId,
+  type ResolvedGroupMember,
+  resolveGroupMembers,
+  resolveMemberAbsFile,
+  splitGroupRelPath,
+} from './workspace-resolver.js';
 
 const execFileAsync = promisify(execFile);
 
 const MAX_SCAN_LOGS = 60;
+/** 单次目录查询返回的最大执行流条数（配合前端懒渲染避免卡顿） */
+const MAX_CATALOG_PROCESSES = 5000;
+/** 入口文件反查上限（按每条执行流最多命中 step 0/1 两条边预留充足余量） */
+const MAX_CATALOG_ENTRY_ROWS = 15000;
 
 /** 测试文件路径快速判断（用于在代码路线画布中标记或过滤测试节点） */
 function isTestFile(filePath: string): boolean {
@@ -94,10 +114,16 @@ function dedentPreviewLines(rawLines: string[]): string[] {
 
 /**
  * 批量为图节点附加两级辨识路径、展示序号与 2~3 行内联核心源码预览（带文件缓存与安全路径校验），
- * 用于画布卡片展示和“调用栈步骤卡片”直出源码摘要。
+ * 兼容单仓根目录与组合项目成员映射。
  */
-async function attachNodePreviews(repoPath: string, nodes: GraphNodeData[]): Promise<void> {
-  const realRoot = await fs.realpath(path.resolve(repoPath)).catch(() => path.resolve(repoPath));
+async function attachNodePreviews(
+  repoPath: string,
+  nodes: GraphNodeData[],
+  members?: ResolvedGroupMember[],
+): Promise<void> {
+  const realRoot = members
+    ? ''
+    : await fs.realpath(path.resolve(repoPath)).catch(() => path.resolve(repoPath));
   const fileCache = new Map<string, string[] | null>();
   let previewCount = 0;
 
@@ -119,20 +145,29 @@ async function attachNodePreviews(repoPath: string, nodes: GraphNodeData[]): Pro
     if (lines === undefined) {
       lines = null;
       try {
-        const abs = path.isAbsolute(node.filePath)
-          ? path.resolve(node.filePath)
-          : path.resolve(realRoot, node.filePath);
-        const rel = path.relative(realRoot, abs);
-        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-          const realTarget = await fs.realpath(abs);
-          const safeRel = path.relative(realRoot, realTarget);
-          if (safeRel && !safeRel.startsWith('..') && !path.isAbsolute(safeRel)) {
-            const st = await fs.stat(realTarget);
-            if (st.isFile() && st.size <= 512 * 1024) {
-              const raw = await fs.readFile(realTarget, 'utf8');
-              if (!raw.includes('\u0000')) {
-                lines = raw.split(/\r?\n/);
-              }
+        let safeTarget = '';
+        if (members) {
+          const matched = await resolveMemberAbsFile(members, node.filePath);
+          if (matched) safeTarget = matched.absPath;
+        } else {
+          const abs = path.isAbsolute(node.filePath)
+            ? path.resolve(node.filePath)
+            : path.resolve(realRoot, node.filePath);
+          const rel = path.relative(realRoot, abs);
+          if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+            const realTarget = await fs.realpath(abs);
+            const safeRel = path.relative(realRoot, realTarget);
+            if (safeRel && !safeRel.startsWith('..') && !path.isAbsolute(safeRel)) {
+              safeTarget = realTarget;
+            }
+          }
+        }
+        if (safeTarget) {
+          const st = await fs.stat(safeTarget);
+          if (st.isFile() && st.size <= 512 * 1024) {
+            const raw = await fs.readFile(safeTarget, 'utf8');
+            if (!raw.includes('\u0000')) {
+              lines = raw.split(/\r?\n/);
             }
           }
         }
@@ -233,15 +268,119 @@ async function countCommitsSince(repoPath: string, indexedCommit: string): Promi
  * 4. 执行严格路径校验的两档删除（仅清理代码索引 / 彻底删除）与失效项目清理；
  * 5. 将执行流、接口路由、符号上下文与影响面转换为画布可用的标准化 DAG 结构。
  */
+/** 合法 HTTP/协议方法校验正则，防止把无动词的 URL 路径误解析为方法名 */
+const HTTP_METHOD_RE = /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|ALL|ANY)$/i;
+
+/** 将补充来源路由的中间件、关联执行流与消费方合并到主路由条目中并去重 */
+function mergeRouteMetadata(target: RouteSummary, incoming: RouteSummary): void {
+  if (incoming.middleware.length > 0) {
+    target.middleware = Array.from(new Set([...target.middleware, ...incoming.middleware]));
+  }
+  if (incoming.flows.length > 0) {
+    target.flows = Array.from(new Set([...target.flows, ...incoming.flows]));
+  }
+  if (incoming.consumers.length > 0) {
+    const seen = new Set(target.consumers.map((c) => `${c.name}|${c.filePath}`));
+    for (const consumer of incoming.consumers) {
+      const key = `${consumer.name}|${consumer.filePath}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      target.consumers.push(consumer);
+    }
+  }
+}
+
 export class EngineService {
   private readonly flowStore: FlowStore;
+  private readonly stateStore?: StateStore;
   private backend: GitNexusBackend | null = null;
   private backendInitPromise: Promise<GitNexusBackend> | null = null;
   private readonly scanJobs = new Map<string, ScanJob>();
   private readonly scanProcesses = new Map<string, ChildProcess>();
 
-  constructor(flowStore: FlowStore) {
+  constructor(flowStore: FlowStore, stateStore?: StateStore) {
     this.flowStore = flowStore;
+    this.stateStore = stateStore;
+  }
+
+  /** 若传入组合项目标识 group:<id>，解析其配置与成员目录信息 */
+  private async resolveGroupContext(
+    repoPath: string,
+  ): Promise<{ groupRef: string; group: WorkspaceGroup; members: ResolvedGroupMember[] } | null> {
+    if (!isGroupRef(repoPath) || !this.stateStore) return null;
+    const group = await this.stateStore.getGroup(repoPath);
+    if (!group) {
+      throw new Error(`未找到组合项目：${repoPath}`);
+    }
+    const members = await resolveGroupMembers(group);
+    return { groupRef: buildGroupRef(group.id), group, members };
+  }
+
+  /** 按组合项目内某成员别名，将路径与节点/边 ID 统一加上前缀 */
+  private async scopeGraphForMember(
+    groupRef: string,
+    members: ResolvedGroupMember[],
+    alias: string,
+    graph: GraphPayload,
+  ): Promise<GraphPayload> {
+    const idMap = new Map<string, string>();
+    const mapId = (rawId: string): string => {
+      if (!rawId) return rawId;
+      let mapped = idMap.get(rawId);
+      if (!mapped) {
+        mapped = buildMemberScopedId(alias, rawId);
+        idMap.set(rawId, mapped);
+      }
+      return mapped;
+    };
+
+    const nodes: GraphNodeData[] = graph.nodes.map((node) => {
+      const nextId = mapId(node.id);
+      const nextUid = node.symbolUid ? buildMemberScopedId(alias, node.symbolUid) : undefined;
+      const nextFilePath = node.filePath ? joinMemberRelPath(alias, node.filePath) : undefined;
+      return {
+        ...node,
+        id: nextId,
+        ...(nextUid ? { symbolUid: nextUid } : {}),
+        ...(nextFilePath ? { filePath: nextFilePath } : {}),
+        ...(node.role !== 'route' && nextFilePath
+          ? { sublabel: formatShortPath(nextFilePath, node.startLine) }
+          : {}),
+      };
+    });
+
+    const edges: GraphEdgeData[] = graph.edges.map((edge) => ({
+      ...edge,
+      from: mapId(edge.from),
+      to: mapId(edge.to),
+    }));
+
+    const ambiguousCandidates = graph.summary?.ambiguousCandidates?.map((cand) => ({
+      ...cand,
+      uid: buildMemberScopedId(alias, cand.uid),
+      filePath: cand.filePath ? joinMemberRelPath(alias, cand.filePath) : '',
+    }));
+
+    await attachNodePreviews(groupRef, nodes, members);
+    const linkedBusinessFlows = await this.collectLinkedBusinessFlows(groupRef, nodes);
+    const nextRef =
+      graph.sourceKind === 'symbol' &&
+      (/^(?:Function|Method|Class|Interface|Route):/.test(graph.sourceRef) ||
+        graph.sourceRef.includes(':'))
+        ? buildMemberScopedId(alias, graph.sourceRef)
+        : graph.sourceRef;
+
+    return {
+      ...graph,
+      sourceRef: nextRef,
+      nodes,
+      edges,
+      summary: {
+        ...graph.summary,
+        ...(ambiguousCandidates ? { ambiguousCandidates } : {}),
+        ...(linkedBusinessFlows.length > 0 ? { linkedBusinessFlows } : {}),
+      },
+    };
   }
 
   /** 获取或初始化共享的 LocalBackend 实例 */
@@ -282,8 +421,11 @@ export class EngineService {
     }
   }
 
-  /** 规范化路径（若磁盘不存在则退回 path.resolve） */
+  /** 规范化路径（组合虚拟标识原样返回，普通目录退回 path.resolve） */
   async canonicalizeRepoPath(repoPath: string): Promise<string> {
+    if (isGroupRef(repoPath)) {
+      return repoPath.trim();
+    }
     try {
       const gn = await loadGitNexus();
       return gn.repoManager.canonicalizePath(repoPath);
@@ -306,12 +448,24 @@ export class EngineService {
     return fs.realpath(resolved);
   }
 
-  /** 查询当前仓库在 GitNexus 注册表中的最新 commit（用于业务路线标脏对比） */
+  /** 查询当前仓库在 GitNexus 注册表中的最新 commit（组合项目聚合各成员 commit 摘要） */
   async getIndexedCommit(repoPath: string): Promise<string | undefined> {
     try {
       const gn = await loadGitNexus();
-      const canonical = gn.repoManager.canonicalizePath(repoPath);
       const entries = await gn.repoManager.readRegistry();
+      if (isGroupRef(repoPath)) {
+        const ctx = await this.resolveGroupContext(repoPath).catch(() => null);
+        if (!ctx) return undefined;
+        const commits: string[] = [];
+        for (const m of ctx.members) {
+          if (!m.exists) continue;
+          const mc = gn.repoManager.canonicalizePath(m.realPath);
+          const hit = entries.find((e) => gn.repoManager.canonicalizePath(e.path) === mc);
+          if (hit?.lastCommit) commits.push(`${m.alias}:${hit.lastCommit}`);
+        }
+        return commits.length > 0 ? commits.join(',') : undefined;
+      }
+      const canonical = gn.repoManager.canonicalizePath(repoPath);
       const hit = entries.find((e) => gn.repoManager.canonicalizePath(e.path) === canonical);
       return hit?.lastCommit;
     } catch {
@@ -436,6 +590,7 @@ export class EngineService {
 
     // 3. 补充已删除代码索引但保留了业务路线的历史项目
     for (const item of flowSummaries) {
+      if (isGroupRef(item.repoPath)) continue;
       const canonical = gn.repoManager.canonicalizePath(item.repoPath);
       if (projectMap.has(canonical)) continue;
       const existsOnDisk = await fs
@@ -458,8 +613,91 @@ export class EngineService {
       });
     }
 
-    // 排序：当前活跃工作区优先，其次已索引（按最近扫描时间降序），最后未索引
-    return Array.from(projectMap.values()).sort((a, b) => {
+    // 4. 聚合已保存的多文件夹组合项目（不单独占用 .gitnexus，复用各成员独立索引）
+    const groupItems: ProjectInfo[] = [];
+    const groups = this.stateStore ? await this.stateStore.listGroups() : [];
+    for (const group of groups) {
+      const groupRef = buildGroupRef(group.id);
+      const resolvedMembers = await resolveGroupMembers(group);
+      let existsCount = 0;
+      let indexedCount = 0;
+      let staleCount = 0;
+      let missingCount = 0;
+      let totalSize = 0;
+      let latestIndexedAt = '';
+      const aggStats = { files: 0, nodes: 0, edges: 0, communities: 0, processes: 0 };
+
+      for (const member of resolvedMembers) {
+        if (!member.exists) {
+          missingCount += 1;
+          continue;
+        }
+        existsCount += 1;
+        const memberCanonical = gn.repoManager.canonicalizePath(member.realPath);
+        const memberInfo = projectMap.get(memberCanonical);
+        if (memberInfo) {
+          if (memberInfo.indexed) indexedCount += 1;
+          if (memberInfo.freshness === 'stale') staleCount += 1;
+          totalSize += memberInfo.indexSizeBytes;
+          if (memberInfo.indexedAt && memberInfo.indexedAt > latestIndexedAt) {
+            latestIndexedAt = memberInfo.indexedAt;
+          }
+          if (memberInfo.stats) {
+            aggStats.files += memberInfo.stats.files;
+            aggStats.nodes += memberInfo.stats.nodes;
+            aggStats.edges += memberInfo.stats.edges;
+            aggStats.communities += memberInfo.stats.communities;
+            aggStats.processes += memberInfo.stats.processes;
+          }
+        }
+      }
+
+      const memberCount = resolvedMembers.length;
+      const allIndexed = memberCount > 0 && indexedCount === memberCount;
+      let freshness: ProjectFreshness = 'unindexed';
+      let freshnessHint = '点击扫描按钮为未索引成员建立代码图谱';
+
+      if (existsCount === 0) {
+        freshness = 'missing_dir';
+        freshnessHint = '组合内的本地目录均不存在';
+      } else if (missingCount > 0) {
+        freshness = indexedCount > 0 ? 'stale' : 'missing_dir';
+        freshnessHint = `有 ${missingCount} 个成员目录失效（已索引 ${indexedCount}/${memberCount}）`;
+      } else if (!allIndexed) {
+        freshness = 'unindexed';
+        freshnessHint = `已索引 ${indexedCount}/${memberCount} 个文件夹，点击扫描补齐`;
+      } else if (staleCount > 0) {
+        freshness = 'stale';
+        freshnessHint = `${staleCount}/${memberCount} 个文件夹代码有变更`;
+      } else {
+        freshness = 'fresh';
+        freshnessHint = `${memberCount} 个文件夹索引均最新`;
+      }
+
+      groupItems.push({
+        repoPath: groupRef,
+        name: group.name,
+        existsOnDisk: existsCount > 0,
+        indexed: indexedCount > 0,
+        isActiveWorkspace: activeSet.has(groupRef),
+        freshness,
+        freshnessHint,
+        storagePath: groupRef,
+        indexSizeBytes: totalSize,
+        ...(latestIndexedAt ? { indexedAt: latestIndexedAt } : {}),
+        ...(indexedCount > 0 ? { stats: aggStats } : {}),
+        businessFlowCount: flowCountMap.get(groupRef) ?? 0,
+        isGroup: true,
+        groupId: group.id,
+        memberPaths: resolvedMembers.map((m) => m.realPath || m.rawPath),
+        memberCount,
+        indexedMemberCount: indexedCount,
+      });
+    }
+
+    // 排序：组合项目与当前活跃工作区优先，其次已索引（按最近扫描时间降序），最后未索引
+    return [...groupItems, ...Array.from(projectMap.values())].sort((a, b) => {
+      if (Boolean(a.isGroup) !== Boolean(b.isGroup)) return a.isGroup ? -1 : 1;
       if (a.isActiveWorkspace !== b.isActiveWorkspace) return a.isActiveWorkspace ? -1 : 1;
       if (a.indexed !== b.indexed) return a.indexed ? -1 : 1;
       return (b.indexedAt || '').localeCompare(a.indexedAt || '');
@@ -478,9 +716,13 @@ export class EngineService {
 
   /**
    * 触发后台代码索引扫描（使用 `--index-only` 保证绝不向用户仓库注入任何文档文件）。
-   * 同一仓库若已有运行中的任务则直接复用返回，避免并发锁冲突。
+   * 若传入组合标识 `group:<id>`，则串行补齐/重建各成员文件夹的独立索引。
    */
   async startScanJob(rawRepoPath: string, force = false): Promise<ScanJob> {
+    if (isGroupRef(rawRepoPath)) {
+      return this.startGroupScanJob(rawRepoPath, force);
+    }
+
     const repoPath = await this.assertExistingDirectory(rawRepoPath);
     const gn = await loadGitNexus();
     const canonical = gn.repoManager.canonicalizePath(repoPath);
@@ -591,17 +833,195 @@ export class EngineService {
     return job;
   }
 
+  /** 为组合项目串行扫描各个有效成员文件夹，增量模式下跳过索引已最新的成员 */
+  private async startGroupScanJob(rawGroupRef: string, force = false): Promise<ScanJob> {
+    const ctx = await this.resolveGroupContext(rawGroupRef);
+    if (!ctx) {
+      throw new Error(`无效的组合项目标识：${rawGroupRef}`);
+    }
+
+    for (const existing of this.scanJobs.values()) {
+      if (
+        existing.repoPath === ctx.groupRef &&
+        (existing.status === 'queued' || existing.status === 'running')
+      ) {
+        return existing;
+      }
+    }
+
+    const validMembers = ctx.members.filter((m) => m.exists);
+    if (validMembers.length === 0) {
+      throw new Error(`组合项目「${ctx.group.name}」中没有可用的有效文件夹`);
+    }
+
+    const gn = await loadGitNexus();
+    await this.disposeBackend();
+
+    const jobId = randomUUID();
+    const job: ScanJob = {
+      id: jobId,
+      repoPath: ctx.groupRef,
+      repoName: ctx.group.name,
+      force,
+      status: 'running',
+      percent: 5,
+      phase: `准备扫描 ${validMembers.length} 个成员文件夹…`,
+      logs: [`开始组合扫描：${ctx.group.name}（共 ${validMembers.length} 个文件夹）`],
+      startedAt: Date.now(),
+    };
+    this.scanJobs.set(jobId, job);
+
+    const pushLog = (line: string) => {
+      job.logs.push(line);
+      if (job.logs.length > MAX_SCAN_LOGS) {
+        job.logs.splice(0, job.logs.length - MAX_SCAN_LOGS);
+      }
+    };
+
+    const runOneMember = (
+      member: ResolvedGroupMember,
+      index: number,
+      total: number,
+    ): Promise<number> => {
+      return new Promise((resolve, reject) => {
+        const canonicalMember = gn.repoManager.canonicalizePath(member.realPath);
+        void fs
+          .stat(path.join(canonicalMember, '.git'))
+          .then(() => true)
+          .catch(() => false)
+          .then((hasGit) => {
+            // 外部 cancelScanJob 可能在异步间隙修改 job.status，用类型标注读取最新状态
+            if ((job.status as string) === 'cancelled') {
+              resolve(0);
+              return;
+            }
+            const args = [gn.cliEntryPath, 'analyze', '--index-only'];
+            if (force) args.push('--force');
+            if (!hasGit) args.push('--skip-git');
+            args.push(canonicalMember);
+
+            const child = spawn(process.execPath, args, {
+              cwd: canonicalMember,
+              env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            this.scanProcesses.set(jobId, child);
+
+            const basePct = Math.round((index / total) * 90) + 5;
+            const spanPct = Math.max(5, Math.round(90 / total));
+
+            const handleData = (chunk: Buffer) => {
+              const lines = chunk
+                .toString('utf8')
+                .split(/[\r\n]+/)
+                .map((line) => line.replace(/\x1b\[[0-9;]*m/g, '').trim())
+                .filter(Boolean);
+              for (const line of lines) {
+                pushLog(`[${member.alias}] ${line}`);
+                const pctMatch = line.match(/(\d{1,3})%/);
+                if (pctMatch) {
+                  const subPct = Math.min(100, Number.parseInt(pctMatch[1], 10));
+                  if (Number.isFinite(subPct)) {
+                    job.percent = Math.max(
+                      job.percent,
+                      Math.min(98, basePct + Math.round((subPct / 100) * spanPct)),
+                    );
+                  }
+                }
+                if (/parsing|extract/i.test(line)) {
+                  job.phase = `[${index + 1}/${total}] ${member.alias}：正在解析源码 AST…`;
+                } else if (/communit|cluster/i.test(line)) {
+                  job.phase = `[${index + 1}/${total}] ${member.alias}：正在聚类模块与执行流…`;
+                } else if (/ladybug|database|writing|graph/i.test(line)) {
+                  job.phase = `[${index + 1}/${total}] ${member.alias}：正在写入图数据库…`;
+                }
+              }
+            };
+
+            child.stdout?.on('data', handleData);
+            child.stderr?.on('data', handleData);
+            child.on('error', (err) => {
+              this.scanProcesses.delete(jobId);
+              reject(err);
+            });
+            child.on('close', (code) => {
+              this.scanProcesses.delete(jobId);
+              resolve(code ?? 1);
+            });
+          });
+      });
+    };
+
+    void (async () => {
+      try {
+        const registry = await gn.repoManager.readRegistry().catch(() => []);
+        for (let i = 0; i < validMembers.length; i += 1) {
+          if ((job.status as string) === 'cancelled') return;
+          const member = validMembers[i];
+          const canonicalMember = gn.repoManager.canonicalizePath(member.realPath);
+          const regHit = registry.find(
+            (e) => gn.repoManager.canonicalizePath(e.path) === canonicalMember,
+          );
+          const hasStorage = await fs
+            .stat(regHit?.storagePath || gn.repoManager.getStoragePath(canonicalMember))
+            .then((s) => s.isDirectory())
+            .catch(() => false);
+
+          // 非强制模式下，已最新且无未提交改动的成员直接跳过以加快组合补扫
+          if (!force && hasStorage && regHit?.lastCommit) {
+            const gitInfo = await inspectGitWorkingTree(canonicalMember);
+            if (gitInfo.headCommit && gitInfo.headCommit === regHit.lastCommit && !gitInfo.isDirty) {
+              pushLog(`[跳过已最新] ${member.alias} (${canonicalMember})`);
+              job.percent = Math.max(
+                job.percent,
+                Math.min(96, Math.round(((i + 1) / validMembers.length) * 90) + 5),
+              );
+              continue;
+            }
+          }
+
+          job.phase = `[${i + 1}/${validMembers.length}] 正在扫描 ${member.alias}…`;
+          pushLog(`[${i + 1}/${validMembers.length}] 开始扫描：${member.alias} (${canonicalMember})`);
+          await this.disposeBackend();
+          const exitCode = await runOneMember(member, i, validMembers.length);
+          if ((job.status as string) === 'cancelled') return;
+          if (exitCode !== 0) {
+            job.status = 'failed';
+            job.phase = `${member.alias} 扫描失败（退出码 ${exitCode}）`;
+            job.error = job.logs[job.logs.length - 1] || job.phase;
+            job.finishedAt = Date.now();
+            return;
+          }
+        }
+        job.status = 'completed';
+        job.percent = 100;
+        job.phase = '全部成员索引已就绪';
+        job.finishedAt = Date.now();
+      } catch (err) {
+        if ((job.status as string) === 'cancelled') return;
+        job.status = 'failed';
+        job.error = err instanceof Error ? err.message : String(err);
+        job.phase = '组合扫描启动失败';
+        job.finishedAt = Date.now();
+      }
+    })();
+
+    return job;
+  }
+
   /** 取消正在运行的后台扫描任务 */
   cancelScanJob(jobId: string): ScanJob | null {
     const job = this.scanJobs.get(jobId);
     if (!job) return null;
     const child = this.scanProcesses.get(jobId);
-    if (child && (job.status === 'running' || job.status === 'queued')) {
+    if (job.status === 'running' || job.status === 'queued') {
       job.status = 'cancelled';
       job.phase = '已手动取消扫描';
       job.finishedAt = Date.now();
-      child.kill('SIGTERM');
-      this.scanProcesses.delete(jobId);
+      if (child) {
+        child.kill('SIGTERM');
+        this.scanProcesses.delete(jobId);
+      }
     }
     return job;
   }
@@ -610,11 +1030,27 @@ export class EngineService {
    * 安全执行两档删除：
    * - `index_only`: 仅删除 `<repo>/.gitnexus` 并移出全局注册表，完整保留业务路线；
    * - `all`: 同时删除代码索引与 `${PLUGIN_DATA}/flows/` 下的业务路线。
+   * 对 `group:<id>` 绝不删除任何成员文件夹的 `.gitnexus` 索引。
    */
   async deleteProject(
     rawRepoPath: string,
     mode: DeleteProjectMode,
   ): Promise<{ deletedIndex: boolean; deletedFlows: boolean; repoPath: string }> {
+    if (isGroupRef(rawRepoPath)) {
+      const ref = rawRepoPath.trim();
+      for (const job of this.scanJobs.values()) {
+        if (job.repoPath === ref && job.status === 'running') {
+          this.cancelScanJob(job.id);
+        }
+      }
+      let deletedFlows = false;
+      if (mode === 'all') {
+        await this.flowStore.deleteAllForRepo(ref);
+        deletedFlows = true;
+      }
+      return { deletedIndex: false, deletedFlows, repoPath: ref };
+    }
+
     const gn = await loadGitNexus();
     const canonical = gn.repoManager.canonicalizePath(rawRepoPath);
 
@@ -690,23 +1126,50 @@ export class EngineService {
     return { removedPaths };
   }
 
-  /** 聚合获取并配对当前项目的前后端路由（GitNexus + Spring + Express + 前端 API）与后台暗线入口 */
-  private async collectPairedRoutes(canonical: string, backend?: GitNexusBackend) {
-    const [routeRes, feRoutes, proxyPrefixes, springRes, expressRes] = await Promise.all([
-      backend
-        ? backend.callTool('route_map', { repo: canonical }).catch(() => ({ routes: [] }))
-        : Promise.resolve({ routes: [] }),
-      extractFrontendApiRoutes(canonical).catch(() => []),
-      detectFrontendProxyPrefixes(canonical).catch(() => []),
-      extractJavaSpringEntries(canonical).catch(() => ({ routes: [], backgroundEntries: [] })),
-      extractExpressEntries(canonical).catch(() => ({ routes: [], backgroundEntries: [] })),
-    ]);
+  /** 为单个物理目录提取原始前端 API、后端路由、代理/上下文前缀与后台任务（可选统一前置成员别名） */
+  private async collectRawRepoEntries(
+    canonical: string,
+    backend?: GitNexusBackend,
+    aliasPrefix = '',
+  ) {
+    const prefixRel = (p: string): string => {
+      if (!aliasPrefix || !p) return p;
+      return joinMemberRelPath(aliasPrefix, p);
+    };
+
+    const [routeRes, feRoutesRaw, proxyPrefixes, backendPrefixes, springRes, expressRes] =
+      await Promise.all([
+        backend
+          ? backend.callTool('route_map', { repo: canonical }).catch(() => ({ routes: [] }))
+          : Promise.resolve({ routes: [] }),
+        extractFrontendApiRoutes(canonical).catch(() => []),
+        detectFrontendProxyPrefixes(canonical).catch(() => []),
+        detectBackendContextPrefixes(canonical).catch(() => []),
+        extractJavaSpringEntries(canonical).catch(() => ({ routes: [], backgroundEntries: [] })),
+        extractExpressEntries(canonical).catch(() => ({ routes: [], backgroundEntries: [] })),
+      ]);
+
+    const scopeRoute = (r: RouteSummary): RouteSummary => ({
+      ...r,
+      handler: prefixRel(r.handler),
+      consumers: (r.consumers || []).map((c) => ({ ...c, filePath: prefixRel(c.filePath) })),
+    });
+
+    const feRoutes = feRoutesRaw.map(scopeRoute);
 
     const gitnexusBackendRoutes: RouteSummary[] = Array.isArray(routeRes?.routes)
       ? routeRes.routes.map((r: any) => {
-          const rawRoute = String(r.route || '');
-          const m = rawRoute.match(/^([A-Za-z]+)\s+(.+)$/);
-          return {
+          const rawRoute = String(r.route || '').trim();
+          const explicitMethod =
+            typeof r.method === 'string' && HTTP_METHOD_RE.test(r.method.trim())
+              ? r.method.trim().toUpperCase()
+              : '';
+          const prefixMatch = rawRoute.match(
+            /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|ALL|ANY)\s+(.+)$/i,
+          );
+          const method = explicitMethod || (prefixMatch ? prefixMatch[1].toUpperCase() : undefined);
+          const rawPath = prefixMatch ? prefixMatch[2].trim() : rawRoute;
+          return scopeRoute({
             route: rawRoute,
             handler: String(r.handler || ''),
             middleware: Array.isArray(r.middleware) ? r.middleware.map(String) : [],
@@ -714,37 +1177,153 @@ export class EngineService {
             flows: Array.isArray(r.flows) ? r.flows.map(String) : [],
             routeKind: 'backend_route',
             framework: 'gitnexus',
-            ...(m ? { method: m[1].toUpperCase(), normalizedPath: normalizeApiPath(m[2]) } : {}),
-          };
+            ...(method ? { method } : {}),
+            normalizedPath: normalizeApiPath(rawPath),
+          });
         })
       : [];
 
-    // 合并 Spring / Express 静态提取路由与 GitNexus route_map（静态提取带精确行号和函数名优先保留）
+    // 合并 Spring / Express 静态提取路由与 GitNexus route_map：
+    // 静态提取带精确行号和函数名优先保留；GitNexus 无明确 HTTP 动词或同路径同文件条目只合并元数据，不再重复展示
     const mergedBackend: RouteSummary[] = [];
-    const seenBackendKeys = new Set<string>();
+    const byExactKey = new Map<string, RouteSummary>();
+    const byPathHandler = new Map<string, RouteSummary[]>();
     const pushBackend = (item: RouteSummary) => {
-      const method = (item.method || item.route.split(' ')[0] || 'GET').toUpperCase();
-      const norm = item.normalizedPath || normalizeApiPath(item.route.replace(/^[A-Za-z]+\s+/, ''));
-      const key = `${method} ${norm}|${item.handler}`;
-      if (seenBackendKeys.has(key)) return;
-      seenBackendKeys.add(key);
-      mergedBackend.push({ ...item, method, normalizedPath: norm });
+      const explicitItemMethod =
+        item.method && HTTP_METHOD_RE.test(item.method.trim())
+          ? item.method.trim().toUpperCase()
+          : '';
+      const prefixMatch = item.route
+        .trim()
+        .match(/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|ALL|ANY)\s+(.+)$/i);
+      const hasExplicitMethod = Boolean(explicitItemMethod || prefixMatch);
+      const method = explicitItemMethod || (prefixMatch ? prefixMatch[1].toUpperCase() : 'API');
+      const rawPath = prefixMatch ? prefixMatch[2].trim() : item.route.trim();
+      const norm = item.normalizedPath || normalizeApiPath(rawPath);
+      const normHandler = item.handler.replace(/\\/g, '/');
+      const exactKey = `${method} ${norm.toLowerCase()}|${normHandler}`;
+      const pathHandlerKey = `${norm.toLowerCase()}|${normHandler}`;
+
+      const exactExisting = byExactKey.get(exactKey);
+      if (exactExisting) {
+        mergeRouteMetadata(exactExisting, item);
+        return;
+      }
+
+      const sameFileExisting = byPathHandler.get(pathHandlerKey);
+      if (
+        item.framework === 'gitnexus' &&
+        sameFileExisting &&
+        sameFileExisting.length > 0 &&
+        (!hasExplicitMethod || method === 'API' || method === 'ALL' || method === 'ANY')
+      ) {
+        for (const existing of sameFileExisting) {
+          mergeRouteMetadata(existing, item);
+        }
+        return;
+      }
+
+      const entry: RouteSummary = {
+        ...item,
+        middleware: [...item.middleware],
+        consumers: [...item.consumers],
+        flows: [...item.flows],
+        method,
+        normalizedPath: norm,
+      };
+      byExactKey.set(exactKey, entry);
+      if (!sameFileExisting) {
+        byPathHandler.set(pathHandlerKey, [entry]);
+      } else {
+        sameFileExisting.push(entry);
+      }
+      mergedBackend.push(entry);
     };
 
-    for (const r of springRes.routes) pushBackend(r);
-    for (const r of expressRes.routes) pushBackend(r);
+    for (const r of springRes.routes) pushBackend(scopeRoute(r));
+    for (const r of expressRes.routes) pushBackend(scopeRoute(r));
     for (const r of gitnexusBackendRoutes) pushBackend(r);
 
-    const pairedResult = pairFrontendAndBackendRoutes(feRoutes, mergedBackend, proxyPrefixes);
     const backgroundEntries: BackgroundEntry[] = [
       ...springRes.backgroundEntries,
       ...expressRes.backgroundEntries,
-    ];
+    ].map((b) => ({
+      ...b,
+      filePath: prefixRel(b.filePath),
+    }));
 
+    return {
+      feRoutes,
+      mergedBackend,
+      proxyPrefixes,
+      backendPrefixes,
+      backgroundEntries,
+    };
+  }
+
+  /** 聚合获取并配对当前项目的前后端路由（GitNexus + Spring + Express + 前端 API）与后台暗线入口 */
+  private async collectPairedRoutes(canonical: string, backend?: GitNexusBackend) {
+    const raw = await this.collectRawRepoEntries(canonical, backend);
+    const pairedResult = pairFrontendAndBackendRoutes(
+      raw.feRoutes,
+      raw.mergedBackend,
+      raw.proxyPrefixes,
+      raw.backendPrefixes,
+    );
+    return {
+      ...pairedResult,
+      backgroundEntries: raw.backgroundEntries,
+      proxyPrefixes: raw.proxyPrefixes,
+    };
+  }
+
+  /** 聚合所有组合项目成员的前后端路由、代理前缀与后台暗线，并执行跨文件夹自动配对 */
+  private async collectPairedRoutesForGroup(
+    members: ResolvedGroupMember[],
+    backend?: GitNexusBackend,
+  ) {
+    const existing = members.filter((m) => m.exists);
+    const perMember = await Promise.all(
+      existing.map(async (m) => {
+        const hasIndex = backend
+          ? await fs
+              .stat(path.join(m.realPath, '.gitnexus'))
+              .then((s) => s.isDirectory())
+              .catch(() => false)
+          : false;
+        return this.collectRawRepoEntries(
+          m.realPath,
+          hasIndex ? backend : undefined,
+          m.alias,
+        );
+      }),
+    );
+
+    const feRoutes: RouteSummary[] = [];
+    const mergedBackend: RouteSummary[] = [];
+    const proxyPrefixes = new Set<string>();
+    const backendPrefixes = new Set<string>();
+    const backgroundEntries: BackgroundEntry[] = [];
+
+    for (const part of perMember) {
+      feRoutes.push(...part.feRoutes);
+      mergedBackend.push(...part.mergedBackend);
+      part.proxyPrefixes.forEach((p) => proxyPrefixes.add(p));
+      part.backendPrefixes.forEach((p) => backendPrefixes.add(p));
+      backgroundEntries.push(...part.backgroundEntries);
+    }
+
+    const proxyList = Array.from(proxyPrefixes);
+    const pairedResult = pairFrontendAndBackendRoutes(
+      feRoutes,
+      mergedBackend,
+      proxyList,
+      Array.from(backendPrefixes),
+    );
     return {
       ...pairedResult,
       backgroundEntries,
-      proxyPrefixes,
+      proxyPrefixes: proxyList,
     };
   }
 
@@ -774,13 +1353,19 @@ export class EngineService {
     return result;
   }
 
-  /** 获取某已索引项目的执行流、接口路由与功能模块目录 */
+  /** 获取某已索引项目或组合项目的执行流、接口路由与功能模块目录 */
   async getCodeCatalog(repoPath: string): Promise<CodeCatalog> {
+    const groupCtx = await this.resolveGroupContext(repoPath);
+    if (groupCtx) {
+      return this.getGroupCodeCatalog(groupCtx.groupRef, groupCtx.members);
+    }
+
     const { gn, backend } = await this.getBackend();
     const canonical = gn.repoManager.canonicalizePath(repoPath);
 
-    const [procRes, pairedData, clusterRes, entryRows] = await Promise.all([
-      backend.queryProcesses(canonical, 500).catch(() => ({ processes: [] })),
+    // 并行拉取执行流（放宽到 5000）、路由配对、模块聚类、入口文件及真实执行流总数
+    const [procRes, pairedData, clusterRes, entryRows, countRows] = await Promise.all([
+      backend.queryProcesses(canonical, MAX_CATALOG_PROCESSES).catch(() => ({ processes: [] })),
       this.collectPairedRoutes(canonical, backend),
       backend.queryClusters(canonical, 100).catch(() => ({ clusters: [] })),
       backend
@@ -790,11 +1375,26 @@ export class EngineService {
             MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
             WHERE r.step <= 1
             RETURN p.id AS pid, n.filePath AS filePath, r.step AS step
-            LIMIT 2000
+            LIMIT ${MAX_CATALOG_ENTRY_ROWS}
+          `,
+        )
+        .catch(() => []),
+      backend
+        .executeCypher(
+          canonical,
+          `
+            MATCH (p:Process)
+            RETURN count(p) AS total
           `,
         )
         .catch(() => []),
     ]);
+
+    // 提取图谱中已索引的执行流真实总数，方便前端判断并提示截断状态
+    const rawTotalProcesses =
+      Array.isArray(countRows) && countRows.length > 0
+        ? Number(pickField(countRows[0], 'total', 0) ?? 0)
+        : 0;
 
     // 组装每个 Process 的入口文件路径，用于识别并过滤第三方/CDN 脚本噪音
     const entryFileByProcId = new Map<string, { filePath: string; step: number }>();
@@ -849,7 +1449,151 @@ export class EngineService {
       ...(typeof c.cohesion === 'number' ? { cohesion: c.cohesion } : {}),
     }));
 
-    return { repoPath: canonical, processes, routes, clusters };
+    const totalProcesses = Math.max(
+      Number.isFinite(rawTotalProcesses) ? rawTotalProcesses : 0,
+      processes.length,
+    );
+
+    return {
+      repoPath: canonical,
+      processes,
+      totalProcesses,
+      processLimit: MAX_CATALOG_PROCESSES,
+      routes,
+      clusters,
+    };
+  }
+
+  /** 聚合组合项目所有已索引成员的执行流、模块聚类与跨仓配对路由 */
+  private async getGroupCodeCatalog(
+    groupRef: string,
+    members: ResolvedGroupMember[],
+  ): Promise<CodeCatalog> {
+    const existing = members.filter((m) => m.exists);
+    const indexedMembers: Array<{ member: ResolvedGroupMember; canonical: string }> = [];
+    const gn = await loadGitNexus().catch(() => null);
+    for (const member of existing) {
+      const hasIdx = await fs
+        .stat(path.join(member.realPath, '.gitnexus'))
+        .then((s) => s.isDirectory())
+        .catch(() => false);
+      if (hasIdx) {
+        indexedMembers.push({
+          member,
+          canonical: gn ? gn.repoManager.canonicalizePath(member.realPath) : member.realPath,
+        });
+      }
+    }
+
+    let backend: GitNexusBackend | undefined;
+    if (indexedMembers.length > 0) {
+      backend = (await this.getBackend().catch(() => ({ backend: undefined }))).backend;
+    }
+
+    const [pairedData, perMemberData] = await Promise.all([
+      this.collectPairedRoutesForGroup(members, backend),
+      backend
+        ? Promise.all(
+            indexedMembers.map(async ({ member, canonical }) => {
+              const [procRes, clusterRes, entryRows, countRows] = await Promise.all([
+                backend!.queryProcesses(canonical, MAX_CATALOG_PROCESSES).catch(() => ({ processes: [] })),
+                backend!.queryClusters(canonical, 100).catch(() => ({ clusters: [] })),
+                backend!
+                  .executeCypher(
+                    canonical,
+                    `
+                      MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
+                      WHERE r.step <= 1
+                      RETURN p.id AS pid, n.filePath AS filePath, r.step AS step
+                      LIMIT ${MAX_CATALOG_ENTRY_ROWS}
+                    `,
+                  )
+                  .catch(() => []),
+                backend!
+                  .executeCypher(canonical, 'MATCH (p:Process) RETURN count(p) AS total')
+                  .catch(() => []),
+              ]);
+              return { member, procRes, clusterRes, entryRows, countRows };
+            }),
+          )
+        : Promise.resolve([]),
+    ]);
+
+    const processes: ProcessSummary[] = [];
+    const clusters: CodeCatalog['clusters'] = [];
+    let totalProcesses = 0;
+
+    for (const part of perMemberData) {
+      const rawTotal =
+        Array.isArray(part.countRows) && part.countRows.length > 0
+          ? Number(pickField(part.countRows[0], 'total', 0) ?? 0)
+          : 0;
+      totalProcesses += Number.isFinite(rawTotal) ? rawTotal : 0;
+
+      const entryFileByProcId = new Map<string, { filePath: string; step: number }>();
+      if (Array.isArray(part.entryRows)) {
+        for (const row of part.entryRows) {
+          const pid = String(pickField(row, 'pid', 0) || '');
+          const filePath = String(pickField(row, 'filePath', 1) || '');
+          const step = Number(pickField(row, 'step', 2) ?? 99);
+          if (!pid || !filePath) continue;
+          const prev = entryFileByProcId.get(pid);
+          if (!prev || step < prev.step) {
+            entryFileByProcId.set(pid, { filePath, step });
+          }
+        }
+      }
+
+      for (const p of part.procRes.processes || []) {
+        const rawId = String(p.id || p.label || '');
+        const innerEntry = entryFileByProcId.get(rawId)?.filePath;
+        const entryFile = innerEntry ? joinMemberRelPath(part.member.alias, innerEntry) : undefined;
+        const isVendor = innerEntry ? isVendorOrAssetPath(innerEntry) : false;
+        processes.push({
+          id: buildMemberScopedId(part.member.alias, rawId),
+          name: String(p.label || p.heuristicLabel || rawId),
+          label: `[${part.member.alias}] ${String(p.heuristicLabel || p.label || '')}`,
+          ...(p.processType ? { processType: String(p.processType) } : {}),
+          stepCount: Number(p.stepCount || 0),
+          ...(entryFile ? { entryFile } : {}),
+          isVendor,
+        });
+      }
+
+      for (const c of part.clusterRes.clusters || []) {
+        const rawId = String(c.id || c.label || '');
+        clusters.push({
+          id: buildMemberScopedId(part.member.alias, rawId),
+          name: `[${part.member.alias}] ${String(c.heuristicLabel || c.label || '')}`,
+          symbolCount: Number(c.symbolCount || 0),
+          ...(typeof c.cohesion === 'number' ? { cohesion: c.cohesion } : {}),
+        });
+      }
+    }
+
+    processes.sort((a, b) => {
+      if (Boolean(a.isVendor) !== Boolean(b.isVendor)) return a.isVendor ? 1 : -1;
+      return b.stepCount - a.stepCount;
+    });
+
+    const seenRoutes = new Set(pairedData.backendRoutes.map((r) => `${r.route}|${r.handler}`));
+    const routes: RouteSummary[] = [...pairedData.backendRoutes];
+    for (const fe of pairedData.frontendRoutes) {
+      const key = `${fe.route}|${fe.handler}`;
+      if (!seenRoutes.has(key)) {
+        seenRoutes.add(key);
+        routes.push(fe);
+      }
+    }
+
+    return {
+      repoPath: groupRef,
+      processes,
+      totalProcesses: Math.max(totalProcesses, processes.length),
+      processLimit: MAX_CATALOG_PROCESSES,
+      routes,
+      clusters,
+    };
   }
 
   /** 查询一条执行流（Process）的完整节点链与真实调用边（优先按唯一 processId 精确匹配） */
@@ -859,6 +1603,33 @@ export class EngineService {
     includeTests = true,
     processId?: string,
   ): Promise<GraphPayload> {
+    const groupCtx = await this.resolveGroupContext(repoPath);
+    if (groupCtx) {
+      const parsed = parseMemberScopedId(processId);
+      if (parsed) {
+        const member = groupCtx.members.find((m) => m.alias === parsed.alias && m.exists);
+        if (!member) throw new Error(`未找到执行流所属成员目录：${parsed.alias}`);
+        const innerGraph = await this.getProcessGraph(
+          member.realPath,
+          processName,
+          includeTests,
+          parsed.rawId,
+        );
+        return this.scopeGraphForMember(groupCtx.groupRef, groupCtx.members, member.alias, innerGraph);
+      }
+      // 未传带前缀的 processId 时，依次在组合各有效成员中查找匹配的执行流
+      for (const member of groupCtx.members) {
+        if (!member.exists) continue;
+        try {
+          const innerGraph = await this.getProcessGraph(member.realPath, processName, includeTests);
+          return this.scopeGraphForMember(groupCtx.groupRef, groupCtx.members, member.alias, innerGraph);
+        } catch {
+          continue;
+        }
+      }
+      throw new Error(`未在组合项目中找到执行流：${processName}`);
+    }
+
     const { gn, backend } = await this.getBackend();
     const canonical = gn.repoManager.canonicalizePath(repoPath);
 
@@ -1031,6 +1802,80 @@ export class EngineService {
 
   /** 构建接口路由图谱：优先输出串联前后端的跨端路由图，其次回退单端后端或前端 API 调用图 */
   async getRouteGraph(repoPath: string, routeName: string): Promise<GraphPayload> {
+    const groupCtx = await this.resolveGroupContext(repoPath);
+    if (groupCtx) {
+      const { backend } = await this.getBackend().catch(() => ({
+        backend: undefined as GitNexusBackend | undefined,
+      }));
+      const pairedData = await this.collectPairedRoutesForGroup(groupCtx.members, backend);
+      const beTarget =
+        pairedData.backendRoutes.find((r) => r.route === routeName) ??
+        pairedData.backendRoutes.find((r) => r.route.includes(routeName) || r.fnName === routeName);
+      const feTarget =
+        pairedData.frontendRoutes.find((r) => r.route === routeName) ??
+        pairedData.frontendRoutes.find((r) => r.route.includes(routeName) || r.fnName === routeName);
+
+      if (feTarget && feTarget.pairedBackendRoute) {
+        const pairedBe =
+          pairedData.backendRoutes.find(
+            (b) =>
+              b.route === feTarget.pairedBackendRoute && b.handler === feTarget.pairedBackendHandler,
+          ) ?? pairedData.backendRoutes.find((b) => b.route === feTarget.pairedBackendRoute);
+        return this.buildFullstackRouteGraph(
+          groupCtx.groupRef,
+          backend,
+          feTarget,
+          pairedBe,
+          groupCtx.members,
+        );
+      }
+
+      if (beTarget && beTarget.pairedFrontendApis && beTarget.pairedFrontendApis.length > 0) {
+        const firstFe = beTarget.pairedFrontendApis[0];
+        const pairedFe =
+          pairedData.frontendRoutes.find(
+            (f) => f.route === firstFe.route && f.handler === firstFe.handler,
+          ) ?? {
+            route: firstFe.route,
+            handler: firstFe.handler,
+            middleware: [],
+            consumers: [],
+            flows: [],
+            routeKind: 'frontend_api' as const,
+            framework: 'frontend_api',
+            fnName: firstFe.fnName,
+            line: firstFe.line,
+          };
+        return this.buildFullstackRouteGraph(
+          groupCtx.groupRef,
+          backend,
+          pairedFe,
+          beTarget,
+          groupCtx.members,
+        );
+      }
+
+      if (beTarget) {
+        return this.buildFullstackRouteGraph(
+          groupCtx.groupRef,
+          backend,
+          undefined,
+          beTarget,
+          groupCtx.members,
+        );
+      }
+      if (feTarget) {
+        return this.buildFrontendApiRouteGraph(
+          groupCtx.groupRef,
+          backend,
+          feTarget.route,
+          groupCtx.members,
+          feTarget,
+        );
+      }
+      throw new Error(`未在组合项目中找到匹配路由：${routeName}`);
+    }
+
     const { gn, backend } = await this.getBackend();
     const canonical = gn.repoManager.canonicalizePath(repoPath);
 
@@ -1200,12 +2045,14 @@ export class EngineService {
   /**
    * 构建全栈跨端路由调用图：
    * 前端页面/组件 -> 前端 API 封装 -> HTTP 接口端点 -> 后端 Handler (Spring/Express) -> 后端下游调用/执行流。
+   * 兼容单仓路径与组合项目跨成员目录配对（通过 groupMembers 自动剥离与还原成员前缀）。
    */
   private async buildFullstackRouteGraph(
     canonical: string,
-    backend: GitNexusBackend,
+    backend: GitNexusBackend | undefined,
     feTarget: RouteSummary | undefined,
     beTarget: RouteSummary | undefined,
+    groupMembers?: ResolvedGroupMember[],
   ): Promise<GraphPayload> {
     const nodes: GraphNodeData[] = [];
     const edges: GraphEdgeData[] = [];
@@ -1216,26 +2063,56 @@ export class EngineService {
       nodes.push(node);
     };
 
+    // 组合模式下按 handler 路径首段路由到对应成员目录与成员内相对路径
+    const resolveRouteLocation = (handlerPath?: string): {
+      repoDir: string;
+      innerPath: string;
+      alias: string;
+    } => {
+      if (!groupMembers || !handlerPath) {
+        return { repoDir: canonical, innerPath: handlerPath || '', alias: '' };
+      }
+      try {
+        const split = splitGroupRelPath(groupMembers, handlerPath);
+        return {
+          repoDir: split.member.realPath,
+          innerPath: split.innerRelPath,
+          alias: split.member.alias,
+        };
+      } catch {
+        return { repoDir: canonical, innerPath: handlerPath, alias: '' };
+      }
+    };
+
+    const feLoc = resolveRouteLocation(feTarget?.handler);
+    const beLoc = resolveRouteLocation(beTarget?.handler);
+    const formatNodeFile = (alias: string, fp: string): string =>
+      alias && fp ? joinMemberRelPath(alias, fp) : fp;
+    const formatNodeUid = (alias: string, uid?: string): string | undefined => {
+      if (!uid) return undefined;
+      return alias ? buildMemberScopedId(alias, uid) : uid;
+    };
+
     // 1. 收集前端调用方与前端 API 封装符号上下文
     const [feCtx, feTextCallers, beCtx] = await Promise.all([
-      feTarget?.fnName
+      backend && feTarget?.fnName && feLoc.innerPath
         ? backend
             .callTool('context', {
-              repo: canonical,
+              repo: feLoc.repoDir,
               name: feTarget.fnName,
-              file_path: feTarget.handler,
+              file_path: feLoc.innerPath,
             })
             .catch(() => null)
         : Promise.resolve(null),
-      feTarget?.fnName
-        ? findFrontendApiCallers(canonical, feTarget.fnName, feTarget.handler).catch(() => [])
+      feTarget?.fnName && feLoc.innerPath
+        ? findFrontendApiCallers(feLoc.repoDir, feTarget.fnName, feLoc.innerPath).catch(() => [])
         : Promise.resolve([]),
-      beTarget?.fnName
+      backend && beTarget?.fnName && beLoc.innerPath
         ? backend
             .callTool('context', {
-              repo: canonical,
+              repo: beLoc.repoDir,
               name: beTarget.fnName,
-              file_path: beTarget.handler,
+              file_path: beLoc.innerPath,
             })
             .catch(() => null)
         : Promise.resolve(null),
@@ -1249,13 +2126,14 @@ export class EngineService {
       for (const arr of Object.values(feCtx.incoming as Record<string, unknown>)) {
         if (!Array.isArray(arr)) continue;
         for (const item of arr as Array<Record<string, any>>) {
-          const filePath = String(item?.filePath || '');
-          const name = String(item?.name || path.basename(filePath) || '');
+          const rawFilePath = String(item?.filePath || '');
+          const filePath = formatNodeFile(feLoc.alias, rawFilePath);
+          const name = String(item?.name || path.basename(rawFilePath) || '');
           if (!filePath || filePath === feTarget?.handler) continue;
           const key = `${filePath}:${name}`;
           if (!callerMap.has(key)) {
             callerMap.set(key, {
-              uid: item?.uid ? String(item.uid) : undefined,
+              uid: formatNodeUid(feLoc.alias, item?.uid ? String(item.uid) : undefined),
               name,
               filePath,
             });
@@ -1264,9 +2142,10 @@ export class EngineService {
       }
     }
     for (const c of feTextCallers) {
-      const key = `${c.filePath}:${c.name}`;
+      const filePath = formatNodeFile(feLoc.alias, c.filePath);
+      const key = `${filePath}:${c.name}`;
       if (!callerMap.has(key)) {
-        callerMap.set(key, { name: c.name, filePath: c.filePath, line: c.line });
+        callerMap.set(key, { name: c.name, filePath, line: c.line });
       }
     }
     if (beTarget?.consumers?.length) {
@@ -1321,7 +2200,7 @@ export class EngineService {
         layer: nextLayer,
         filePath: feTarget.handler,
         startLine: feTarget.line,
-        symbolUid: feCtx?.symbol?.uid ? String(feCtx.symbol.uid) : undefined,
+        symbolUid: formatNodeUid(feLoc.alias, feCtx?.symbol?.uid ? String(feCtx.symbol.uid) : undefined),
       });
       edges.push({
         id: 'e-fs-req',
@@ -1374,7 +2253,10 @@ export class EngineService {
 
     if (beTarget?.handler) {
       const handlerId = `fs-handler:${beTarget.handler}:${beTarget.fnName || beTarget.line || 0}`;
-      const handlerSymbolUid = beCtx?.symbol?.uid ? String(beCtx.symbol.uid) : undefined;
+      const handlerSymbolUid = formatNodeUid(
+        beLoc.alias,
+        beCtx?.symbol?.uid ? String(beCtx.symbol.uid) : undefined,
+      );
       pushNode({
         id: handlerId,
         label: beTarget.fnName || path.basename(beTarget.handler),
@@ -1408,16 +2290,19 @@ export class EngineService {
           }
         }
         outItems.slice(0, 6).forEach(({ relType, item }, idx) => {
-          const uid = String(item?.uid || item?.id || `fs-out:${idx}:${item?.name}`);
+          const rawUid = item?.uid || item?.id ? String(item.uid || item.id) : '';
+          const scopedUid = formatNodeUid(beLoc.alias, rawUid || undefined);
+          const uid = scopedUid || `fs-out:${idx}:${item?.name}`;
+          const outFile = item?.filePath ? formatNodeFile(beLoc.alias, String(item.filePath)) : undefined;
           pushNode({
             id: uid,
             label: String(item?.name || uid),
-            sublabel: item?.filePath ? String(item.filePath) : undefined,
+            sublabel: outFile,
             kind: String(item?.kind || '下游调用'),
             role: 'callee',
             layer: nextLayer,
-            filePath: item?.filePath ? String(item.filePath) : undefined,
-            symbolUid: item?.uid ? String(item.uid) : undefined,
+            filePath: outFile,
+            symbolUid: item?.uid ? formatNodeUid(beLoc.alias, String(item.uid)) : undefined,
           });
           edges.push({
             id: `e-fs-out-${idx}`,
@@ -1454,7 +2339,7 @@ export class EngineService {
         });
     }
 
-    await attachNodePreviews(canonical, nodes);
+    await attachNodePreviews(canonical, nodes, groupMembers);
     const linkedBusinessFlows = await this.collectLinkedBusinessFlows(canonical, nodes);
     const linkedFlowsList = Array.from(linkedFlows);
 
@@ -1478,30 +2363,45 @@ export class EngineService {
   /** 为纯前端 API 定义构建「调用页面/组件 -> API 封装函数 -> 接口端点 -> 关联执行流」图谱 */
   private async buildFrontendApiRouteGraph(
     canonical: string,
-    backend: GitNexusBackend,
+    backend: GitNexusBackend | undefined,
     routeName: string,
+    groupMembers?: ResolvedGroupMember[],
+    preResolvedTarget?: RouteSummary,
   ): Promise<GraphPayload> {
-    const feRoutes = await extractFrontendApiRoutes(canonical);
-    const target =
-      feRoutes.find((r) => r.route === routeName) ??
-      feRoutes.find((r) => r.route.includes(routeName) || r.fnName === routeName);
+    let target = preResolvedTarget;
+    if (!target) {
+      const feRoutes = await extractFrontendApiRoutes(canonical);
+      target =
+        feRoutes.find((r) => r.route === routeName) ??
+        feRoutes.find((r) => r.route.includes(routeName) || r.fnName === routeName);
+    }
     if (!target) {
       throw new Error(`未找到匹配路由或前端 API：${routeName}`);
     }
 
+    let lookupRepo = canonical;
+    let lookupHandler = target.handler;
+    let alias = '';
+    if (groupMembers && target.handler) {
+      const split = splitGroupRelPath(groupMembers, target.handler);
+      lookupRepo = split.member.realPath;
+      lookupHandler = split.innerRelPath;
+      alias = split.member.alias;
+    }
+
     // 同时通过 GitNexus 图谱上下文与 Vue/前端源码引用查找调用方与关联执行流
     const [ctxRes, textCallers] = await Promise.all([
-      target.fnName
+      backend && target.fnName
         ? backend
             .callTool('context', {
-              repo: canonical,
+              repo: lookupRepo,
               name: target.fnName,
-              file_path: target.handler,
+              file_path: lookupHandler,
             })
             .catch(() => null)
         : Promise.resolve(null),
       target.fnName
-        ? findFrontendApiCallers(canonical, target.fnName, target.handler).catch(() => [])
+        ? findFrontendApiCallers(lookupRepo, target.fnName, lookupHandler).catch(() => [])
         : Promise.resolve([]),
     ]);
 
@@ -1514,13 +2414,18 @@ export class EngineService {
       for (const arr of Object.values(ctxRes.incoming as Record<string, unknown>)) {
         if (!Array.isArray(arr)) continue;
         for (const item of arr as Array<Record<string, any>>) {
-          const filePath = String(item?.filePath || '');
-          const name = String(item?.name || path.basename(filePath) || '');
+          const rawFp = String(item?.filePath || '');
+          const filePath = alias && rawFp ? joinMemberRelPath(alias, rawFp) : rawFp;
+          const name = String(item?.name || path.basename(rawFp) || '');
           if (!filePath || filePath === target.handler) continue;
           const key = `${filePath}:${name}`;
           if (!callerMap.has(key)) {
             callerMap.set(key, {
-              uid: item?.uid ? String(item.uid) : undefined,
+              uid: item?.uid
+                ? alias
+                  ? buildMemberScopedId(alias, String(item.uid))
+                  : String(item.uid)
+                : undefined,
               name,
               filePath,
             });
@@ -1530,9 +2435,10 @@ export class EngineService {
     }
 
     for (const c of textCallers) {
-      const key = `${c.filePath}:${c.name}`;
+      const filePath = alias ? joinMemberRelPath(alias, c.filePath) : c.filePath;
+      const key = `${filePath}:${c.name}`;
       if (!callerMap.has(key)) {
-        callerMap.set(key, { name: c.name, filePath: c.filePath, line: c.line });
+        callerMap.set(key, { name: c.name, filePath, line: c.line });
       }
     }
 
@@ -1585,7 +2491,11 @@ export class EngineService {
         layer: fnLayer,
         filePath: target.handler,
         startLine: target.line,
-        symbolUid: ctxRes?.symbol?.uid ? String(ctxRes.symbol.uid) : undefined,
+        symbolUid: ctxRes?.symbol?.uid
+          ? alias
+            ? buildMemberScopedId(alias, String(ctxRes.symbol.uid))
+            : String(ctxRes.symbol.uid)
+          : undefined,
       });
       edges.push({
         id: 'e-fe-req',
@@ -1627,7 +2537,7 @@ export class EngineService {
       });
     });
 
-    await attachNodePreviews(canonical, nodes);
+    await attachNodePreviews(canonical, nodes, groupMembers);
     const linkedBusinessFlows = await this.collectLinkedBusinessFlows(canonical, nodes);
 
     return {
@@ -1644,7 +2554,10 @@ export class EngineService {
     };
   }
 
-  /** 在图谱中按名称或文件路径搜索符号（Function / Method / Class / Interface / Route） */
+  /**
+   * 在图谱中按名称或文件路径搜索符号（Function / Method / Class / Interface / Route）：
+   * 组合模式下并发查询全部已索引成员并加上成员别名前缀。
+   */
   async searchSymbols(
     repoPath: string,
     query: string,
@@ -1653,66 +2566,261 @@ export class EngineService {
     const trimmed = query.trim();
     if (!trimmed) return [];
 
+    const groupCtx = await this.resolveGroupContext(repoPath);
+    if (groupCtx) {
+      const existing = groupCtx.members.filter((m) => m.exists);
+      const perMember = await Promise.all(
+        existing.map(async (member) => {
+          const hasIdx = await fs
+            .stat(path.join(member.realPath, '.gitnexus'))
+            .then((s) => s.isDirectory())
+            .catch(() => false);
+          if (!hasIdx) return [];
+          const hits = await this.searchSymbols(member.realPath, trimmed, includeTests).catch(() => []);
+          return hits.map((hit) => ({
+            ...hit,
+            uid: buildMemberScopedId(member.alias, hit.uid),
+            filePath: hit.filePath ? joinMemberRelPath(member.alias, hit.filePath) : member.alias,
+          }));
+        }),
+      );
+      const qLower = trimmed.toLowerCase();
+      const scoreHit = (hit: SymbolHit): number => {
+        const nameLower = hit.name.toLowerCase();
+        if (nameLower === qLower) return 0;
+        if (nameLower.startsWith(qLower)) return 1;
+        if (nameLower.includes(qLower)) return 2;
+        return 3;
+      };
+      return perMember
+        .flat()
+        .sort((a, b) => {
+          const vendorDiff = Number(Boolean(a.isVendor)) - Number(Boolean(b.isVendor));
+          if (vendorDiff !== 0) return vendorDiff;
+          return scoreHit(a) - scoreHit(b);
+        })
+        .slice(0, 60);
+    }
+
     const { gn, backend } = await this.getBackend();
     const canonical = gn.repoManager.canonicalizePath(repoPath);
 
-    const rows = await backend.executeCypher(
-      canonical,
-      `
-        MATCH (n)
-        WHERE (n.id STARTS WITH 'Function:' OR n.id STARTS WITH 'Method:' OR n.id STARTS WITH 'Class:' OR n.id STARTS WITH 'Interface:' OR n.id STARTS WITH 'Route:')
-          AND (n.name CONTAINS $q OR n.filePath CONTAINS $q)
-        RETURN n.id AS uid, n.name AS name, labels(n)[0] AS kind, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
-        LIMIT 80
-      `,
-      { q: trimmed },
+    // Function / Method / Class / Interface 均具备 startLine / endLine 字段；Route 表不含行号需单独查询
+    const codeLabels = ['Function', 'Method', 'Class', 'Interface'] as const;
+    const labelQueries = codeLabels.map((label) =>
+      backend
+        .executeCypher(
+          canonical,
+          `
+            MATCH (n:${label})
+            WHERE n.name CONTAINS $q OR n.filePath CONTAINS $q
+            RETURN n.id AS uid, n.name AS name, '${label}' AS kind, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+            LIMIT 30
+          `,
+          { q: trimmed },
+        )
+        .catch(() => []),
     );
+    const routeQuery = backend
+      .executeCypher(
+        canonical,
+        `
+          MATCH (n:Route)
+          WHERE n.name CONTAINS $q OR n.filePath CONTAINS $q
+          RETURN n.id AS uid, n.name AS name, 'Route' AS kind, n.filePath AS filePath
+          LIMIT 30
+        `,
+        { q: trimmed },
+      )
+      .catch(() => []);
 
-    if (!Array.isArray(rows)) {
-      if (rows && typeof rows === 'object' && 'error' in rows) {
-        throw new Error(String((rows as { error: unknown }).error));
-      }
-      return [];
-    }
-
+    const tableResults = await Promise.all([...labelQueries, routeQuery]);
+    const qLower = trimmed.toLowerCase();
+    const seenUid = new Set<string>();
     const hits: SymbolHit[] = [];
-    for (const row of rows) {
-      const uid = String(pickField(row, 'uid', 0) || '');
-      const filePath = String(pickField(row, 'filePath', 3) || '');
-      const rawKind = String(pickField(row, 'kind', 2) || '');
-      const kind = rawKind || (uid.includes(':') ? uid.split(':')[0] : 'Symbol');
-      const testFlag = isTestFile(filePath);
-      const vendorFlag = isVendorOrAssetPath(filePath);
-      if (!includeTests && testFlag) continue;
-      hits.push({
-        uid,
-        name: String(pickField(row, 'name', 1) || ''),
-        kind,
-        filePath,
-        startLine: Number(pickField(row, 'startLine', 4) || 0) || undefined,
-        endLine: Number(pickField(row, 'endLine', 5) || 0) || undefined,
-        isTestFile: testFlag,
-        isVendor: vendorFlag,
-      });
+
+    for (let idx = 0; idx < tableResults.length; idx += 1) {
+      const rows = tableResults[idx];
+      if (!Array.isArray(rows)) continue;
+      const isRouteTable = idx === codeLabels.length;
+      for (const row of rows) {
+        const uid = String(pickField(row, 'uid', 0) || '');
+        if (!uid || seenUid.has(uid)) continue;
+        seenUid.add(uid);
+
+        const name = String(pickField(row, 'name', 1) || '');
+        const filePath = String(pickField(row, 'filePath', 3) || '');
+        const rawKind = String(pickField(row, 'kind', 2) || '');
+        const kind = rawKind || (uid.includes(':') ? uid.split(':')[0] : 'Symbol');
+        const testFlag = isTestFile(filePath);
+        const vendorFlag = isVendorOrAssetPath(filePath);
+        if (!includeTests && testFlag) continue;
+
+        hits.push({
+          uid,
+          name,
+          kind,
+          filePath,
+          ...(isRouteTable
+            ? {}
+            : {
+                startLine: Number(pickField(row, 'startLine', 4) || 0) || undefined,
+                endLine: Number(pickField(row, 'endLine', 5) || 0) || undefined,
+              }),
+          isTestFile: testFlag,
+          isVendor: vendorFlag,
+        });
+      }
     }
+
+    // 排序优先级：非第三方文件 > 精确或名称前缀命中 > 名称包含命中 > 仅路径包含命中
+    const scoreHit = (hit: SymbolHit): number => {
+      const nameLower = hit.name.toLowerCase();
+      if (nameLower === qLower) return 0;
+      if (nameLower.startsWith(qLower)) return 1;
+      if (nameLower.includes(qLower)) return 2;
+      return 3;
+    };
+
     return hits
-      .sort((a, b) => Number(Boolean(a.isVendor)) - Number(Boolean(b.isVendor)))
+      .sort((a, b) => {
+        const vendorDiff = Number(Boolean(a.isVendor)) - Number(Boolean(b.isVendor));
+        if (vendorDiff !== 0) return vendorDiff;
+        return scoreHit(a) - scoreHit(b);
+      })
       .slice(0, 40);
   }
 
   /**
-   * 以某个符号为中心生成「上游 Callers -> 中心符号 -> 下游 Callees」局部调用图，
-   * 并附带上游影响面（Impact）风险评估与关联执行流清单。
+   * 按相对路径精确查询单个源码文件内的所有已索引符号（函数/方法/类/接口/路由），
+   * 供「项目文件」完整目录树展开具体文件时直接罗列可点击入口。
+   */
+  async getFileSymbols(
+    repoPath: string,
+    filePath: string,
+    includeTests = true,
+  ): Promise<SymbolHit[]> {
+    const groupCtx = await this.resolveGroupContext(repoPath);
+    if (groupCtx) {
+      const { member, innerRelPath } = splitGroupRelPath(groupCtx.members, filePath);
+      if (!innerRelPath) return [];
+      const hasIdx = await fs
+        .stat(path.join(member.realPath, '.gitnexus'))
+        .then((s) => s.isDirectory())
+        .catch(() => false);
+      if (!hasIdx) return [];
+      const hits = await this.getFileSymbols(member.realPath, innerRelPath, includeTests);
+      return hits.map((h) => ({
+        ...h,
+        uid: buildMemberScopedId(member.alias, h.uid),
+        filePath: h.filePath ? joinMemberRelPath(member.alias, h.filePath) : filePath,
+      }));
+    }
+
+    // 同时构造 POSIX 斜杠路径与 Windows 反斜杠路径，兼容跨平台索引记录
+    const posixPath = filePath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!posixPath) return [];
+    const winPath = posixPath.replace(/\//g, '\\');
+
+    const { gn, backend } = await this.getBackend();
+    const canonical = gn.repoManager.canonicalizePath(repoPath);
+
+    // 分别按明确标签表并发查询，避免无标签全表扫描拖慢大项目响应
+    const codeLabels = ['Function', 'Method', 'Class', 'Interface'] as const;
+    const labelQueries = codeLabels.map((label) =>
+      backend
+        .executeCypher(
+          canonical,
+          `
+            MATCH (n:${label})
+            WHERE n.filePath = $posixPath OR n.filePath = $winPath
+            RETURN n.id AS uid, n.name AS name, '${label}' AS kind, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+            ORDER BY n.startLine ASC
+            LIMIT 300
+          `,
+          { posixPath, winPath },
+        )
+        .catch(() => []),
+    );
+    const routeQuery = backend
+      .executeCypher(
+        canonical,
+        `
+          MATCH (n:Route)
+          WHERE n.filePath = $posixPath OR n.filePath = $winPath
+          RETURN n.id AS uid, n.name AS name, 'Route' AS kind, n.filePath AS filePath
+          LIMIT 200
+        `,
+        { posixPath, winPath },
+      )
+      .catch(() => []);
+
+    const tableResults = await Promise.all([...labelQueries, routeQuery]);
+    const seenUid = new Set<string>();
+    const hits: SymbolHit[] = [];
+
+    for (let idx = 0; idx < tableResults.length; idx += 1) {
+      const rows = tableResults[idx];
+      if (!Array.isArray(rows)) continue;
+      const isRouteTable = idx === codeLabels.length;
+      for (const row of rows) {
+        const uid = String(pickField(row, 'uid', 0) || '');
+        if (!uid || seenUid.has(uid)) continue;
+        seenUid.add(uid);
+
+        const name = String(pickField(row, 'name', 1) || '');
+        const fp = String(pickField(row, 'filePath', 3) || posixPath);
+        const rawKind = String(pickField(row, 'kind', 2) || '');
+        const kind = rawKind || (uid.includes(':') ? uid.split(':')[0] : 'Symbol');
+        const testFlag = isTestFile(fp);
+        if (!includeTests && testFlag) continue;
+
+        hits.push({
+          uid,
+          name,
+          kind,
+          filePath: fp,
+          ...(isRouteTable
+            ? {}
+            : {
+                startLine: Number(pickField(row, 'startLine', 4) || 0) || undefined,
+                endLine: Number(pickField(row, 'endLine', 5) || 0) || undefined,
+              }),
+          isTestFile: testFlag,
+          isVendor: isVendorOrAssetPath(fp),
+        });
+      }
+    }
+
+    // 按源码行号从上到下排列，方便对照文件内容逐个点击查看调用链
+    return hits.sort((a, b) => {
+      const lineA = a.startLine ?? Number.MAX_SAFE_INTEGER;
+      const lineB = b.startLine ?? Number.MAX_SAFE_INTEGER;
+      if (lineA !== lineB) return lineA - lineB;
+      return a.name.localeCompare(b.name);
+    });
+  }
+
+  /**
+   * 生成符号调用图：
+   * - `trace`（默认）：基于图谱真实 CALLS 边按需向下实时追踪多步执行流（摆脱 Top-200 抽样限制），并附带直接上游调用方；
+   * - `neighborhood`：仅展示中心符号的 1 跳直接上游 Callers 与下游 Callees（局部影响面）。
+   * 两种模式均附带上游影响面（Impact）风险评估与反向关联的业务动作清单。
    */
   async getSymbolGraph(
     repoPath: string,
     target: { uid?: string; name?: string; filePath?: string },
-    options?: { includeTests?: boolean; maxDepth?: number },
+    options?: { includeTests?: boolean; maxDepth?: number; viewMode?: SymbolGraphViewMode },
   ): Promise<GraphPayload> {
+    const groupCtx = await this.resolveGroupContext(repoPath);
+    if (groupCtx) {
+      return this.getGroupSymbolGraph(groupCtx.groupRef, groupCtx.members, target, options);
+    }
+
     const { gn, backend } = await this.getBackend();
     const canonical = gn.repoManager.canonicalizePath(repoPath);
     const includeTests = options?.includeTests ?? false;
-    const maxDepth = Math.max(1, Math.min(4, options?.maxDepth ?? 2));
+    const viewMode: SymbolGraphViewMode = options?.viewMode ?? 'trace';
 
     const ctx = await backend.callTool('context', {
       repo: canonical,
@@ -1734,6 +2842,7 @@ export class EngineService {
         nodes: [],
         edges: [],
         summary: {
+          viewMode,
           ambiguousCandidates: ctx.candidates.map((c: any) => ({
             uid: String(c.uid || ''),
             name: String(c.name || ''),
@@ -1751,29 +2860,17 @@ export class EngineService {
       throw new Error(`未查询到符号上下文：${target.name || target.uid}`);
     }
 
+    const impactDepth = Math.max(1, Math.min(4, options?.maxDepth ?? 2));
     const impactRes = await backend
       .callTool('impact', {
         repo: canonical,
         target: sym.name,
         target_uid: sym.uid,
         direction: 'upstream',
-        maxDepth,
+        maxDepth: impactDepth,
         includeTests,
       })
       .catch(() => null);
-
-    const nodes: GraphNodeData[] = [];
-    const edges: GraphEdgeData[] = [];
-    const seenNode = new Set<string>();
-
-    const centerId = String(sym.uid);
-    seenNode.add(centerId);
-
-    const pushNode = (node: GraphNodeData) => {
-      if (seenNode.has(node.id)) return;
-      seenNode.add(node.id);
-      nodes.push(node);
-    };
 
     // 解析 context.incoming / outgoing（可能是按关系分类的对象，也可能是数组）
     const flattenRefs = (bag: unknown): Array<{ relType: string; item: any }> => {
@@ -1793,23 +2890,532 @@ export class EngineService {
       return list;
     };
 
-    const incoming = flattenRefs(ctx.incoming).filter(
+    const incomingRefs = flattenRefs(ctx.incoming);
+    const outgoingRefs = flattenRefs(ctx.outgoing);
+
+    let nodes: GraphNodeData[] = [];
+    let edges: GraphEdgeData[] = [];
+    let subtitle = '';
+    let traceTruncated = false;
+
+    if (viewMode === 'trace') {
+      const built = await this.buildSymbolTraceGraph(
+        backend,
+        canonical,
+        sym,
+        incomingRefs,
+        outgoingRefs,
+        includeTests,
+        options?.maxDepth,
+      );
+      nodes = built.nodes;
+      edges = built.edges;
+      subtitle = built.subtitle;
+      traceTruncated = built.traceTruncated;
+    } else {
+      const built = this.buildSymbolNeighborhoodGraph(
+        sym,
+        incomingRefs,
+        outgoingRefs,
+        includeTests,
+      );
+      nodes = built.nodes;
+      edges = built.edges;
+      subtitle = `${sym.kind || 'Symbol'} · 上下游影响（1跳）· ${sym.filePath || ''}${sym.startLine ? `:${sym.startLine}` : ''}`;
+    }
+
+    const linkedFlows: string[] = Array.isArray(ctx.processes)
+      ? ctx.processes.map((p: any) => String(p.name || p.id)).filter(Boolean)
+      : [];
+
+    await attachNodePreviews(canonical, nodes);
+    const linkedBusinessFlows = await this.flowStore
+      .findFlowsByCodeRef(canonical, {
+        symbolUid: String(sym.uid || ''),
+        symbolName: String(sym.name || ''),
+        filePath: sym.filePath ? String(sym.filePath) : undefined,
+      })
+      .catch(() => []);
+
+    return {
+      title: String(sym.name),
+      subtitle,
+      sourceKind: 'symbol',
+      sourceRef: String(sym.uid || sym.name),
+      nodes,
+      edges,
+      summary: {
+        viewMode,
+        ...(viewMode === 'trace' && traceTruncated ? { traceTruncated: true } : {}),
+        risk: impactRes?.risk ? String(impactRes.risk) : undefined,
+        impactedCount:
+          typeof impactRes?.impactedCount === 'number' ? impactRes.impactedCount : undefined,
+        linkedFlows,
+        ...(linkedBusinessFlows.length > 0 ? { linkedBusinessFlows } : {}),
+      },
+    };
+  }
+
+  /** 在组合项目内定位符号所属成员并返回封装后的调用图（支持消歧与跨仓同名合并） */
+  private async getGroupSymbolGraph(
+    groupRef: string,
+    members: ResolvedGroupMember[],
+    target: { uid?: string; name?: string; filePath?: string },
+    options?: { includeTests?: boolean; maxDepth?: number; viewMode?: SymbolGraphViewMode },
+  ): Promise<GraphPayload> {
+    // 1. 若 UID 携带 wsg:<alias>:: 前缀，直接定位到对应成员
+    const parsedUid = parseMemberScopedId(target.uid);
+    if (parsedUid) {
+      const member = members.find((m) => m.alias === parsedUid.alias && m.exists);
+      if (!member) throw new Error(`未找到符号所属成员文件夹：${parsedUid.alias}`);
+      let innerFile = target.filePath;
+      if (innerFile) {
+        try {
+          innerFile = splitGroupRelPath(members, innerFile).innerRelPath;
+        } catch {
+          // 若传入的是成员内路径则保持原值
+        }
+      }
+      const graph = await this.getSymbolGraph(
+        member.realPath,
+        { uid: parsedUid.rawId, name: target.name, filePath: innerFile },
+        options,
+      );
+      return this.scopeGraphForMember(groupRef, members, member.alias, graph);
+    }
+
+    // 2. 若 filePath 带 <alias>/ 前缀，直接路由到该成员
+    if (target.filePath) {
+      try {
+        const split = splitGroupRelPath(members, target.filePath);
+        if (split.innerRelPath) {
+          const graph = await this.getSymbolGraph(
+            split.member.realPath,
+            { uid: target.uid, name: target.name, filePath: split.innerRelPath },
+            options,
+          );
+          return this.scopeGraphForMember(groupRef, members, split.member.alias, graph);
+        }
+      } catch {
+        // 文件路径不含有效成员前缀时回退全组搜索
+      }
+    }
+
+    // 3. 仅传符号名时：并发在所有已索引成员中查找候选符号并做跨仓消歧
+    const rawTarget = (target.name || target.uid || '').trim();
+    if (!rawTarget) {
+      throw new Error('缺少符号名称或 UID');
+    }
+
+    const hits = await this.searchSymbols(groupRef, rawTarget, options?.includeTests ?? true);
+    const exactHits = hits.filter((h) => h.name === rawTarget);
+    const candidates = exactHits.length > 0 ? exactHits : hits;
+
+    if (candidates.length === 0) {
+      throw new Error(`未在组合项目中查询到符号：${rawTarget}`);
+    }
+    if (candidates.length === 1) {
+      return this.getGroupSymbolGraph(
+        groupRef,
+        members,
+        { uid: candidates[0].uid, name: candidates[0].name, filePath: candidates[0].filePath },
+        options,
+      );
+    }
+
+    return {
+      title: rawTarget,
+      subtitle: `组合项目中共发现 ${candidates.length} 个候选符号，请选择具体定义`,
+      sourceKind: 'symbol',
+      sourceRef: rawTarget,
+      nodes: [],
+      edges: [],
+      summary: {
+        viewMode: options?.viewMode ?? 'trace',
+        ambiguousCandidates: candidates,
+      },
+    };
+  }
+
+  /**
+   * 按需向下实时追踪多步执行流：
+   * 从中心符号出发沿高置信度 CALLS 边分层 BFS，同时保留最多 6 个直接上游调用方。
+   */
+  private async buildSymbolTraceGraph(
+    backend: GitNexusBackend,
+    canonical: string,
+    sym: any,
+    incomingRefs: Array<{ relType: string; item: any }>,
+    outgoingRefs: Array<{ relType: string; item: any }>,
+    includeTests: boolean,
+    requestedDepth?: number,
+  ): Promise<{
+    nodes: GraphNodeData[];
+    edges: GraphEdgeData[];
+    subtitle: string;
+    traceTruncated: boolean;
+  }> {
+    /** 向下追踪最大层数（默认 5 层，支持 1~8 层） */
+    const traceDepth = Math.max(1, Math.min(8, requestedDepth ?? 5));
+    /** 向下追踪保留的最大节点总数，防止高扇出函数撑爆画布 */
+    const MAX_DOWNSTREAM_NODES = 36;
+    /** 单个节点每层最多展开的下游分支数 */
+    const PER_NODE_OUT_CAP = 6;
+    /** 中心节点上方最多保留的直接上游调用方数量 */
+    const MAX_UPSTREAM_CALLERS = 6;
+    /** 过滤低置信度模糊边，与引擎过程检测阈值保持一致 */
+    const MIN_TRACE_CONFIDENCE = 0.5;
+    /** 追踪过程跳过文件/目录/社区等非代码调用节点 */
+    const IGNORED_TRACE_KINDS = new Set(['File', 'Folder', 'Community', 'Process', 'BasicBlock']);
+    /** 上游直接调用方采纳的关系类型 */
+    const UPSTREAM_REL_TYPES = new Set(['CALLS', 'HANDLES_ROUTE', 'FETCHES']);
+    /** 深度 1 Cypher 无 CALLS 边时允许的 context.outgoing 回退关系类型 */
+    const FALLBACK_OUT_REL_TYPES = new Set([
+      'CALLS',
+      'FETCHES',
+      'QUERIES',
+      'HANDLES_ROUTE',
+      'HAS_METHOD',
+    ]);
+
+    const centerId = String(sym.uid);
+    const nodeMap = new Map<string, GraphNodeData>();
+    const edges: GraphEdgeData[] = [];
+    const seenEdge = new Set<string>();
+
+    // 1. 提取直接上游调用方（最多 6 个）；context 返回的分类键为小写，统一转大写比对
+    const upstreamItems: Array<{
+      uid: string;
+      relType: string;
+      item: any;
+      filePath: string;
+      kind: string;
+    }> = [];
+    const seenUpstream = new Set<string>([centerId]);
+    for (let idx = 0; idx < incomingRefs.length; idx += 1) {
+      const normalizedRel = incomingRefs[idx].relType.toUpperCase();
+      const { item } = incomingRefs[idx];
+      if (!UPSTREAM_REL_TYPES.has(normalizedRel)) continue;
+      const uid = String(item?.uid || item?.id || `in:${idx}:${item?.name}`);
+      if (!uid || seenUpstream.has(uid)) continue;
+      const rawKind = String(item?.kind || '');
+      const kind = rawKind || (uid.includes(':') ? uid.split(':')[0] : 'Caller');
+      if (IGNORED_TRACE_KINDS.has(kind)) continue;
+      const filePath = item?.filePath ? String(item.filePath) : '';
+      if (!includeTests && isTestFile(filePath)) continue;
+      seenUpstream.add(uid);
+      upstreamItems.push({ uid, relType: normalizedRel, item, filePath, kind });
+      if (upstreamItems.length >= MAX_UPSTREAM_CALLERS) break;
+    }
+
+    const baseLayer = upstreamItems.length > 0 ? 1 : 0;
+
+    upstreamItems.forEach(({ uid, relType, item, filePath, kind }, idx) => {
+      nodeMap.set(uid, {
+        id: uid,
+        label: String(item?.name || uid),
+        sublabel: filePath ? path.basename(filePath) : undefined,
+        kind,
+        role: 'caller',
+        layer: 0,
+        filePath: filePath || undefined,
+        startLine: Number(item?.startLine || item?.line || 0) || undefined,
+        symbolUid: item?.uid ? String(item.uid) : undefined,
+        isTestFile: isTestFile(filePath),
+      });
+      seenEdge.add(`${uid}->${centerId}`);
+      edges.push({
+        id: `e-in-${idx}`,
+        from: uid,
+        to: centerId,
+        label: relType,
+        kind: relType === 'CALLS' ? 'call' : 'normal',
+      });
+    });
+
+    // 2. 插入中心符号节点
+    nodeMap.set(centerId, {
+      id: centerId,
+      label: String(sym.name),
+      sublabel: sym.filePath ? path.basename(String(sym.filePath)) : undefined,
+      kind: String(sym.kind || 'Symbol'),
+      role: 'center',
+      layer: baseLayer,
+      filePath: sym.filePath ? String(sym.filePath) : undefined,
+      startLine: Number(sym.startLine || 0) || undefined,
+      endLine: Number(sym.endLine || 0) || undefined,
+      symbolUid: centerId,
+      isTestFile: isTestFile(String(sym.filePath || '')),
+    });
+
+    // 3. 按层向下 BFS 追踪真实 CALLS 边
+    interface TraceCandidate {
+      sourceId: string;
+      id: string;
+      name: string;
+      kind: string;
+      filePath: string;
+      startLine?: number;
+      edgeType: string;
+      confidence?: number;
+      isVendor: boolean;
+      isTest: boolean;
+      hasRealUid: boolean;
+    }
+
+    let frontier: string[] = [centerId];
+    let downstreamCount = 0;
+    let traceTruncated = false;
+
+    for (let depth = 1; depth <= traceDepth && frontier.length > 0; depth += 1) {
+      // 类/接口首层允许沿 HAS_METHOD 展开方法，其余层只沿 CALLS 追踪执行流
+      const edgeTypeLiteral =
+        depth === 1 && (sym.kind === 'Class' || sym.kind === 'Interface')
+          ? "['CALLS', 'HAS_METHOD']"
+          : "['CALLS']";
+      // executeCypher 仅允许标量参数，按当前层前沿节点拆分为 $f0, $f1, ... 传参
+      const frontierParams: Record<string, string> = {};
+      const frontierPlaceholders = frontier.map((fid, idx) => {
+        const key = `f${idx}`;
+        frontierParams[key] = fid;
+        return `$${key}`;
+      });
+
+      const rows = await backend
+        .executeCypher(
+          canonical,
+          `
+            MATCH (n)-[r:CodeRelation]->(m)
+            WHERE n.id IN [${frontierPlaceholders.join(', ')}] AND r.type IN ${edgeTypeLiteral}
+            RETURN n.id AS sourceId, m.id AS id, m.name AS name, labels(m)[0] AS kind,
+                   m.filePath AS filePath, m.startLine AS startLine,
+                   r.type AS edgeType, r.confidence AS confidence, r.reason AS reason
+            ORDER BY r.confidence DESC, sourceId, m.startLine, id
+            LIMIT 240
+          `,
+          frontierParams,
+        )
+        .catch(() => []);
+
+      if (Array.isArray(rows) && rows.length >= 240) {
+        traceTruncated = true;
+      }
+
+      const groupedBySource = new Map<string, TraceCandidate[]>();
+      const seenPair = new Set<string>();
+
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          const sourceId = String(pickField(row, 'sourceId', 0) || '');
+          const id = String(pickField(row, 'id', 1) || '');
+          const name = String(pickField(row, 'name', 2) || '');
+          const rawKind = String(pickField(row, 'kind', 3) || '');
+          // LadybugDB 多态查询中 labels(m)[0] 可能返回空串，按 UID 前缀兜底还原节点类型
+          const kind = rawKind || (id.includes(':') ? id.split(':')[0] : 'Symbol');
+          const filePath = String(pickField(row, 'filePath', 4) || '');
+          const rawLine = Number(pickField(row, 'startLine', 5) || 0);
+          const startLine = Number.isFinite(rawLine) && rawLine > 0 ? rawLine : undefined;
+          const edgeType = String(pickField(row, 'edgeType', 6) || 'CALLS').toUpperCase();
+          const rawConf = pickField(row, 'confidence', 7);
+          const confidence =
+            typeof rawConf === 'number' && Number.isFinite(rawConf) && rawConf > 0
+              ? rawConf
+              : undefined;
+          const reason = String(pickField(row, 'reason', 8) || '');
+
+          if (!sourceId || !id || sourceId === id) continue;
+          if (IGNORED_TRACE_KINDS.has(kind)) continue;
+          const isTest = isTestFile(filePath);
+          if (!includeTests && isTest) continue;
+          // 排除仅靠全局同名猜出来的启发式边，保证执行流真实可信
+          if (reason === 'global-name-fallback') continue;
+          if (confidence !== undefined && confidence < MIN_TRACE_CONFIDENCE) continue;
+
+          const pairKey = `${sourceId}->${id}`;
+          if (seenPair.has(pairKey)) continue;
+          seenPair.add(pairKey);
+
+          const bucket = groupedBySource.get(sourceId) ?? [];
+          bucket.push({
+            sourceId,
+            id,
+            name: name || id,
+            kind,
+            filePath,
+            startLine,
+            edgeType,
+            confidence,
+            isVendor: isVendorOrAssetPath(filePath),
+            isTest,
+            hasRealUid: true,
+          });
+          groupedBySource.set(sourceId, bucket);
+        }
+      }
+
+      // 深度 1 若无直接 CALLS 边（如 Route/API 入口），回退读取 context.outgoing 兜底
+      if (depth === 1 && groupedBySource.size === 0 && outgoingRefs.length > 0) {
+        const fallbackBucket: TraceCandidate[] = [];
+        for (let idx = 0; idx < outgoingRefs.length; idx += 1) {
+          const normalizedRel = outgoingRefs[idx].relType.toUpperCase();
+          const { item } = outgoingRefs[idx];
+          if (!FALLBACK_OUT_REL_TYPES.has(normalizedRel)) continue;
+          const realUid = item?.uid || item?.id ? String(item?.uid || item?.id) : '';
+          const id = realUid || `out:${idx}:${item?.name}`;
+          if (!id || id === centerId) continue;
+          const rawKind = String(item?.kind || '');
+          const kind = rawKind || (realUid.includes(':') ? realUid.split(':')[0] : 'Callee');
+          if (IGNORED_TRACE_KINDS.has(kind)) continue;
+          const filePath = item?.filePath ? String(item.filePath) : '';
+          const isTest = isTestFile(filePath);
+          if (!includeTests && isTest) continue;
+          const pairKey = `${centerId}->${id}`;
+          if (seenPair.has(pairKey)) continue;
+          seenPair.add(pairKey);
+          fallbackBucket.push({
+            sourceId: centerId,
+            id,
+            name: String(item?.name || id),
+            kind,
+            filePath,
+            startLine: Number(item?.startLine || item?.line || 0) || undefined,
+            edgeType: normalizedRel,
+            isVendor: isVendorOrAssetPath(filePath),
+            isTest,
+            hasRealUid: Boolean(realUid),
+          });
+        }
+        if (fallbackBucket.length > 0) {
+          groupedBySource.set(centerId, fallbackBucket);
+        }
+      }
+
+      const nextFrontier: string[] = [];
+      for (const sourceId of frontier) {
+        const candidates = groupedBySource.get(sourceId);
+        if (!candidates || candidates.length === 0) continue;
+
+        candidates.sort((a, b) => {
+          const vendorDiff = Number(a.isVendor) - Number(b.isVendor);
+          if (vendorDiff !== 0) return vendorDiff;
+          const confDiff = (b.confidence ?? 0) - (a.confidence ?? 0);
+          if (confDiff !== 0) return confDiff;
+          const lineDiff =
+            (a.startLine ?? Number.MAX_SAFE_INTEGER) - (b.startLine ?? Number.MAX_SAFE_INTEGER);
+          if (lineDiff !== 0) return lineDiff;
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        });
+
+        if (candidates.length > PER_NODE_OUT_CAP) {
+          traceTruncated = true;
+        }
+        const kept = candidates.slice(0, PER_NODE_OUT_CAP);
+
+        for (const item of kept) {
+          if (!nodeMap.has(item.id)) {
+            if (downstreamCount >= MAX_DOWNSTREAM_NODES) {
+              traceTruncated = true;
+              continue;
+            }
+            nodeMap.set(item.id, {
+              id: item.id,
+              label: item.name,
+              sublabel: item.filePath ? path.basename(item.filePath) : undefined,
+              kind: item.kind,
+              role: 'step',
+              layer: baseLayer + depth,
+              filePath: item.filePath || undefined,
+              startLine: item.startLine,
+              symbolUid: item.hasRealUid ? item.id : undefined,
+              isTestFile: item.isTest,
+            });
+            downstreamCount += 1;
+            if (item.hasRealUid) {
+              nextFrontier.push(item.id);
+            }
+          }
+
+          const edgeKey = `${sourceId}->${item.id}`;
+          if (!seenEdge.has(edgeKey)) {
+            seenEdge.add(edgeKey);
+            edges.push({
+              id: `e-trace-${edges.length}`,
+              from: sourceId,
+              to: item.id,
+              label: item.edgeType,
+              kind: item.edgeType === 'CALLS' ? 'call' : 'normal',
+              ...(item.confidence !== undefined ? { confidence: item.confidence } : {}),
+            });
+          }
+        }
+      }
+
+      if (nextFrontier.length === 0) break;
+      if (depth === traceDepth) {
+        traceTruncated = true;
+      }
+      frontier = nextFrontier;
+    }
+
+    // 4. 标记下游终点节点（位于中心符号下游且无后续出边），并按层分配展示序号
+    const hasOutEdge = new Set(edges.map((e) => e.from));
+    for (const node of nodeMap.values()) {
+      if (node.layer > baseLayer && !hasOutEdge.has(node.id)) {
+        node.role = 'terminal';
+      }
+    }
+
+    const nodes = Array.from(nodeMap.values()).sort((a, b) => a.layer - b.layer);
+    nodes.forEach((n, idx) => {
+      n.stepIndex = idx + 1;
+    });
+
+    const maxDownstreamDepth = Math.max(0, ...nodes.map((n) => n.layer)) - baseLayer;
+    const locSuffix = `${sym.filePath || ''}${sym.startLine ? `:${sym.startLine}` : ''}`;
+    const subtitle =
+      maxDownstreamDepth > 0
+        ? `${sym.kind || 'Symbol'} · 实时执行流（向下 ${maxDownstreamDepth} 层 · ${nodes.length} 个节点${traceTruncated ? ' · 已按上限收敛' : ''}）· ${locSuffix}`
+        : `${sym.kind || 'Symbol'} · 终点函数（无下游调用${upstreamItems.length > 0 ? ` · ${upstreamItems.length} 个上游调用方` : ''}）· ${locSuffix}`;
+
+    return { nodes, edges, subtitle, traceTruncated };
+  }
+
+  /** 构建 1 跳局部上下游影响面图（直接 Callers -> 中心符号 -> 直接 Callees） */
+  private buildSymbolNeighborhoodGraph(
+    sym: any,
+    incomingRefs: Array<{ relType: string; item: any }>,
+    outgoingRefs: Array<{ relType: string; item: any }>,
+    includeTests: boolean,
+  ): { nodes: GraphNodeData[]; edges: GraphEdgeData[] } {
+    const incoming = incomingRefs.filter(
       ({ item }) => includeTests || !isTestFile(String(item?.filePath || '')),
     );
-    const outgoing = flattenRefs(ctx.outgoing).filter(
+    const outgoing = outgoingRefs.filter(
       ({ item }) => includeTests || !isTestFile(String(item?.filePath || '')),
     );
 
-    const hasIncoming = incoming.length > 0;
-    const centerLayer = hasIncoming ? 1 : 0;
+    const nodes: GraphNodeData[] = [];
+    const edges: GraphEdgeData[] = [];
+    const seenNode = new Set<string>();
+    const centerId = String(sym.uid);
+    seenNode.add(centerId);
+
+    const pushNode = (node: GraphNodeData) => {
+      if (seenNode.has(node.id)) return;
+      seenNode.add(node.id);
+      nodes.push(node);
+    };
+
+    const centerLayer = incoming.length > 0 ? 1 : 0;
 
     incoming.slice(0, 14).forEach(({ relType, item }, idx) => {
       const uid = String(item?.uid || item?.id || `in:${idx}:${item?.name}`);
+      const upperRel = relType.toUpperCase();
       pushNode({
         id: uid,
         label: String(item?.name || uid),
         sublabel: item?.filePath ? path.basename(String(item.filePath)) : undefined,
-        kind: String(item?.kind || 'Caller'),
+        kind: String(item?.kind || (uid.includes(':') ? uid.split(':')[0] : 'Caller')),
         role: 'caller',
         layer: 0,
         filePath: item?.filePath ? String(item.filePath) : undefined,
@@ -1820,8 +3426,8 @@ export class EngineService {
         id: `e-in-${idx}`,
         from: uid,
         to: centerId,
-        label: relType,
-        kind: relType === 'CALLS' ? 'call' : 'normal',
+        label: upperRel,
+        kind: upperRel === 'CALLS' ? 'call' : 'normal',
       });
     });
 
@@ -1841,11 +3447,12 @@ export class EngineService {
 
     outgoing.slice(0, 14).forEach(({ relType, item }, idx) => {
       const uid = String(item?.uid || item?.id || `out:${idx}:${item?.name}`);
+      const upperRel = relType.toUpperCase();
       pushNode({
         id: uid,
         label: String(item?.name || uid),
         sublabel: item?.filePath ? path.basename(String(item.filePath)) : undefined,
-        kind: String(item?.kind || 'Callee'),
+        kind: String(item?.kind || (uid.includes(':') ? uid.split(':')[0] : 'Callee')),
         role: 'callee',
         layer: centerLayer + 1,
         filePath: item?.filePath ? String(item.filePath) : undefined,
@@ -1856,46 +3463,28 @@ export class EngineService {
         id: `e-out-${idx}`,
         from: centerId,
         to: uid,
-        label: relType,
-        kind: relType === 'CALLS' ? 'call' : 'normal',
+        label: upperRel,
+        kind: upperRel === 'CALLS' ? 'call' : 'normal',
       });
     });
 
-    const linkedFlows: string[] = Array.isArray(ctx.processes)
-      ? ctx.processes.map((p: any) => String(p.name || p.id)).filter(Boolean)
-      : [];
-
-    await attachNodePreviews(canonical, nodes);
-    const linkedBusinessFlows = await this.flowStore
-      .findFlowsByCodeRef(canonical, {
-        symbolUid: String(sym.uid || ''),
-        symbolName: String(sym.name || ''),
-        filePath: sym.filePath ? String(sym.filePath) : undefined,
-      })
-      .catch(() => []);
-
-    return {
-      title: String(sym.name),
-      subtitle: `${sym.kind || 'Symbol'} · ${sym.filePath || ''}${sym.startLine ? `:${sym.startLine}` : ''}`,
-      sourceKind: 'symbol',
-      sourceRef: String(sym.uid || sym.name),
-      nodes,
-      edges,
-      summary: {
-        risk: impactRes?.risk ? String(impactRes.risk) : undefined,
-        impactedCount:
-          typeof impactRes?.impactedCount === 'number' ? impactRes.impactedCount : undefined,
-        linkedFlows,
-        ...(linkedBusinessFlows.length > 0 ? { linkedBusinessFlows } : {}),
-      },
-    };
+    return { nodes, edges };
   }
 
   /**
-   * 采集整个项目的前后端全栈侦察快照（即使尚未运行 GitNexus 扫描也能返回模块、接口配对与后台暗线）：
+   * 采集整个项目或组合项目的前后端全栈侦察快照（即使尚未运行 GitNexus 扫描也能返回模块、接口配对与后台暗线）：
    * 专门供 AI 协助新接手研发快速回答“项目干嘛的、前后端怎么连的、有哪些定时/异步暗线”。
    */
   async getProjectOverviewSnapshot(repoPath: string): Promise<ProjectOverviewSnapshot> {
+    const groupCtx = await this.resolveGroupContext(repoPath);
+    if (groupCtx) {
+      return this.getGroupProjectOverviewSnapshot(
+        groupCtx.groupRef,
+        groupCtx.group,
+        groupCtx.members,
+      );
+    }
+
     const canonical = await this.canonicalizeRepoPath(repoPath);
     const hasIndex = await fs
       .stat(path.join(canonical, '.gitnexus'))
@@ -1947,6 +3536,101 @@ export class EngineService {
       indexed: hasIndex,
       ...(savedOverview ? { savedOverview } : {}),
       subprojects,
+      pairedRoutes,
+      frontendOnlyRoutes,
+      backendOnlyRoutes: pairedData.backendOnly.slice(0, 80),
+      backgroundEntries: pairedData.backgroundEntries.slice(0, 80),
+      existingFlows: existingFlows.map((f) => ({
+        id: f.id,
+        title: f.title,
+        domainPath: f.domainPath && f.domainPath.length > 0 ? f.domainPath : ['未分组业务'],
+        ...(f.triggerKind ? { triggerKind: f.triggerKind } : {}),
+        ...(f.actor ? { actor: f.actor } : {}),
+        stepCount: f.steps.length,
+        ...(f.stale ? { stale: true } : {}),
+      })),
+    };
+  }
+
+  /** 采集多文件夹组合项目的跨仓全栈业务侦察快照（各成员子项目、跨仓已配对接口与后台暗线） */
+  private async getGroupProjectOverviewSnapshot(
+    groupRef: string,
+    group: WorkspaceGroup,
+    members: ResolvedGroupMember[],
+  ): Promise<ProjectOverviewSnapshot> {
+    const existing = members.filter((m) => m.exists);
+    const memberIndexFlags = await Promise.all(
+      existing.map((m) =>
+        fs
+          .stat(path.join(m.realPath, '.gitnexus'))
+          .then((s) => s.isDirectory())
+          .catch(() => false),
+      ),
+    );
+    const anyIndexed = memberIndexFlags.some(Boolean);
+
+    let backend: GitNexusBackend | undefined;
+    if (anyIndexed) {
+      try {
+        backend = (await this.getBackend()).backend;
+      } catch {
+        backend = undefined;
+      }
+    }
+
+    const currentCommit = anyIndexed ? await this.getIndexedCommit(groupRef) : undefined;
+    const [savedOverview, existingFlows, subprojectLists, pairedData] = await Promise.all([
+      this.flowStore.getOverview(groupRef),
+      this.flowStore.listFlows(groupRef, currentCommit),
+      Promise.all(
+        existing.map(async (m) => {
+          const subs = await detectSubprojects(m.realPath).catch(() => []);
+          return subs.map((s) => ({
+            ...s,
+            dir: s.dir === '.' ? m.alias : joinMemberRelPath(m.alias, s.dir),
+          }));
+        }),
+      ),
+      this.collectPairedRoutesForGroup(members, backend),
+    ]);
+
+    const enrichFeCallers = async (items: typeof pairedData.paired) => {
+      const sliced = items.slice(0, 80);
+      await Promise.all(
+        sliced.slice(0, 40).map(async (item) => {
+          if (!item.frontend?.fnName || !item.frontend.filePath) return;
+          try {
+            const split = splitGroupRelPath(members, item.frontend.filePath);
+            if (!split.innerRelPath) return;
+            const callers = await findFrontendApiCallers(
+              split.member.realPath,
+              item.frontend.fnName,
+              split.innerRelPath,
+            ).catch(() => []);
+            item.frontend.callers = callers.slice(0, 3).map((c) => ({
+              ...c,
+              filePath: joinMemberRelPath(split.member.alias, c.filePath),
+            }));
+          } catch {
+            return;
+          }
+        }),
+      );
+      return sliced;
+    };
+
+    const [pairedRoutes, frontendOnlyRoutes] = await Promise.all([
+      enrichFeCallers(pairedData.paired),
+      enrichFeCallers(pairedData.frontendOnly),
+    ]);
+
+    return {
+      repoPath: groupRef,
+      repoName: group.name,
+      indexed: anyIndexed,
+      members: group.folders,
+      ...(savedOverview ? { savedOverview } : {}),
+      subprojects: subprojectLists.flat(),
       pairedRoutes,
       frontendOnlyRoutes,
       backendOnlyRoutes: pairedData.backendOnly.slice(0, 80),

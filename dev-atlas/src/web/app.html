@@ -26,8 +26,9 @@
         </div>
 
         <!-- 自定义项目/工作区切换器（使用原生 popover，避免原生 select 闪烁与定位怪异） -->
-        <button id="btn-workspace" class="workspace-btn" type="button" popovertarget="recent-popover" title="切换项目或工作区">
+        <button id="btn-workspace" class="workspace-btn" type="button" popovertarget="recent-popover" title="切换项目、多文件夹组合或工作区">
           <span id="workspace-name">加载中…</span>
+          <span id="workspace-group-badge" class="workspace-group-badge" hidden></span>
           <svg class="ui-icon chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
             <polyline points="4 6 8 10 12 6"></polyline>
           </svg>
@@ -242,11 +243,11 @@
       <!-- ==================== 视角二：代码路线 ==================== -->
       <section id="view-code" class="view-panel" data-tab-panel="code" hidden>
         <div id="code-workspace" class="atlas-workspace">
-          <!-- 左栏：目录树形式的执行流 / 接口路由 / 符号目录 -->
+          <!-- 左栏：目录树形式的项目文件 / 接口路由 / 符号搜索 -->
           <aside id="code-sidebar" class="atlas-sidebar">
             <div class="atlas-sidebar-top">
               <div class="atlas-seg">
-                <button type="button" class="atlas-seg-btn active" data-mode="processes">执行流</button>
+                <button type="button" class="atlas-seg-btn active" data-mode="files">项目文件</button>
                 <button type="button" class="atlas-seg-btn" data-mode="routes">接口路由</button>
                 <button type="button" class="atlas-seg-btn" data-mode="symbols">符号搜索</button>
               </div>
@@ -278,7 +279,7 @@
             <div class="canvas-topbar">
               <div class="canvas-heading">
                 <h2 id="code-graph-title" class="canvas-title">代码路线画布</h2>
-                <p id="code-graph-sub" class="canvas-sub">从左侧目录树选择执行流、接口路由或函数</p>
+                <p id="code-graph-sub" class="canvas-sub">从左侧项目文件展开函数查看实时执行流，或切换接口路由 / 符号搜索</p>
               </div>
 
               <div class="canvas-toolbar">
@@ -286,6 +287,11 @@
                   <button id="btn-view-vertical" class="view-toggle-btn" aria-pressed="true" type="button" title="纵向流程图（从上到下，带分支）">↓ 纵向图</button>
                   <button id="btn-view-horizontal" class="view-toggle-btn" aria-pressed="false" type="button" title="横向流程图（从左到右）">→ 横向图</button>
                   <button id="btn-view-stack" class="view-toggle-btn" aria-pressed="false" type="button" title="调用栈步骤卡片（每步直接带核心代码预览）">☰ 步骤卡片</button>
+                </div>
+
+                <div id="symbol-scope-toggle" class="view-toggle-group" hidden title="切换符号调用视图范围">
+                  <button id="btn-symbol-trace" class="view-toggle-btn" aria-pressed="true" type="button" title="基于真实调用边向下实时追踪多步执行流">多步执行流</button>
+                  <button id="btn-symbol-neighbors" class="view-toggle-btn" aria-pressed="false" type="button" title="仅查看直接调用方与被调用方（1 跳局部影响面）">上下游影响</button>
                 </div>
 
                 <div id="canvas-zoom-controls" class="zoom-group">
@@ -371,6 +377,7 @@
 
               <div class="canvas-toolbar">
                 <button id="btn-ai-discover-project" class="toolbar-btn primary" type="button" title="让 AI 扫描前后端目录与接口，自动整理项目定位和业务思维导图">✨ AI 梳理业务</button>
+                <button id="btn-biz-sync-stale" class="toolbar-btn is-warn-btn" type="button" hidden title="仅针对源码已变更的业务路线派发 AI 局部增量同步">🔄 同步变更</button>
                 <button id="btn-biz-toggle-steps" class="toolbar-btn" type="button" title="一键展开或收起全部业务的执行步骤">展开步骤</button>
                 <button id="btn-biz-fit" class="btn-xs" type="button" title="居中适应画布">居中</button>
                 <button id="btn-export-biz-tree" class="toolbar-btn" type="button" title="导出完整业务思维导图上手手册">导出手册</button>
@@ -402,9 +409,25 @@
                 <span>步骤名称</span>
                 <input id="edit-step-title" name="title" type="text" required />
               </label>
+              <label class="field-label" for="edit-step-lane">
+                <span>泳道 / 阶段（可选）</span>
+                <input id="edit-step-lane" name="lane" type="text" placeholder="例如：前端计算 / 后端取数 / 接口层" />
+              </label>
               <label class="field-label" for="edit-step-summary">
                 <span>业务说明</span>
-                <textarea id="edit-step-summary" name="summary" rows="4" placeholder="用大白话说明这一步干了什么"></textarea>
+                <textarea id="edit-step-summary" name="summary" rows="3" placeholder="用大白话说明这一步干了什么"></textarea>
+              </label>
+              <label class="field-label" for="edit-step-formula">
+                <span>计算公式 / 运算口径（可选）</span>
+                <input id="edit-step-formula" name="formula" type="text" placeholder="例如：liquidHeight = liquidVolume / crossArea" />
+              </label>
+              <label class="field-label" for="edit-step-rules">
+                <span>业务规则与口径（每行一条，可选）</span>
+                <textarea id="edit-step-rules" name="rules" rows="3" placeholder="每行写一条过滤条件、单位换算或边界说明"></textarea>
+              </label>
+              <label class="field-label" for="edit-step-ui-effect">
+                <span>页面 / Canvas 联动效果（可选）</span>
+                <textarea id="edit-step-ui-effect" name="uiEffect" rows="2" placeholder="只写字段如何驱动页面或图形变化，不写渲染 API"></textarea>
               </label>
               <label class="field-label" for="edit-step-condition">
                 <span>触发 / 分支条件（可选）</span>
@@ -507,6 +530,7 @@
       <form id="scan-custom-form" class="scan-custom-form">
         <input id="custom-repo-input" type="text" placeholder="输入本地 Git 仓库或项目绝对路径，立即建立索引并切换…" />
         <button class="btn-primary" type="submit">扫描并导入</button>
+        <button id="btn-new-workspace-group" class="btn-primary" type="button" title="把多个分散的前后端或微服务文件夹组合在一起联合检索">+ 组合多文件夹</button>
         <button id="btn-refresh-projects" class="btn-ghost" type="button">刷新列表</button>
         <button id="btn-prune-missing" class="btn-ghost" type="button">清理失效目录</button>
       </form>
@@ -521,6 +545,57 @@
 
       <div id="project-grid" class="project-grid"></div>
     </div>
+  </dialog>
+
+  <!-- ==================== 组合多文件夹工作区弹窗 ==================== -->
+  <dialog id="modal-workspace-group" class="modal-dialog modal-wide" aria-labelledby="modal-group-title">
+    <form id="workspace-group-form" class="modal-card">
+      <div class="modal-head-row">
+        <div>
+          <h3 id="modal-group-title" class="modal-title">组合多文件夹（联合检索）</h3>
+          <p class="modal-desc">把分开存放的前端、后端或公共库文件夹组合到一起检索文件、跨端配对接口、搜索符号与梳理业务，各目录独立索引互不干扰。</p>
+        </div>
+        <button id="btn-group-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+
+      <label class="field-label" for="group-name-input">
+        <span>组合项目名称</span>
+        <input id="group-name-input" type="text" required placeholder="例如：订单中心（前端 + Java后端）" autocomplete="off" />
+      </label>
+
+      <div class="group-picker-section">
+        <div class="group-picker-toolbar">
+          <button id="btn-pick-native-folders" type="button" class="btn-ghost btn-sm" title="调起系统文件夹选择窗口">📂 选择本地文件夹…</button>
+          <div class="group-path-input-row">
+            <input id="group-folder-path-input" type="text" placeholder="或直接粘贴本地文件夹绝对路径后点添加…" autocomplete="off" />
+            <button id="btn-add-group-folder" type="button" class="btn-ghost btn-sm">添加</button>
+          </div>
+        </div>
+
+        <div id="group-quick-picks-wrap" class="group-quick-picks-wrap">
+          <div class="inspector-section-title">快速勾选已有 / 常用文件夹</div>
+          <div id="group-quick-picks" class="group-quick-picks"></div>
+        </div>
+      </div>
+
+      <div class="group-selected-wrap">
+        <div class="inspector-section-title">已加入的文件夹（可自定义别名，用于区分同名文件与接口前缀）</div>
+        <div id="group-selected-folders" class="group-folder-list"></div>
+      </div>
+
+      <div class="checkbox-row">
+        <input id="chk-group-auto-scan" type="checkbox" checked />
+        <label for="chk-group-auto-scan">保存后自动为尚未建索引的文件夹扫描代码图谱</label>
+      </div>
+
+      <div class="modal-actions group-modal-actions">
+        <button id="btn-delete-group" type="button" class="btn-danger" hidden>删除组合</button>
+        <div class="group-modal-actions-right">
+          <button id="btn-group-cancel" type="button" class="btn-ghost">取消</button>
+          <button id="btn-group-save" type="submit" class="btn-primary">保存并切换</button>
+        </div>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="modal-atlas-delete" class="modal-dialog">
@@ -605,6 +680,57 @@
     <span>附带选中片段到对话</span>
     <kbd>⌘⇧L</kbd>
   </button>
+
+  <!-- 思维导图 / 代码路线 / 业务大纲通用右键 AI 研究菜单 -->
+  <div
+    id="atlas-context-menu"
+    class="context-menu atlas-context-menu"
+    role="menu"
+    aria-label="节点 AI 上下文与研究菜单"
+    hidden
+  >
+    <div id="atlas-ctx-title" class="context-menu-head"></div>
+    <button type="button" data-action="attach" role="menuitem">
+      <span>📎 附带到下条对话</span>
+    </button>
+    <div id="atlas-ctx-research-wrap" class="context-submenu-wrap">
+      <button
+        type="button"
+        class="context-submenu-trigger"
+        data-action="research-default"
+        role="menuitem"
+        aria-haspopup="menu"
+      >
+        <span>🔬 研究此线</span>
+        <span class="context-submenu-arrow" aria-hidden="true">▸</span>
+      </button>
+      <div class="context-menu context-submenu" role="menu" aria-label="选择研究视角">
+        <button type="button" data-research-angle="deep" role="menuitem">
+          <span>全面深度研究</span>
+          <span class="context-menu-tag">默认</span>
+        </button>
+        <button type="button" data-research-angle="trace" role="menuitem">
+          <span>追通完整实现链路</span>
+        </button>
+        <button type="button" data-research-angle="risk" role="menuitem">
+          <span>排查边界与潜在隐患</span>
+        </button>
+        <button type="button" data-research-angle="impact" role="menuitem">
+          <span>评估改动影响面</span>
+        </button>
+        <button type="button" data-research-angle="contract" role="menuitem">
+          <span>核对字段与计算口径</span>
+        </button>
+      </div>
+    </div>
+    <button type="button" data-action="copy" role="menuitem">
+      <span>📋 复制上下文</span>
+    </button>
+    <hr id="atlas-ctx-sep-extra" hidden />
+    <button id="atlas-ctx-open-source" type="button" data-action="open-source" role="menuitem" hidden>
+      <span>📄 打开关联源码</span>
+    </button>
+  </div>
 
   <!-- 全局轻提示 -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>

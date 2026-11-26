@@ -113,6 +113,7 @@ function appendHighlightedLine(target: HTMLElement, lineText: string): void {
 export function renderHighlightedSnippet(
   container: HTMLElement,
   snippet: CodeSnippetResult,
+  options: { scrollIntoView?: boolean } = {},
 ): void {
   container.textContent = '';
   const lines = dedentLines(snippet.content);
@@ -139,7 +140,7 @@ export function renderHighlightedSnippet(
   });
 
   container.appendChild(frag);
-  if (highlightedEl) {
+  if (highlightedEl && options.scrollIntoView !== false) {
     requestAnimationFrame(() => {
       highlightedEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     });

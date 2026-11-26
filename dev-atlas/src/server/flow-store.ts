@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  BusinessDataSource,
   BusinessFlow,
   BusinessFlowEdge,
   BusinessFlowStep,
@@ -11,6 +12,16 @@ import type {
   ProjectModuleNote,
   StepConfidence,
 } from '../shared/protocol.js';
+import {
+  isGroupRef,
+  type ResolvedGroupMember,
+  resolveMemberAbsFile,
+} from './workspace-resolver.js';
+
+/** 工作区信息解析回调（供组合项目读取可读名称与成员目录映射） */
+export type WorkspaceLookup = (
+  repoPath: string,
+) => Promise<{ name: string; members?: ResolvedGroupMember[] } | null>;
 
 /** 单个仓库对应的业务路线持久化文件结构 */
 interface RepoFlowsDocument {
@@ -39,6 +50,22 @@ export interface SaveBusinessFlowInput {
   edges?: BusinessFlowEdge[];
 }
 
+/** 单条业务路线确认指纹后的返回明细 */
+export interface AcknowledgeFlowItemResult {
+  id: string;
+  title: string;
+  hashedFileCount: number;
+  missingFiles: string[];
+  stillStale: boolean;
+}
+
+/** 批量确认业务路线无变更（仅刷新源码指纹）的汇总结果 */
+export interface AcknowledgeFlowsResult {
+  repoPath: string;
+  acknowledged: AcknowledgeFlowItemResult[];
+  notFoundIds: string[];
+}
+
 const VALID_CONFIDENCES = new Set<StepConfidence>(['verified', 'inferred', 'unconfirmed']);
 
 const TRIGGER_LABELS: Record<BusinessTriggerKind, string> = {
@@ -56,9 +83,10 @@ const CONFIDENCE_LABELS: Record<StepConfidence, string> = {
   unconfirmed: '⚠️ 待确认',
 };
 
-/** 根据规范化路径生成稳定且短小的存储文件名 */
+/** 根据规范化路径或组合虚拟标识生成稳定且短小的存储文件名 */
 function hashRepoKey(repoPath: string): string {
-  return createHash('sha256').update(path.resolve(repoPath)).digest('hex').slice(0, 16);
+  const key = isGroupRef(repoPath) ? repoPath.trim() : path.resolve(repoPath);
+  return createHash('sha256').update(key).digest('hex').slice(0, 16);
 }
 
 /** 转义 Mermaid 节点文案中的特殊字符，防止语法报错 */
@@ -79,6 +107,169 @@ function isSameSourceFile(a: string, b: string): boolean {
   return a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
 }
 
+/** 校验路径位于仓库根目录下并计算 16 位 SHA-256 指纹；越界或不可读返回 null */
+async function hashFileIfInsideRepo(repoPath: string, relFile: string): Promise<string | null> {
+  const norm = normalizeRelFile(relFile);
+  if (!norm) return null;
+  try {
+    const realRoot = await fs.realpath(path.resolve(repoPath));
+    const candidate = path.isAbsolute(relFile)
+      ? path.resolve(relFile)
+      : path.resolve(realRoot, norm);
+    const lexicalRel = path.relative(realRoot, candidate);
+    if (!lexicalRel || lexicalRel.startsWith('..') || path.isAbsolute(lexicalRel)) {
+      return null;
+    }
+    const realTarget = await fs.realpath(candidate);
+    const safeRel = path.relative(realRoot, realTarget);
+    if (!safeRel || safeRel.startsWith('..') || path.isAbsolute(safeRel)) {
+      return null;
+    }
+    const st = await fs.stat(realTarget);
+    if (!st.isFile() || st.size > 4 * 1024 * 1024) return null;
+    const buf = await fs.readFile(realTarget);
+    return createHash('sha256').update(buf).digest('hex').slice(0, 16);
+  } catch {
+    return null;
+  }
+}
+
+/** 收集业务步骤所有代码锚点文件的规范化相对路径（去重并排序） */
+function collectStepFilePaths(steps: BusinessFlowStep[]): string[] {
+  const paths = new Set<string>();
+  for (const step of steps) {
+    for (const ref of step.codeRefs || []) {
+      const norm = normalizeRelFile(ref.filePath);
+      if (norm) paths.add(norm);
+    }
+  }
+  return Array.from(paths).sort();
+}
+
+/** 批量计算业务步骤所有代码锚点文件的当前 SHA-256 指纹映射（兼容单仓与多文件夹组合） */
+async function computeStepFileHashes(
+  repoPath: string,
+  steps: BusinessFlowStep[],
+  members?: ResolvedGroupMember[],
+): Promise<Record<string, string> | undefined> {
+  const paths = collectStepFilePaths(steps);
+  if (paths.length === 0) return undefined;
+
+  const hashes: Record<string, string> = {};
+  for (const normPath of paths) {
+    let digest: string | null = null;
+    if (members) {
+      const matched = await resolveMemberAbsFile(members, normPath);
+      if (matched) {
+        digest = await hashFileIfInsideRepo(matched.member.realPath, matched.absPath);
+      }
+    } else {
+      digest = await hashFileIfInsideRepo(repoPath, normPath);
+    }
+    if (digest) hashes[normPath] = digest;
+  }
+  return Object.keys(hashes).length > 0 ? hashes : undefined;
+}
+
+/** 清洗非空字符串列表，空数组统一折叠为 undefined 避免脏数据落盘 */
+function normalizeTextList(items: string[] | undefined): string[] | undefined {
+  if (!Array.isArray(items) || items.length === 0) return undefined;
+  const cleaned = items.map((item) => item.trim()).filter(Boolean);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/** 清洗步骤取数来源清单（数据表/字典/接口及关键字段、过滤口径） */
+function normalizeDataSources(items: BusinessDataSource[] | undefined): BusinessDataSource[] | undefined {
+  if (!Array.isArray(items) || items.length === 0) return undefined;
+  const cleaned: BusinessDataSource[] = [];
+  for (const item of items) {
+    const source = item?.source?.trim();
+    if (!source) continue;
+    const fields = normalizeTextList(item.fields);
+    const filter = item.filter?.trim();
+    cleaned.push({
+      source,
+      ...(fields ? { fields } : {}),
+      ...(filter ? { filter } : {}),
+    });
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/** 按关键词过滤已保存的业务路线（覆盖业务标题、表名、字段、公式与页面联动口径） */
+export function filterFlowsByQuery(flows: BusinessFlow[], query?: string): BusinessFlow[] {
+  const kw = query?.trim().toLowerCase();
+  if (!kw) return flows;
+
+  return flows.filter((flow) => {
+    const flowTexts: Array<string | undefined> = [
+      flow.title,
+      flow.description,
+      flow.actor,
+      flow.entryLabel,
+      flow.sourceRef,
+      ...(flow.domainPath || []),
+      ...(flow.tags || []),
+    ];
+    if (flowTexts.some((t) => t && t.toLowerCase().includes(kw))) return true;
+
+    return flow.steps.some((step) => {
+      const stepTexts: Array<string | undefined> = [
+        step.title,
+        step.summary,
+        step.lane,
+        step.condition,
+        step.formula,
+        step.uiEffect,
+        step.evidenceNote,
+        ...(step.inputs || []),
+        ...(step.outputs || []),
+        ...(step.rules || []),
+        ...(step.dataSources || []).flatMap((ds) => [ds.source, ds.filter, ...(ds.fields || [])]),
+        ...(step.codeRefs || []).flatMap((r) => [r.symbolName, r.filePath]),
+      ];
+      return stepTexts.some((t) => t && t.toLowerCase().includes(kw));
+    });
+  });
+}
+
+/** 将步骤的业务说明、取数口径、公式、规则与页面联动拼接为紧凑可读的 Markdown 单元格内容 */
+function formatStepMarkdownCell(step: BusinessFlowStep, includeNoise: boolean): string {
+  const parts: string[] = [step.summary];
+  if (step.inputs?.length) {
+    parts.push(`输入：${step.inputs.map((v) => `\`${v}\``).join('、')}`);
+  }
+  if (step.outputs?.length) {
+    parts.push(`输出：${step.outputs.map((v) => `\`${v}\``).join('、')}`);
+  }
+  if (step.dataSources?.length) {
+    const dsText = step.dataSources
+      .map((ds) => {
+        const fields = ds.fields?.length ? `（字段：${ds.fields.map((f) => `\`${f}\``).join(', ')}）` : '';
+        const filter = ds.filter ? ` [口径：${ds.filter}]` : '';
+        return `\`${ds.source}\`${fields}${filter}`;
+      })
+      .join('；');
+    parts.push(`取数来源：${dsText}`);
+  }
+  if (step.formula) {
+    parts.push(`计算公式：\`${step.formula}\``);
+  }
+  if (step.rules?.length) {
+    parts.push(`业务规则：${step.rules.join('；')}`);
+  }
+  if (step.uiEffect) {
+    parts.push(`页面联动：${step.uiEffect}`);
+  }
+  if (step.condition) {
+    parts.push(`条件：${step.condition}`);
+  }
+  if (includeNoise && step.collapsedNoise?.length) {
+    parts.push(`已折叠噪音：${step.collapsedNoise.join(', ')}`);
+  }
+  return parts.join('<br>');
+}
+
 /** 业务树分组目录嵌套构建节点 */
 interface ExportTreeGroup {
   children: Map<string, ExportTreeGroup>;
@@ -93,10 +284,37 @@ interface ExportTreeGroup {
  */
 export class FlowStore {
   private readonly flowsDir: string;
+  private readonly resolveWorkspace?: WorkspaceLookup;
   private writeQueue: Promise<void> = Promise.resolve();
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, resolveWorkspace?: WorkspaceLookup) {
     this.flowsDir = path.join(dataDir, 'flows');
+    this.resolveWorkspace = resolveWorkspace;
+  }
+
+  /** 解析工作区可读名称及可选组合项目成员目录列表 */
+  private async getWorkspaceContext(
+    repoPath: string,
+  ): Promise<{ name: string; members?: ResolvedGroupMember[] }> {
+    if (this.resolveWorkspace) {
+      const resolved = await this.resolveWorkspace(repoPath).catch(() => null);
+      if (resolved) return resolved;
+    }
+    return { name: path.basename(repoPath) || repoPath };
+  }
+
+  /** 按工作区类型计算单个锚定文件的 16 位 SHA-256 指纹 */
+  private async hashFileInWorkspace(
+    repoPath: string,
+    relFile: string,
+    members?: ResolvedGroupMember[],
+  ): Promise<string | null> {
+    if (members) {
+      const matched = await resolveMemberAbsFile(members, relFile);
+      if (!matched) return null;
+      return hashFileIfInsideRepo(matched.member.realPath, matched.absPath);
+    }
+    return hashFileIfInsideRepo(repoPath, relFile);
   }
 
   /** 读取指定仓库的业务路线文档；不存在时返回空集合 */
@@ -126,20 +344,23 @@ export class FlowStore {
     }
   }
 
-  /** 原子写入指定仓库的业务路线文档 */
-  private writeDoc(repoPath: string, doc: RepoFlowsDocument): Promise<void> {
-    const filePath = path.join(this.flowsDir, `${hashRepoKey(repoPath)}.json`);
-    const run = this.writeQueue.then(async () => {
-      await fs.mkdir(this.flowsDir, { recursive: true });
-      const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-      await fs.writeFile(tmpPath, JSON.stringify(doc, null, 2), 'utf8');
-      await fs.rename(tmpPath, filePath);
-    });
+  /** 串行化文档读-改-写任务，避免并发 saveFlow 与 acknowledgeFlows 互相覆盖 */
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.writeQueue.then(task, task);
     this.writeQueue = run.then(
       () => undefined,
       () => undefined,
     );
     return run;
+  }
+
+  /** 原子写入指定仓库的业务路线文档（调用方需处于 enqueue 串行队列内） */
+  private async writeDocAtomic(repoPath: string, doc: RepoFlowsDocument): Promise<void> {
+    const filePath = path.join(this.flowsDir, `${hashRepoKey(repoPath)}.json`);
+    await fs.mkdir(this.flowsDir, { recursive: true });
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`;
+    await fs.writeFile(tmpPath, JSON.stringify(doc, null, 2), 'utf8');
+    await fs.rename(tmpPath, filePath);
   }
 
   /**
@@ -191,105 +412,161 @@ export class FlowStore {
     repoPath: string,
     input: Omit<ProjectBusinessOverview, 'updatedAt'>,
   ): Promise<ProjectBusinessOverview> {
-    const now = new Date().toISOString();
-    const doc = await this.readDoc(repoPath);
+    return this.enqueue(async () => {
+      const now = new Date().toISOString();
+      const doc = await this.readDoc(repoPath);
 
-    const modules: ProjectModuleNote[] = Array.isArray(input.modules)
-      ? input.modules
-          .map((m) => ({
-            name: m.name.trim(),
-            path: m.path.trim(),
-            role: m.role,
-            ...(m.techStack?.trim() ? { techStack: m.techStack.trim() } : {}),
-            summary: m.summary.trim(),
-          }))
-          .filter((m) => m.name || m.path || m.summary)
-      : [];
+      const modules: ProjectModuleNote[] = Array.isArray(input.modules)
+        ? input.modules
+            .map((m) => ({
+              name: m.name.trim(),
+              path: m.path.trim(),
+              role: m.role,
+              ...(m.techStack?.trim() ? { techStack: m.techStack.trim() } : {}),
+              summary: m.summary.trim(),
+            }))
+            .filter((m) => m.name || m.path || m.summary)
+        : [];
 
-    const overview: ProjectBusinessOverview = {
-      summary: input.summary.trim(),
-      problemSolved: input.problemSolved.trim(),
-      actors: Array.isArray(input.actors)
-        ? input.actors.map((a) => a.trim()).filter(Boolean)
-        : [],
-      modules,
-      updatedAt: now,
-    };
+      const overview: ProjectBusinessOverview = {
+        summary: input.summary.trim(),
+        problemSolved: input.problemSolved.trim(),
+        actors: Array.isArray(input.actors)
+          ? input.actors.map((a) => a.trim()).filter(Boolean)
+          : [],
+        modules,
+        updatedAt: now,
+      };
 
-    await this.writeDoc(repoPath, {
-      ...doc,
-      repoPath,
-      repoName: doc.repoName || path.basename(repoPath) || repoPath,
-      updatedAt: now,
-      overview,
+      const ctx = await this.getWorkspaceContext(repoPath);
+      await this.writeDocAtomic(repoPath, {
+        ...doc,
+        repoPath,
+        repoName: ctx.name || doc.repoName || path.basename(repoPath) || repoPath,
+        updatedAt: now,
+        overview,
+      });
+
+      return overview;
     });
-
-    return overview;
   }
 
   /**
-   * 列出指定仓库的所有业务路线，并实时计算每条路线是否过期（stale）：
-   * - 若锚定 commit 与当前最新索引 commit 不一致，标记可能过期；
-   * - 若任意业务步骤锚定的源码文件已从磁盘删除，标记缺失文件过期。
+   * 列出指定仓库的所有业务路线，并实时执行文件级精准标脏：
+   * - 新版记录 `fileHashes` 时，只对比锚定文件的实时 SHA-256 指纹与磁盘存在性，绝不误伤无关业务；
+   * - 历史无 `fileHashes` 的路线，保留基于 `anchoredCommit` 与文件存在性的兼容回退检测；
+   * - 同步输出 `changedFiles` 与 `changedStepIds`，供导图标黄与局部增量同步使用。
    */
-  async listFlows(repoPath: string, currentIndexedCommit?: string): Promise<BusinessFlow[]> {
+  async listFlows(
+    repoPath: string,
+    currentIndexedCommit?: string,
+    query?: string,
+  ): Promise<BusinessFlow[]> {
     const doc = await this.readDoc(repoPath);
+    const ctx = await this.getWorkspaceContext(repoPath);
     const enriched: BusinessFlow[] = [];
+    const currentHashCache = new Map<string, string | null>();
 
-    for (const flow of doc.flows) {
-      const reasons: string[] = [];
-      if (
-        currentIndexedCommit &&
-        flow.anchoredCommit &&
-        flow.anchoredCommit !== currentIndexedCommit
-      ) {
-        reasons.push(
-          `代码索引已更新（路线基于 ${flow.anchoredCommit.slice(0, 7)}，当前为 ${currentIndexedCommit.slice(0, 7)}）`,
-        );
-      }
-
-      // 校验每个代码锚点文件是否仍存在（仅当项目目录在磁盘上存在时校验）
-      const missingFiles: string[] = [];
-      let repoExists = true;
+    let repoExists = true;
+    if (ctx.members) {
+      repoExists = ctx.members.some((m) => m.exists);
+    } else {
       try {
         await fs.access(repoPath);
       } catch {
         repoExists = false;
       }
+    }
 
-      if (repoExists) {
-        const checkedFiles = new Set<string>();
-        for (const step of flow.steps) {
-          for (const ref of step.codeRefs || []) {
-            if (!ref.filePath || checkedFiles.has(ref.filePath)) continue;
-            checkedFiles.add(ref.filePath);
-            const abs = path.isAbsolute(ref.filePath)
-              ? ref.filePath
-              : path.resolve(repoPath, ref.filePath);
-            try {
-              await fs.access(abs);
-            } catch {
-              missingFiles.push(ref.filePath);
+    const getDiskHash = async (relPath: string): Promise<string | null> => {
+      const norm = normalizeRelFile(relPath);
+      if (!norm) return null;
+      if (!currentHashCache.has(norm)) {
+        currentHashCache.set(norm, await this.hashFileInWorkspace(repoPath, norm, ctx.members));
+      }
+      return currentHashCache.get(norm) ?? null;
+    };
+
+    for (const flow of doc.flows) {
+      const reasons: string[] = [];
+      const changedFileSet = new Set<string>();
+      const modifiedFiles: string[] = [];
+      const missingFiles: string[] = [];
+      const recordedHashes = flow.fileHashes;
+      const hasRecordedHashes = Boolean(recordedHashes && Object.keys(recordedHashes).length > 0);
+
+      // 收集本条业务所有步骤锚定的规范化文件集合
+      const stepFiles = new Set<string>(collectStepFilePaths(flow.steps));
+
+      if (hasRecordedHashes && recordedHashes) {
+        if (repoExists) {
+          const filesToCheck = Array.from(
+            new Set([...Object.keys(recordedHashes), ...stepFiles]),
+          ).sort();
+          for (const normPath of filesToCheck) {
+            const diskHash = await getDiskHash(normPath);
+            if (diskHash === null) {
+              missingFiles.push(normPath);
+              changedFileSet.add(normPath);
+            } else if (recordedHashes[normPath] !== undefined && diskHash !== recordedHashes[normPath]) {
+              modifiedFiles.push(normPath);
+              changedFileSet.add(normPath);
+            }
+          }
+        }
+      } else {
+        // 兼容未记录 fileHashes 的早期数据：按全仓 commit 与磁盘文件存在性判断
+        if (
+          currentIndexedCommit &&
+          flow.anchoredCommit &&
+          flow.anchoredCommit !== currentIndexedCommit
+        ) {
+          reasons.push(
+            `代码索引已更新（路线基于 ${flow.anchoredCommit.slice(0, 7)}，当前为 ${currentIndexedCommit.slice(0, 7)}）`,
+          );
+        }
+        if (repoExists) {
+          for (const normPath of stepFiles) {
+            const diskHash = await getDiskHash(normPath);
+            if (diskHash === null) {
+              missingFiles.push(normPath);
+              changedFileSet.add(normPath);
             }
           }
         }
       }
 
+      if (modifiedFiles.length > 0) {
+        const preview = modifiedFiles.slice(0, 2).map((p) => path.posix.basename(p)).join('、');
+        reasons.push(
+          `关联源码已变更：${preview}${modifiedFiles.length > 2 ? ` 等 ${modifiedFiles.length} 个文件` : ''}`,
+        );
+      }
       if (missingFiles.length > 0) {
-        const preview = missingFiles.slice(0, 2).join('、');
+        const preview = missingFiles.slice(0, 2).map((p) => path.posix.basename(p)).join('、');
         reasons.push(
           `锚定源码文件缺失：${preview}${missingFiles.length > 2 ? ` 等 ${missingFiles.length} 个` : ''}`,
         );
       }
 
+      const changedFiles = Array.from(changedFileSet);
+      const changedStepIds = flow.steps
+        .filter((s) =>
+          (s.codeRefs || []).some((r) => changedFileSet.has(normalizeRelFile(r.filePath))),
+        )
+        .map((s) => s.id);
+
       enriched.push({
         ...flow,
         stale: reasons.length > 0,
         ...(reasons.length > 0 ? { staleReason: reasons.join('；') } : {}),
+        ...(changedFiles.length > 0 ? { changedFiles } : {}),
+        ...(changedStepIds.length > 0 ? { changedStepIds } : {}),
       });
     }
 
-    return enriched.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const sorted = enriched.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return filterFlowsByQuery(sorted, query);
   }
 
   /** 获取单条业务路线 */
@@ -369,106 +646,215 @@ export class FlowStore {
 
   /** 保存或更新一条业务路线；若未传 edges 则按步骤顺序自动串联 */
   async saveFlow(input: SaveBusinessFlowInput): Promise<BusinessFlow> {
-    const now = new Date().toISOString();
-    const doc = await this.readDoc(input.repoPath);
-    const existing = input.id ? doc.flows.find((f) => f.id === input.id) : undefined;
+    return this.enqueue(async () => {
+      const now = new Date().toISOString();
+      const doc = await this.readDoc(input.repoPath);
+      const existing = input.id ? doc.flows.find((f) => f.id === input.id) : undefined;
 
-    const normalizedSteps: BusinessFlowStep[] = input.steps.map((step, index) => {
-      const confidence =
-        step.confidence && VALID_CONFIDENCES.has(step.confidence) ? step.confidence : undefined;
-      return {
-        id: step.id?.trim() || `step-${index + 1}`,
-        title: step.title.trim(),
-        summary: step.summary.trim(),
-        ...(step.lane?.trim() ? { lane: step.lane.trim() } : {}),
-        ...(step.condition?.trim() ? { condition: step.condition.trim() } : {}),
-        ...(step.isErrorPath ? { isErrorPath: true } : {}),
-        ...(Array.isArray(step.collapsedNoise) && step.collapsedNoise.length > 0
-          ? { collapsedNoise: step.collapsedNoise }
-          : {}),
-        ...(confidence ? { confidence } : {}),
-        ...(step.evidenceNote?.trim() ? { evidenceNote: step.evidenceNote.trim() } : {}),
-        codeRefs: Array.isArray(step.codeRefs) ? step.codeRefs : [],
+      const normalizedSteps: BusinessFlowStep[] = input.steps.map((step, index) => {
+        const confidence =
+          step.confidence && VALID_CONFIDENCES.has(step.confidence) ? step.confidence : undefined;
+        const collapsedNoise = normalizeTextList(step.collapsedNoise);
+        const dataSources = normalizeDataSources(step.dataSources);
+        const inputs = normalizeTextList(step.inputs);
+        const outputs = normalizeTextList(step.outputs);
+        const rules = normalizeTextList(step.rules);
+        const formula = step.formula?.trim();
+        const uiEffect = step.uiEffect?.trim();
+        return {
+          id: step.id?.trim() || `step-${index + 1}`,
+          title: step.title.trim(),
+          summary: step.summary.trim(),
+          ...(step.lane?.trim() ? { lane: step.lane.trim() } : {}),
+          ...(step.condition?.trim() ? { condition: step.condition.trim() } : {}),
+          ...(step.isErrorPath ? { isErrorPath: true } : {}),
+          ...(collapsedNoise ? { collapsedNoise } : {}),
+          ...(dataSources ? { dataSources } : {}),
+          ...(inputs ? { inputs } : {}),
+          ...(outputs ? { outputs } : {}),
+          ...(formula ? { formula } : {}),
+          ...(rules ? { rules } : {}),
+          ...(uiEffect ? { uiEffect } : {}),
+          ...(confidence ? { confidence } : {}),
+          ...(step.evidenceNote?.trim() ? { evidenceNote: step.evidenceNote.trim() } : {}),
+          codeRefs: Array.isArray(step.codeRefs) ? step.codeRefs : [],
+        };
+      });
+
+      let edges: BusinessFlowEdge[] =
+        Array.isArray(input.edges) && input.edges.length > 0
+          ? input.edges
+          : normalizedSteps.slice(0, -1).map((step, i) => ({
+              from: step.id,
+              to: normalizedSteps[i + 1].id,
+              kind: normalizedSteps[i + 1].isErrorPath ? 'error' : 'normal',
+            }));
+
+      // 过滤掉指向不存在步骤 ID 的悬空边
+      const validIds = new Set(normalizedSteps.map((s) => s.id));
+      edges = edges.filter((e) => validIds.has(e.from) && validIds.has(e.to));
+
+      const domainPath = Array.isArray(input.domainPath)
+        ? input.domainPath.map((s) => s.trim()).filter(Boolean)
+        : undefined;
+
+      const ctx = await this.getWorkspaceContext(input.repoPath);
+      const fileHashes = await computeStepFileHashes(input.repoPath, normalizedSteps, ctx.members);
+
+      const saved: BusinessFlow = {
+        id: existing?.id ?? (input.id?.trim() || randomUUID()),
+        repoPath: input.repoPath,
+        title: input.title.trim(),
+        description: input.description.trim(),
+        tags: Array.isArray(input.tags)
+          ? input.tags.map((t) => t.trim()).filter(Boolean)
+          : [],
+        ...(domainPath && domainPath.length > 0 ? { domainPath } : {}),
+        ...(input.actor?.trim() ? { actor: input.actor.trim() } : {}),
+        ...(input.triggerKind ? { triggerKind: input.triggerKind } : {}),
+        ...(input.entryLabel?.trim() ? { entryLabel: input.entryLabel.trim() } : {}),
+        sourceKind: input.sourceKind,
+        sourceRef: input.sourceRef,
+        ...(input.anchoredCommit ? { anchoredCommit: input.anchoredCommit } : {}),
+        ...(fileHashes ? { fileHashes } : {}),
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        steps: normalizedSteps,
+        edges,
       };
+
+      const nextFlows = existing
+        ? doc.flows.map((item) => (item.id === saved.id ? saved : item))
+        : [saved, ...doc.flows];
+
+      await this.writeDocAtomic(input.repoPath, {
+        repoPath: input.repoPath,
+        repoName: ctx.name || path.basename(input.repoPath) || input.repoPath,
+        updatedAt: now,
+        ...(doc.overview ? { overview: doc.overview } : {}),
+        flows: nextFlows,
+      });
+
+      return saved;
     });
+  }
 
-    let edges: BusinessFlowEdge[] =
-      Array.isArray(input.edges) && input.edges.length > 0
-        ? input.edges
-        : normalizedSteps.slice(0, -1).map((step, i) => ({
-            from: step.id,
-            to: normalizedSteps[i + 1].id,
-            kind: normalizedSteps[i + 1].isErrorPath ? 'error' : 'normal',
-          }));
+  /**
+   * 批量确认业务路线无业务口径变更，仅重算并刷新锚定源码文件的 SHA-256 指纹：
+   * - 绝对不修改标题、描述、业务域、步骤内容、公式、边或路线自身 updatedAt；
+   * - 若部分锚定文件已缺失或不可读，如实返回 missingFiles 与 stillStale: true。
+   */
+  async acknowledgeFlows(
+    repoPath: string,
+    flowIds: string[],
+    currentIndexedCommit?: string,
+  ): Promise<AcknowledgeFlowsResult> {
+    const uniqueIds: string[] = [];
+    const targetIdSet = new Set<string>();
+    for (const rawId of flowIds) {
+      const trimmed = rawId.trim();
+      if (!trimmed || targetIdSet.has(trimmed)) continue;
+      targetIdSet.add(trimmed);
+      uniqueIds.push(trimmed);
+    }
+    if (uniqueIds.length === 0) {
+      return { repoPath, acknowledged: [], notFoundIds: [] };
+    }
 
-    // 过滤掉指向不存在步骤 ID 的悬空边
-    const validIds = new Set(normalizedSteps.map((s) => s.id));
-    edges = edges.filter((e) => validIds.has(e.from) && validIds.has(e.to));
+    return this.enqueue(async () => {
+      const doc = await this.readDoc(repoPath);
+      const ctx = await this.getWorkspaceContext(repoPath);
+      // 单次批量刷新共享磁盘指纹缓存，避免多条路线引用同一文件时重复读盘
+      const hashCache = new Map<string, string | null>();
+      const getDiskHash = async (normPath: string): Promise<string | null> => {
+        if (!hashCache.has(normPath)) {
+          hashCache.set(normPath, await this.hashFileInWorkspace(repoPath, normPath, ctx.members));
+        }
+        return hashCache.get(normPath) ?? null;
+      };
 
-    const domainPath = Array.isArray(input.domainPath)
-      ? input.domainPath.map((s) => s.trim()).filter(Boolean)
-      : undefined;
+      const ackMap = new Map<string, AcknowledgeFlowItemResult>();
+      const nextFlows: BusinessFlow[] = [];
 
-    const saved: BusinessFlow = {
-      id: existing?.id ?? (input.id?.trim() || randomUUID()),
-      repoPath: input.repoPath,
-      title: input.title.trim(),
-      description: input.description.trim(),
-      tags: Array.isArray(input.tags)
-        ? input.tags.map((t) => t.trim()).filter(Boolean)
-        : [],
-      ...(domainPath && domainPath.length > 0 ? { domainPath } : {}),
-      ...(input.actor?.trim() ? { actor: input.actor.trim() } : {}),
-      ...(input.triggerKind ? { triggerKind: input.triggerKind } : {}),
-      ...(input.entryLabel?.trim() ? { entryLabel: input.entryLabel.trim() } : {}),
-      sourceKind: input.sourceKind,
-      sourceRef: input.sourceRef,
-      ...(input.anchoredCommit ? { anchoredCommit: input.anchoredCommit } : {}),
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-      steps: normalizedSteps,
-      edges,
-    };
+      for (const flow of doc.flows) {
+        if (!targetIdSet.has(flow.id)) {
+          nextFlows.push(flow);
+          continue;
+        }
 
-    const nextFlows = existing
-      ? doc.flows.map((item) => (item.id === saved.id ? saved : item))
-      : [saved, ...doc.flows];
+        const stepFiles = collectStepFilePaths(flow.steps);
+        const nextHashes: Record<string, string> = {};
+        const missingFiles: string[] = [];
+        for (const normPath of stepFiles) {
+          const digest = await getDiskHash(normPath);
+          if (digest === null) {
+            missingFiles.push(normPath);
+          } else {
+            nextHashes[normPath] = digest;
+          }
+        }
 
-    await this.writeDoc(input.repoPath, {
-      repoPath: input.repoPath,
-      repoName: path.basename(input.repoPath) || input.repoPath,
-      updatedAt: now,
-      ...(doc.overview ? { overview: doc.overview } : {}),
-      flows: nextFlows,
+        // 剥离旧指纹并仅重写锚点与 fileHashes，保持其余字段和路线 updatedAt 原封不动
+        const { fileHashes: _oldHashes, ...rest } = flow;
+        const updatedFlow: BusinessFlow = {
+          ...rest,
+          ...(currentIndexedCommit ? { anchoredCommit: currentIndexedCommit } : {}),
+          ...(Object.keys(nextHashes).length > 0 ? { fileHashes: nextHashes } : {}),
+        };
+        nextFlows.push(updatedFlow);
+
+        ackMap.set(flow.id, {
+          id: flow.id,
+          title: flow.title,
+          hashedFileCount: Object.keys(nextHashes).length,
+          missingFiles,
+          stillStale: missingFiles.length > 0,
+        });
+      }
+
+      if (ackMap.size > 0) {
+        await this.writeDocAtomic(repoPath, {
+          ...doc,
+          repoPath: doc.repoPath || repoPath,
+          repoName: ctx.name || doc.repoName || path.basename(repoPath) || repoPath,
+          updatedAt: new Date().toISOString(),
+          flows: nextFlows,
+        });
+      }
+
+      const acknowledged: AcknowledgeFlowItemResult[] = [];
+      const notFoundIds: string[] = [];
+      for (const id of uniqueIds) {
+        const item = ackMap.get(id);
+        if (item) acknowledged.push(item);
+        else notFoundIds.push(id);
+      }
+
+      return { repoPath, acknowledged, notFoundIds };
     });
-
-    return saved;
   }
 
   /** 删除单条业务路线 */
   async deleteFlow(repoPath: string, flowId: string): Promise<boolean> {
-    const doc = await this.readDoc(repoPath);
-    const filtered = doc.flows.filter((f) => f.id !== flowId);
-    if (filtered.length === doc.flows.length) return false;
-    await this.writeDoc(repoPath, {
-      ...doc,
-      updatedAt: new Date().toISOString(),
-      flows: filtered,
+    return this.enqueue(async () => {
+      const doc = await this.readDoc(repoPath);
+      const filtered = doc.flows.filter((f) => f.id !== flowId);
+      if (filtered.length === doc.flows.length) return false;
+      await this.writeDocAtomic(repoPath, {
+        ...doc,
+        updatedAt: new Date().toISOString(),
+        flows: filtered,
+      });
+      return true;
     });
-    return true;
   }
 
   /** 彻底删除某项目下的全部业务路线文件（用于两档删除中的「彻底删除」） */
   async deleteAllForRepo(repoPath: string): Promise<void> {
     const filePath = path.join(this.flowsDir, `${hashRepoKey(repoPath)}.json`);
-    const run = this.writeQueue.then(async () => {
+    return this.enqueue(async () => {
       await fs.rm(filePath, { force: true });
     });
-    this.writeQueue = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    await run;
   }
 
   /** 将单条业务路线导出为结构化的 Markdown + Mermaid 文档 */
@@ -527,13 +913,7 @@ export class FlowStore {
               .map((r) => `\`${r.symbolName}\` (${r.filePath}${r.line ? `:${r.line}` : ''})`)
               .join('<br>')
           : '—';
-      const summary = [
-        step.summary,
-        step.condition ? `条件：${step.condition}` : '',
-        step.collapsedNoise?.length ? `已折叠噪音：${step.collapsedNoise.join(', ')}` : '',
-      ]
-        .filter(Boolean)
-        .join('；');
+      const summary = formatStepMarkdownCell(step, true);
       const confBadge = step.confidence ? CONFIDENCE_LABELS[step.confidence] : '—';
       const evidenceCell = [confBadge, step.evidenceNote || '']
         .filter((v) => v && v !== '—')
@@ -555,8 +935,9 @@ export class FlowStore {
     repoPath: string,
     overview: ProjectBusinessOverview | null,
     flows: BusinessFlow[],
+    displayName?: string,
   ): string {
-    const repoName = path.basename(repoPath) || repoPath;
+    const repoName = displayName?.trim() || path.basename(repoPath) || repoPath;
     const lines: string[] = [
       `# ${repoName} · 项目业务逻辑树与上手手册`,
       '',
@@ -653,9 +1034,7 @@ export class FlowStore {
                 .map((r) => `\`${r.symbolName}\` (${r.filePath}${r.line ? `:${r.line}` : ''})`)
                 .join('<br>')
             : '—';
-        const desc = [step.summary, step.condition ? `条件：${step.condition}` : '']
-          .filter(Boolean)
-          .join('；');
+        const desc = formatStepMarkdownCell(step, false);
         const conf = step.confidence ? CONFIDENCE_LABELS[step.confidence] : '—';
         const evi = [conf, step.evidenceNote || ''].filter((v) => v && v !== '—').join('：') || conf;
         lines.push(

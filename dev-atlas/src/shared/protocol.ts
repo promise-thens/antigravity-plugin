@@ -9,12 +9,39 @@ export type DevAtlasTab = 'editor' | 'code' | 'business';
 /** Markdown 视图模式：纯编辑 / 左右分屏 / 纯预览 */
 export type MdViewMode = 'edit' | 'split' | 'preview';
 
+/** 组合项目中的单个成员文件夹定义 */
+export interface WorkspaceGroupFolder {
+  /** 成员文件夹的真实磁盘绝对路径 */
+  path: string;
+  /** 在组合项目树中展示的别名（同时用作虚拟相对路径首段） */
+  alias: string;
+}
+
+/** 由多个独立本地文件夹逻辑聚合成的组合项目 */
+export interface WorkspaceGroup {
+  id: string;
+  name: string;
+  folders: WorkspaceGroupFolder[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 原生文件夹选择弹窗返回载荷 */
+export interface PickFoldersResult {
+  paths: string[];
+  cancelled: boolean;
+  supported: boolean;
+  message?: string;
+}
+
 /** 持久化在 ${PLUGIN_DATA}/state.json 中的用户状态 */
 export interface PersistedState {
-  /** 上次打开的项目根目录绝对路径 */
+  /** 上次打开的项目根目录绝对路径（或 group:<id>） */
   lastRoot: string;
   /** 最近打开过的常用项目目录列表（按最近使用倒序，最多 15 条） */
   recentRoots: string[];
+  /** 已保存的多文件夹组合项目清单 */
+  workspaceGroups: WorkspaceGroup[];
   /** 默认的 Markdown 编辑预览模式 */
   mdViewMode: MdViewMode;
   /** 是否显示默认忽略目录（如 .git / node_modules） */
@@ -84,6 +111,8 @@ export interface OpenWorkspaceResult {
   filePath?: string;
   activeWorkspaces?: string[];
   recentRoots: string[];
+  workspaceGroups?: WorkspaceGroup[];
+  activeGroup?: WorkspaceGroup;
   mdViewMode: MdViewMode;
   showIgnored: boolean;
   initialTab?: DevAtlasTab;
@@ -95,8 +124,11 @@ export interface OpenWorkspaceResult {
 // 代码调用路线 & 业务路线协议类型
 // ============================================================================
 
-/** 代码视图左侧入口浏览模式 */
-export type CodeBrowseMode = 'processes' | 'routes' | 'symbols';
+/** 代码视图左侧入口浏览模式（'processes' 仅保留用于历史工具调用参数兼容，UI 侧会映射至 'files'） */
+export type CodeBrowseMode = 'files' | 'processes' | 'routes' | 'symbols';
+
+/** 符号调用图展示范围：实时多步执行流 / 1 跳上下游影响 */
+export type SymbolGraphViewMode = 'trace' | 'neighborhood';
 
 /** 项目索引新鲜度状态 */
 export type ProjectFreshness = 'fresh' | 'stale' | 'missing_dir' | 'unindexed';
@@ -124,6 +156,16 @@ export interface ProjectInfo {
   remoteUrl?: string;
   stats?: ProjectStats;
   businessFlowCount: number;
+  /** 是否为多文件夹组合项目 */
+  isGroup?: boolean;
+  /** 组合项目 ID */
+  groupId?: string;
+  /** 组合项目包含的成员文件夹真实路径列表 */
+  memberPaths?: string[];
+  /** 组合项目成员总数 */
+  memberCount?: number;
+  /** 组合项目中已完成索引的成员数量 */
+  indexedMemberCount?: number;
 }
 
 export type ScanJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -200,6 +242,10 @@ export interface ClusterSummary {
 export interface CodeCatalog {
   repoPath: string;
   processes: ProcessSummary[];
+  /** 图谱中已索引的执行流真实总数（用于识别是否触达展示上限） */
+  totalProcesses?: number;
+  /** 本次目录查询允许返回的最大执行流条数 */
+  processLimit?: number;
   routes: RouteSummary[];
   clusters: ClusterSummary[];
 }
@@ -262,6 +308,10 @@ export interface GraphPayload {
   nodes: GraphNodeData[];
   edges: GraphEdgeData[];
   summary?: {
+    /** 符号调用图当前展示模式（实时多步执行流 / 1 跳上下游影响） */
+    viewMode?: SymbolGraphViewMode;
+    /** 实时追踪是否触达深度或节点数量上限 */
+    traceTruncated?: boolean;
     risk?: string;
     impactedCount?: number;
     linkedFlows?: string[];
@@ -318,14 +368,15 @@ export interface LinkedBusinessFlowRef {
   triggerKind?: BusinessTriggerKind;
 }
 
-/** 后台暗线入口（定时任务 / 消息队列消费者 / 事件监听器） */
+/** 后台暗线入口（定时任务 / XXL-JOB / Quartz / 消息队列消费者 / 事件监听器） */
 export interface BackgroundEntry {
   kind: 'cron' | 'event' | 'webhook';
   name: string;
   trigger: string;
   filePath: string;
   line: number;
-  framework: 'spring' | 'express_node';
+  /** 识别出的后台任务或监听框架（如 spring / xxl-job / quartz / express_node） */
+  framework: 'spring' | 'xxl-job' | 'quartz' | 'express_node' | string;
 }
 
 /** 自动识别出的子项目或前后端模块目录 */
@@ -362,6 +413,8 @@ export interface ProjectOverviewSnapshot {
   repoPath: string;
   repoName: string;
   indexed: boolean;
+  /** 组合项目成员文件夹映射（仅 group:<id> 返回） */
+  members?: WorkspaceGroupFolder[];
   savedOverview?: ProjectBusinessOverview;
   subprojects: DetectedSubproject[];
   pairedRoutes: CrossEndRoutePair[];
@@ -387,6 +440,16 @@ export interface BusinessCodeRef {
   role?: string;
 }
 
+/** 业务步骤涉及的数据来源（数据表 / 字典 / 接口 / 时序库及筛选口径） */
+export interface BusinessDataSource {
+  /** 来源名称，例如表名 `t_well_history`、字典 `well_site_type` 或接口路径 */
+  source: string;
+  /** 涉及的关键字段名列表 */
+  fields?: string[];
+  /** 查询、过滤、排序、时间窗或去重口径说明 */
+  filter?: string;
+}
+
 export interface BusinessFlowStep {
   id: string;
   title: string;
@@ -395,6 +458,18 @@ export interface BusinessFlowStep {
   condition?: string;
   isErrorPath?: boolean;
   collapsedNoise?: string[];
+  /** 取数来源：表名、字典编码或数据源及其关键字段、过滤口径 */
+  dataSources?: BusinessDataSource[];
+  /** 当前步骤消费的输入字段或用户操作参数列表 */
+  inputs?: string[];
+  /** 当前步骤产出的输出字段或返回值列表 */
+  outputs?: string[];
+  /** 核心计算、汇总或换算公式（精确到字段级运算，供前后端互相核对） */
+  formula?: string;
+  /** 关键业务规则、单位换算、阈值判断、空值兜底或字段契约差异说明 */
+  rules?: string[];
+  /** 页面/Canvas/图表呈现与交互联动说明（只写字段如何驱动展示，不写渲染框架细节） */
+  uiEffect?: string;
   codeRefs: BusinessCodeRef[];
   /** 步骤规则的可信度等级 */
   confidence?: StepConfidence;
@@ -430,6 +505,12 @@ export interface BusinessFlow {
   updatedAt: string;
   steps: BusinessFlowStep[];
   edges: BusinessFlowEdge[];
+  /** 保存或核对时各锚定源码文件的 16 位 SHA-256 指纹，用于文件级精准标脏 */
+  fileHashes?: Record<string, string>;
+  /** 动态检测出内容已变更或缺失的源码文件路径列表 */
+  changedFiles?: string[];
+  /** 动态计算出的受变更源码影响的步骤 ID 列表 */
+  changedStepIds?: string[];
   stale?: boolean;
   staleReason?: string;
 }

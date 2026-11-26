@@ -11,9 +11,25 @@ import {
   detectFrontendProxyPrefixes,
 } from './frontend-routes.js';
 
-const MAX_BACKEND_FILES = 600;
+const MAX_BACKEND_FILES = 1500;
+const MAX_JAVA_FILES = 3000;
+const MAX_JAVA_WALK = 20000;
 const MAX_BACKEND_FILE_BYTES = 512 * 1024;
-const DEFAULT_STRIP_PREFIXES = ['/api/v1', '/api', '/v1'];
+const MAX_CONFIG_FILES = 120;
+const MAX_CONFIG_FILE_BYTES = 128 * 1024;
+const DEFAULT_STRIP_PREFIXES = [
+  '/api/v1',
+  '/api',
+  '/v1',
+  '/prod-api',
+  '/dev-api',
+  '/admin-api',
+  '/app-api',
+];
+
+// 优先纳入扫描队列的 Java 入口类文件命名特征，避免被大量 DTO/Entity 挤出数量上限
+const PRIORITY_JAVA_RE =
+  /(?:Controller|Resource|Endpoint|Api|Action|Web|Job|Task|Schedule|Handler|Listener|Consumer|Mq|Event|Callback|Webhook|Application|Starter)/i;
 
 const SUBPROJECT_SKIP_DIRS = new Set([
   'src',
@@ -78,6 +94,12 @@ function lineAt(content: string, offset: number): number {
     if (content.charCodeAt(i) === 10) line += 1;
   }
   return line;
+}
+
+/** 判断指定行是否为注释行（用于过滤注释里的伪注解） */
+function isCommentLine(lines: string[], lineNumber: number): boolean {
+  const trimmed = (lines[lineNumber - 1] ?? '').trim();
+  return trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*');
 }
 
 /**
@@ -174,59 +196,60 @@ async function inspectNodePackage(dirPath: string): Promise<{
   }
 }
 
-/** 判断指定目录中是否存在 Spring 注解特征 */
+/** 判断指定目录中是否存在 Spring / XXL-JOB 特征 */
 async function hasSpringIndicators(dirPath: string): Promise<boolean> {
+  const buildHintRe = /spring-boot|springframework|spring-web|spring-cloud|spring-mvc|xxl-job/i;
   const pom = await fs.readFile(path.join(dirPath, 'pom.xml'), 'utf8').catch(() => '');
-  if (/spring-boot|springframework/i.test(pom)) return true;
+  if (buildHintRe.test(pom)) return true;
   const gradle = await fs.readFile(path.join(dirPath, 'build.gradle'), 'utf8').catch(() => '');
-  if (/springframework|org\.springframework\.boot/i.test(gradle)) return true;
+  if (buildHintRe.test(gradle)) return true;
   const gradleKts = await fs.readFile(path.join(dirPath, 'build.gradle.kts'), 'utf8').catch(() => '');
-  if (/springframework|org\.springframework\.boot/i.test(gradleKts)) return true;
+  if (buildHintRe.test(gradleKts)) return true;
 
-  // 若构建文件未显式写出或缺少构建文件，再浅查前 20 个 Java 文件内容
+  // 若构建文件未显式写出或缺少构建文件，再浅查最多 60 个 Java 文件（优先 Controller / Job / Application）
   const javaDir = path.join(dirPath, 'src', 'main', 'java');
   if (!(await isDir(javaDir))) return false;
   const queue = [javaDir];
-  let checked = 0;
-  while (queue.length > 0 && checked < 20) {
+  const priorityCandidates: string[] = [];
+  const normalCandidates: string[] = [];
+
+  while (queue.length > 0 && priorityCandidates.length + normalCandidates.length < 300) {
     const cur = queue.shift()!;
     const entries = await fs.readdir(cur, { withFileTypes: true }).catch(() => []);
     for (const e of entries) {
       if (e.isDirectory()) {
         queue.push(path.join(cur, e.name));
       } else if (e.isFile() && e.name.endsWith('.java')) {
-        checked += 1;
-        const text = await fs.readFile(path.join(cur, e.name), 'utf8').catch(() => '');
-        if (/@(?:RestController|Controller|SpringBootApplication|RequestMapping|Scheduled)/.test(text)) {
-          return true;
+        const full = path.join(cur, e.name);
+        if (/(?:Controller|Application|Job|Config)/i.test(e.name)) {
+          priorityCandidates.push(full);
+        } else {
+          normalCandidates.push(full);
         }
-        if (checked >= 20) break;
       }
     }
+  }
+
+  const samples = [...priorityCandidates, ...normalCandidates].slice(0, 60);
+  const javaSpringRe =
+    /@(?:RestController|Controller|SpringBootApplication|RequestMapping|Scheduled|XxlJob|JobHandler|FeignClient|Service|Component|Configuration)\b|\bextends\s+(?:IJobHandler|QuartzJobBean)\b/;
+  for (const full of samples) {
+    const text = await fs.readFile(full, 'utf8').catch(() => '');
+    if (javaSpringRe.test(text)) return true;
   }
   return false;
 }
 
 /**
- * 扫描仓库根目录与 1~2 层子目录，自动识别前端、Java/Spring、Node/Express 等子模块与技术栈。
+ * 扫描仓库根目录与 1~3 层子目录，自动识别前端、多模块 Java/Spring、Node/Express 等子模块与技术栈：
+ * 遇到已包含 `src/main/java` 的叶子 Java 模块时不再向其内部深挖，而对父级聚合模块目录继续探查至第 3 层。
  */
 export async function detectSubprojects(repoPath: string): Promise<DetectedSubproject[]> {
   const realRoot = await fs.realpath(path.resolve(repoPath)).catch(() => path.resolve(repoPath));
-  const candidateDirs: string[] = [realRoot];
 
-  const level1 = (await fs.readdir(realRoot, { withFileTypes: true }).catch(() => []))
-    .filter(
-      (e) =>
-        e.isDirectory() &&
-        !SKIP_DIR_NAMES.has(e.name) &&
-        !SUBPROJECT_SKIP_DIRS.has(e.name) &&
-        !e.name.startsWith('.'),
-    )
-    .map((e) => path.join(realRoot, e.name));
-  candidateDirs.push(...level1);
-
-  for (const d1 of level1) {
-    const level2 = (await fs.readdir(d1, { withFileTypes: true }).catch(() => []))
+  const listSubdirs = async (parentDir: string): Promise<string[]> => {
+    const entries = await fs.readdir(parentDir, { withFileTypes: true }).catch(() => []);
+    return entries
       .filter(
         (e) =>
           e.isDirectory() &&
@@ -234,8 +257,24 @@ export async function detectSubprojects(repoPath: string): Promise<DetectedSubpr
           !SUBPROJECT_SKIP_DIRS.has(e.name) &&
           !e.name.startsWith('.'),
       )
-      .map((e) => path.join(d1, e.name));
+      .map((e) => path.join(parentDir, e.name));
+  };
+
+  const candidateDirs: string[] = [realRoot];
+  const level1 = await listSubdirs(realRoot);
+  candidateDirs.push(...level1);
+
+  for (const d1 of level1) {
+    // 叶子 Java 模块或前端模块内部不再向下展开子目录
+    if (await isDir(path.join(d1, 'src', 'main', 'java'))) continue;
+    const level2 = await listSubdirs(d1);
     candidateDirs.push(...level2);
+
+    for (const d2 of level2) {
+      if (await isDir(path.join(d2, 'src', 'main', 'java'))) continue;
+      const level3 = await listSubdirs(d2);
+      candidateDirs.push(...level3);
+    }
   }
 
   const results: DetectedSubproject[] = [];
@@ -293,7 +332,7 @@ export async function detectSubprojects(repoPath: string): Promise<DetectedSubpr
   return results;
 }
 
-/** 递归收集满足扩展名条件的源码文件 */
+/** 递归收集满足扩展名条件的 JS/TS 源码文件 */
 async function collectFilesByExt(
   realRoot: string,
   exts: Set<string>,
@@ -338,17 +377,300 @@ async function collectFilesByExt(
   return results.sort();
 }
 
-/** 从 Spring `@*Mapping(...)` 参数文本中解析首个路径字符串 */
-function parseSpringMappingPath(rawArgs: string | undefined): string {
+/**
+ * 优先级分桶收集 Java 源码文件：
+ * 遍历阶段不逐个 stat 以提升大型多模块项目遍历速度，并将 Controller / Job / Listener / Handler
+ * 等核心入口文件优先排在前面，防止被海量 Entity/DTO/VO 挤出 `MAX_JAVA_FILES` 上限。
+ */
+async function collectJavaFiles(realRoot: string): Promise<string[]> {
+  const priorityBucket: string[] = [];
+  const normalBucket: string[] = [];
+  const queue: string[] = [realRoot];
+  let walked = 0;
+
+  while (queue.length > 0 && walked < MAX_JAVA_WALK) {
+    const dir = queue.shift()!;
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (walked >= MAX_JAVA_WALK) break;
+      if (entry.isDirectory()) {
+        if (SKIP_DIR_NAMES.has(entry.name) || entry.name.startsWith('.')) continue;
+        const full = path.join(dir, entry.name);
+        const relPosix = toPosix(path.relative(realRoot, full));
+        if (/(^|\/)src\/test(\/|$)/i.test(relPosix)) continue;
+        queue.push(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (!entry.name.endsWith('.java') || /Test\.java$/i.test(entry.name)) continue;
+
+      walked += 1;
+      const full = path.join(dir, entry.name);
+      const relPosix = toPosix(path.relative(realRoot, full));
+      if (PRIORITY_JAVA_RE.test(relPosix)) {
+        priorityBucket.push(full);
+      } else {
+        normalBucket.push(full);
+      }
+    }
+  }
+
+  priorityBucket.sort();
+  normalBucket.sort();
+  return [...priorityBucket, ...normalBucket].slice(0, MAX_JAVA_FILES);
+}
+
+/** 规范化后端上下文/服务名前缀，过滤占位符与无效根路径 */
+function normalizeBackendPrefix(raw: string): string | null {
+  const cleaned = raw.trim().replace(/^['"]|['"]$/g, '').replace(/\/+$/, '');
+  if (!cleaned || cleaned === '/' || cleaned.includes('${') || /\s/.test(cleaned)) return null;
+  if (/^https?:\/\//i.test(cleaned)) return null;
+  const prefixed = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return prefixed.length >= 2 ? prefixed : null;
+}
+
+/** 从轻量 YAML 文本中提取 `server.servlet.context-path` 与 `spring.application.name` */
+function parseYamlPrefixes(text: string): string[] {
+  const found: string[] = [];
+  const stack: Array<{ indent: number; key: string }> = [];
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed === '---' || trimmed === '...') continue;
+
+    const indent = rawLine.length - rawLine.trimStart().length;
+    const kvMatch = trimmed.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+    if (!kvMatch) continue;
+
+    const key = kvMatch[1];
+    let valPart = kvMatch[2].trim();
+    // 剥离非引号包裹的行尾注释
+    if (valPart && !valPart.startsWith("'") && !valPart.startsWith('"')) {
+      valPart = valPart.replace(/\s+#.*$/, '').trim();
+    }
+
+    while (stack.length > 0 && stack[stack.length - 1].indent >= indent) {
+      stack.pop();
+    }
+
+    if (!valPart) {
+      stack.push({ indent, key });
+      continue;
+    }
+
+    const fullPath = [...stack.map((s) => s.key), key].join('.');
+    if (
+      fullPath === 'server.servlet.context-path' ||
+      key === 'server.servlet.context-path' ||
+      fullPath === 'spring.application.name' ||
+      key === 'spring.application.name'
+    ) {
+      const norm = normalizeBackendPrefix(valPart);
+      if (norm) found.push(norm);
+    }
+  }
+
+  return found;
+}
+
+/**
+ * 探测 Spring Boot / Spring Cloud 后端配置前缀（`server.servlet.context-path` 与 `spring.application.name`）：
+ * 扫描 `application*.yml/yaml/properties` 与 `bootstrap*.yml/yaml`，辅助多模块微服务跨端配对。
+ */
+export async function detectBackendContextPrefixes(repoPath: string): Promise<string[]> {
+  const realRoot = await fs.realpath(path.resolve(repoPath)).catch(() => path.resolve(repoPath));
+  const cfgRe = /^(?:application|bootstrap)(?:-[A-Za-z0-9_.-]+)?\.(?:yml|yaml|properties)$/i;
+  const configFiles: string[] = [];
+  const queue: string[] = [realRoot];
+
+  while (queue.length > 0 && configFiles.length < MAX_CONFIG_FILES) {
+    const dir = queue.shift()!;
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (SKIP_DIR_NAMES.has(entry.name) || entry.name.startsWith('.')) continue;
+        const full = path.join(dir, entry.name);
+        const relPosix = toPosix(path.relative(realRoot, full));
+        if (/(^|\/)src\/test(\/|$)/i.test(relPosix)) continue;
+        queue.push(full);
+        continue;
+      }
+      if (!entry.isFile() || !cfgRe.test(entry.name)) continue;
+      configFiles.push(path.join(dir, entry.name));
+      if (configFiles.length >= MAX_CONFIG_FILES) break;
+    }
+  }
+
+  const prefixes = new Set<string>();
+  for (const absFile of configFiles) {
+    const st = await fs.stat(absFile).catch(() => null);
+    if (!st || st.size > MAX_CONFIG_FILE_BYTES) continue;
+    const text = await fs.readFile(absFile, 'utf8').catch(() => '');
+    if (!text) continue;
+
+    if (absFile.endsWith('.properties')) {
+      const propRe =
+        /^[ \t]*(?:server\.servlet\.context-path|spring\.application\.name)\s*[=:]\s*([^\r\n#]+)/gm;
+      let m: RegExpExecArray | null;
+      while ((m = propRe.exec(text)) !== null) {
+        const norm = normalizeBackendPrefix(m[1]);
+        if (norm) prefixes.add(norm);
+      }
+    } else {
+      for (const p of parseYamlPrefixes(text)) {
+        prefixes.add(p);
+      }
+    }
+  }
+
+  return Array.from(prefixes).sort((a, b) => b.length - a.length);
+}
+
+/** 在 Java 源码中以括号配对方式安全提取注解 `( ... )` 内部参数（兼容嵌套括号与多行参数） */
+function readJavaParenArgs(content: string, openParenIdx: number, maxLen = 900): string | null {
+  if (content[openParenIdx] !== '(') return null;
+  const limit = Math.min(content.length, openParenIdx + maxLen);
+  let depth = 1;
+  let inQuote: '"' | "'" | null = null;
+
+  for (let i = openParenIdx + 1; i < limit; i += 1) {
+    const ch = content[i];
+    if (inQuote) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return content.slice(openParenIdx + 1, i);
+    }
+  }
+  return null;
+}
+
+/** 扫描并读取紧跟在注解名后面的可选 `( ... )` 参数块 */
+function readOptionalAnnotationArgs(
+  content: string,
+  afterNameIdx: number,
+): { rawArgs: string | undefined; endIdx: number } {
+  let i = afterNameIdx;
+  while (i < content.length && /[ \t\r\n]/.test(content[i])) i += 1;
+  if (content[i] !== '(') return { rawArgs: undefined, endIdx: afterNameIdx };
+  const args = readJavaParenArgs(content, i);
+  if (args === null) return { rawArgs: undefined, endIdx: i + 1 };
+  return { rawArgs: args, endIdx: i + args.length + 2 };
+}
+
+/** 收集 Java 文件内声明的 `static final String` 路径常量，用于拼接 `@RequestMapping(API_PREFIX)` */
+function collectJavaStringConstants(content: string): Map<string, string> {
+  const constMap = new Map<string, string>();
+  const constRe =
+    /\b(?:static\s+final|final\s+static)\s+String\s+([A-Za-z_]\w*)\s*=\s*"([^"\r\n]*)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = constRe.exec(content)) !== null) {
+    constMap.set(m[1], m[2]);
+  }
+  return constMap;
+}
+
+/** 按顶层逗号切分 Java 注解参数或数组元素 */
+function splitJavaTopLevel(text: string, sep: ',' | '+'): string[] {
+  const parts: string[] = [];
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let inString = false;
+  let start = 0;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === '{') braceDepth += 1;
+    else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
+    else if (parenDepth === 0 && braceDepth === 0 && ch === sep) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+/** 解析 Java 路径表达式（支持 `"..."` 字面量、`API_PREFIX` 常量引用及 `API_PREFIX + "/list"` 拼接） */
+function resolveJavaPathExpr(rawExpr: string, constMap: Map<string, string>): string {
+  let expr = rawExpr.trim();
+  if (!expr) return '';
+  if (expr.startsWith('{') && expr.endsWith('}')) {
+    const firstItem = splitJavaTopLevel(expr.slice(1, -1), ',')[0];
+    expr = firstItem ? firstItem.trim() : '';
+  }
+  if (!expr) return '';
+
+  let hasResolvedPiece = false;
+  let result = '';
+  for (const piece of splitJavaTopLevel(expr, '+')) {
+    const p = piece.trim();
+    if (!p) continue;
+    const strLit = p.match(/^"([^"]*)"$/);
+    if (strLit) {
+      result += strLit[1];
+      hasResolvedPiece = true;
+      continue;
+    }
+    if (/^[A-Za-z_]\w*$/.test(p) && constMap.has(p)) {
+      result += constMap.get(p)!;
+      hasResolvedPiece = true;
+    }
+  }
+  return hasResolvedPiece ? result.trim() : '';
+}
+
+/** 从 Spring `@*Mapping(...)` 参数文本中解析首个路径字符串（兼容常量与 `+` 拼接） */
+function parseSpringMappingPath(
+  rawArgs: string | undefined,
+  constMap: Map<string, string> = new Map(),
+): string {
   if (!rawArgs) return '';
-  const namedMatch = rawArgs.match(/\b(?:value|path)\s*=\s*(?:\{\s*)?(['"])([^'"]*)\1/);
-  if (namedMatch) return namedMatch[2].trim();
-  const directMatch = rawArgs.match(/^\s*(?:\{\s*)?(['"])([^'"]*)\1/);
-  if (directMatch) return directMatch[2].trim();
+  const args = splitJavaTopLevel(rawArgs, ',');
+  for (const arg of args) {
+    const trimmed = arg.trim();
+    if (!trimmed) continue;
+    const named = trimmed.match(/^(?:value|path)\s*=\s*([\s\S]+)$/);
+    if (named) {
+      return resolveJavaPathExpr(named[1], constMap);
+    }
+  }
+  const firstPositional = args[0]?.trim();
+  if (firstPositional && !/^[A-Za-z_]\w*\s*=/.test(firstPositional)) {
+    return resolveJavaPathExpr(firstPositional, constMap);
+  }
   return '';
 }
 
-/** 从 `@RequestMapping` 参数中解析 HTTP 方法 */
+/** 从 `@*Mapping` 参数中解析 HTTP 方法（未限制或指定多个 method 的 `@RequestMapping` 统一返回 `'ALL'`） */
 function parseSpringRequestMethod(annotationType: string, rawArgs: string | undefined): string {
   const lower = annotationType.toLowerCase();
   if (lower === 'getmapping') return 'GET';
@@ -357,10 +679,17 @@ function parseSpringRequestMethod(annotationType: string, rawArgs: string | unde
   if (lower === 'deletemapping') return 'DELETE';
   if (lower === 'patchmapping') return 'PATCH';
   if (rawArgs) {
-    const m = rawArgs.match(/RequestMethod\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)/i);
-    if (m) return m[1].toUpperCase();
+    const methods = new Set<string>();
+    const re = /RequestMethod\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(rawArgs)) !== null) {
+      methods.add(m[1].toUpperCase());
+    }
+    if (methods.size === 1) {
+      return Array.from(methods)[0];
+    }
   }
-  return 'GET';
+  return 'ALL';
 }
 
 /** 从注解所在行向下跳过其他注解与注释，提取紧邻的 Java 方法名 */
@@ -382,48 +711,78 @@ function findNextJavaMethodName(lines: string[], startLineIdx: number): string |
 }
 
 /**
- * 提取 Java Spring 项目的后端 REST 路由与后台暗线（`@Scheduled` 定时任务 / `@EventListener` / MQ 消费者）：
- * 1. 识别 `@RestController` / `@Controller` 类级别的 `@RequestMapping` 基础路径并拼接方法级映射；
- * 2. 同时扫描所有 `.java` 文件提取定时任务与事件/消息监听入口，避免业务分析漏掉无前端按钮的后端暗线。
+ * 提取 Java Spring 项目的后端 REST 路由与后台暗线入口：
+ * 1. 精准定位行首类声明（避开 Javadoc 中的 `class` 干扰）并解析 `@RequestMapping(API_PREFIX)` 常量；
+ * 2. 区分方法级与未限定 HTTP 动词的 `@RequestMapping`（映射为 `ALL`）；
+ * 3. 捕获 `@Scheduled`、XXL-JOB（`@XxlJob` / `@JobHandler` / `IJobHandler`）、Quartz 与常见 MQ/事件监听入口。
  */
 export async function extractJavaSpringEntries(
   repoPath: string,
 ): Promise<{ routes: RouteSummary[]; backgroundEntries: BackgroundEntry[] }> {
   const realRoot = await fs.realpath(path.resolve(repoPath)).catch(() => path.resolve(repoPath));
-  const javaFiles = await collectFilesByExt(realRoot, new Set(['.java']), { skipJavaTest: true });
+  const javaFiles = await collectJavaFiles(realRoot);
 
   const routes: RouteSummary[] = [];
   const backgroundEntries: BackgroundEntry[] = [];
 
   for (const absFile of javaFiles) {
+    const st = await fs.stat(absFile).catch(() => null);
+    if (!st || st.size > MAX_BACKEND_FILE_BYTES) continue;
     const content = await fs.readFile(absFile, 'utf8').catch(() => '');
     if (!content) continue;
+
     const relPosix = toPosix(path.relative(realRoot, absFile));
+    const baseFileName = path.basename(relPosix, '.java');
     const lines = content.split(/\r?\n/);
+    const constMap = collectJavaStringConstants(content);
+
+    // 精准匹配真正行首的 Java 类声明，避免顶部 Javadoc 注释里出现的 "class" 导致类级前缀错位
+    const classDeclMatch =
+      /^[ \t]*(?:(?:public|protected|private|abstract|final|static|sealed|non-sealed)\s+)*class\s+([A-Za-z_]\w*)/m.exec(
+        content,
+      );
+    const classDeclIdx = classDeclMatch ? classDeclMatch.index : content.length;
+    const className = classDeclMatch ? classDeclMatch[1] : baseFileName;
 
     // 1. 若当前类是 Spring Controller，则提取类级前缀与全部接口映射方法
     if (/@(?:RestController|Controller)\b/.test(content)) {
-      const classDeclMatch = /\b(?:public\s+)?class\s+[A-Za-z_]\w*/.exec(content);
-      const classDeclIdx = classDeclMatch ? classDeclMatch.index : content.length;
-
       let classBasePath = '';
-      const beforeClass = content.slice(0, classDeclIdx);
-      const classReqMatch = beforeClass.match(/@RequestMapping\s*(?:\(([\s\S]{0,260}?)\))?/);
-      if (classReqMatch) {
-        classBasePath = parseSpringMappingPath(classReqMatch[1]);
+      // 剥离类声明前的注释后再取最后一个类级 @RequestMapping，避免注释示例干扰
+      const beforeClassClean = content
+        .slice(0, classDeclIdx)
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/[^\n]*/g, '');
+      const classReqRe = /@RequestMapping\b/g;
+      let lastClassReq: RegExpExecArray | null = null;
+      let crm: RegExpExecArray | null;
+      while ((crm = classReqRe.exec(beforeClassClean)) !== null) {
+        lastClassReq = crm;
+      }
+      if (lastClassReq) {
+        const { rawArgs } = readOptionalAnnotationArgs(
+          beforeClassClean,
+          lastClassReq.index + lastClassReq[0].length,
+        );
+        classBasePath = parseSpringMappingPath(rawArgs, constMap);
       }
 
       const methodSection = content.slice(classDeclIdx);
-      const mappingRe = /@(GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|RequestMapping)\s*(?:\(([\s\S]{0,260}?)\))?/g;
+      const mappingRe =
+        /@(GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|RequestMapping)\b/g;
       let m: RegExpExecArray | null;
       while ((m = mappingRe.exec(methodSection)) !== null) {
-        const annType = m[1];
-        const rawArgs = m[2];
-        const method = parseSpringRequestMethod(annType, rawArgs);
-        const subPath = parseSpringMappingPath(rawArgs);
-        const fullPath = joinRoutePaths(classBasePath, subPath);
         const absOffset = classDeclIdx + m.index;
         const line = lineAt(content, absOffset);
+        if (isCommentLine(lines, line)) continue;
+
+        const annType = m[1];
+        const { rawArgs } = readOptionalAnnotationArgs(
+          methodSection,
+          m.index + m[0].length,
+        );
+        const method = parseSpringRequestMethod(annType, rawArgs);
+        const subPath = parseSpringMappingPath(rawArgs, constMap);
+        const fullPath = joinRoutePaths(classBasePath, subPath);
         const fnName = findNextJavaMethodName(lines, line - 1);
         const normalizedPath = normalizeApiPath(fullPath);
 
@@ -443,31 +802,103 @@ export async function extractJavaSpringEntries(
       }
     }
 
-    // 2. 扫描后台定时任务入口 (@Scheduled)
-    const scheduledRe = /@Scheduled\s*\(([^)]{0,220})\)/g;
+    // 2. 扫描 Spring @Scheduled 定时任务入口
+    const scheduledRe = /@Scheduled\b/g;
     let sm: RegExpExecArray | null;
     while ((sm = scheduledRe.exec(content)) !== null) {
       const line = lineAt(content, sm.index);
-      const fnName = findNextJavaMethodName(lines, line - 1) || path.basename(relPosix, '.java');
+      if (isCommentLine(lines, line)) continue;
+      const { rawArgs } = readOptionalAnnotationArgs(content, sm.index + sm[0].length);
+      const fnName = findNextJavaMethodName(lines, line - 1) || className;
       backgroundEntries.push({
         kind: 'cron',
         name: fnName,
-        trigger: sm[1].trim() || '@Scheduled',
+        trigger: rawArgs?.trim() || '@Scheduled',
         filePath: relPosix,
         line,
         framework: 'spring',
       });
     }
 
-    // 3. 扫描事件监听与消息队列消费入口
+    // 3. 扫描 XXL-JOB 方法级处理器（@XxlJob）
+    const xxlJobRe = /@XxlJob\b/g;
+    let xm: RegExpExecArray | null;
+    while ((xm = xxlJobRe.exec(content)) !== null) {
+      const line = lineAt(content, xm.index);
+      if (isCommentLine(lines, line)) continue;
+      const { rawArgs } = readOptionalAnnotationArgs(content, xm.index + xm[0].length);
+      const jobName = parseSpringMappingPath(rawArgs, constMap);
+      const fnName = findNextJavaMethodName(lines, line - 1);
+      backgroundEntries.push({
+        kind: 'cron',
+        name: fnName || jobName || className,
+        trigger: jobName ? `@XxlJob("${jobName}")` : '@XxlJob',
+        filePath: relPosix,
+        line,
+        framework: 'xxl-job',
+      });
+    }
+
+    // 4. 扫描 XXL-JOB 类级处理器（@JobHandler 与 extends IJobHandler，同文件去重合并）
+    const jobHandlerMatch = /@JobHandler\b/.exec(content);
+    const iJobMatch = /\bextends\s+(?:[A-Za-z_][\w.]*\.)?IJobHandler\b/.exec(content);
+    const validJobHandler =
+      jobHandlerMatch && !isCommentLine(lines, lineAt(content, jobHandlerMatch.index))
+        ? jobHandlerMatch
+        : null;
+    const validIJob =
+      iJobMatch && !isCommentLine(lines, lineAt(content, iJobMatch.index)) ? iJobMatch : null;
+
+    if (validJobHandler || validIJob) {
+      let jobName = '';
+      if (validJobHandler) {
+        const { rawArgs } = readOptionalAnnotationArgs(
+          content,
+          validJobHandler.index + validJobHandler[0].length,
+        );
+        jobName = parseSpringMappingPath(rawArgs, constMap);
+      }
+      const line = lineAt(content, (validJobHandler ?? validIJob)!.index);
+      backgroundEntries.push({
+        kind: 'cron',
+        name: className || jobName || baseFileName,
+        trigger: jobName ? `@JobHandler("${jobName}")` : 'extends IJobHandler',
+        filePath: relPosix,
+        line,
+        framework: 'xxl-job',
+      });
+    }
+
+    // 5. 扫描 Quartz 定时任务（QuartzJobBean 或 org.quartz.Job）
+    const quartzBeanMatch = /\bextends\s+(?:[A-Za-z_][\w.]*\.)?QuartzJobBean\b/.exec(content);
+    const quartzJobMatch =
+      /\borg\.quartz\./.test(content) && /\bimplements\s+[^{]*\bJob\b/.exec(content);
+    const qzHit = quartzBeanMatch || quartzJobMatch || null;
+    if (qzHit && !isCommentLine(lines, lineAt(content, qzHit.index))) {
+      const line = lineAt(content, qzHit.index);
+      backgroundEntries.push({
+        kind: 'cron',
+        name: className || baseFileName,
+        trigger: quartzBeanMatch ? 'extends QuartzJobBean' : 'implements Quartz Job',
+        filePath: relPosix,
+        line,
+        framework: 'quartz',
+      });
+    }
+
+    // 6. 扫描事件监听与消息队列消费入口（注解 + RocketMQListener 接口）
     const eventRe =
-      /@(TransactionalEventListener|EventListener|KafkaListener|RabbitListener|RocketMQMessageListener|JmsListener)\s*(?:\(([^)]{0,220})\))?/g;
+      /@(TransactionalEventListener|EventListener|KafkaListener|RabbitListener|RocketMQMessageListener|JmsListener|StreamListener|SqsListener|PulsarListener|RedisMessageListener)\b/g;
     let em: RegExpExecArray | null;
+    let hasEventAnnotation = false;
     while ((em = eventRe.exec(content)) !== null) {
       const line = lineAt(content, em.index);
-      const fnName = findNextJavaMethodName(lines, line - 1) || path.basename(relPosix, '.java');
+      if (isCommentLine(lines, line)) continue;
+      hasEventAnnotation = true;
       const annName = em[1];
-      const args = em[2]?.trim();
+      const { rawArgs } = readOptionalAnnotationArgs(content, em.index + em[0].length);
+      const args = rawArgs?.trim();
+      const fnName = findNextJavaMethodName(lines, line - 1) || className;
       backgroundEntries.push({
         kind: 'event',
         name: fnName,
@@ -476,6 +907,21 @@ export async function extractJavaSpringEntries(
         line,
         framework: 'spring',
       });
+    }
+
+    if (!hasEventAnnotation) {
+      const rocketIfMatch = /\bimplements\s+[^{]*\bRocketMQListener\s*</.exec(content);
+      if (rocketIfMatch && !isCommentLine(lines, lineAt(content, rocketIfMatch.index))) {
+        const line = lineAt(content, rocketIfMatch.index);
+        backgroundEntries.push({
+          kind: 'event',
+          name: className || baseFileName,
+          trigger: 'implements RocketMQListener',
+          filePath: relPosix,
+          line,
+          framework: 'spring',
+        });
+      }
     }
   }
 
@@ -687,14 +1133,36 @@ function stripCandidatePrefix(normPath: string, prefix: string): string | null {
   return null;
 }
 
+/** 判断前后端 HTTP 方法是否匹配（支持精确相等或 `ALL` 通配） */
+function methodsMatch(feMethod: string, beMethod: string, allowWildcard: boolean): boolean {
+  if (beMethod === feMethod) return true;
+  if (allowWildcard && (beMethod === 'ALL' || feMethod === 'ALL')) return true;
+  return false;
+}
+
+/** 按路径边界判断长路径是否在头部多出 1~2 个未知前缀段后与短路径完全一致 */
+function isStrictSuffixWithPrefixOffset(longerSegs: string[], shorterSegs: string[]): boolean {
+  const diff = longerSegs.length - shorterSegs.length;
+  if (diff < 1 || diff > 2) return false;
+  // 短路径至少包含 2 个段且包含至少 1 个非动态参数的静态段，防止单段通用路径误配
+  if (shorterSegs.length < 2 || !shorterSegs.some((seg) => seg !== '{param}')) return false;
+  for (let i = 0; i < shorterSegs.length; i += 1) {
+    if (longerSegs[diff + i] !== shorterSegs[i]) return false;
+  }
+  return true;
+}
+
 /**
- * 将前端 API 路由与后端路由按「HTTP 方法 + 归一化路径 + 代理前缀剥离」自动配对，
- * 并双向回写配对摘要到克隆后的 `RouteSummary` 中，方便目录树显示「全栈」标记和渲染跨端图谱。
+ * 将前端 API 路由与后端路由按三层策略自动配对：
+ * 1. Tier 1 精确匹配：HTTP 方法 + 归一化路径完全一致；
+ * 2. Tier 2 已知前缀剥离：支持单层或双层剥离（如先剥 `/prod-api` 再剥 `/czgs-report`）后匹配；
+ * 3. Tier 3 唯一后缀兜底：对于未知网关前缀（多出 1~2 段路径），仅当唯一命中 1 条后端路由时才配对。
  */
 export function pairFrontendAndBackendRoutes(
   frontendRoutesInput: RouteSummary[],
   backendRoutesInput: RouteSummary[],
   proxyPrefixes: string[] = [],
+  backendPrefixes: string[] = [],
 ): {
   paired: CrossEndRoutePair[];
   frontendOnly: CrossEndRoutePair[];
@@ -723,9 +1191,12 @@ export function pairFrontendAndBackendRoutes(
   });
 
   const stripCandidates = Array.from(
-    new Set([...proxyPrefixes, ...DEFAULT_STRIP_PREFIXES]),
+    new Set([...proxyPrefixes, ...backendPrefixes, ...DEFAULT_STRIP_PREFIXES]),
   ).sort((a, b) => b.length - a.length);
 
+  const backendSegsList = backendRoutes.map((be) =>
+    (be.normalizedPath || '/').split('/').filter(Boolean),
+  );
   const matchedBackendIndices = new Set<number>();
   const paired: CrossEndRoutePair[] = [];
   const frontendOnly: CrossEndRoutePair[] = [];
@@ -733,38 +1204,97 @@ export function pairFrontendAndBackendRoutes(
   for (const fe of frontendRoutes) {
     const feMethod = (fe.method || 'GET').toUpperCase();
     const feNorm = fe.normalizedPath || '/';
+    const feSegs = feNorm.split('/').filter(Boolean);
 
     let matchedIdx = -1;
     let matchKind: CrossEndRoutePair['matchKind'] = 'exact';
 
-    // 1. 优先精确匹配：METHOD + 归一化路径完全一致
-    for (let i = 0; i < backendRoutes.length; i += 1) {
-      const be = backendRoutes[i];
-      const beMethod = (be.method || 'GET').toUpperCase();
-      if (beMethod !== feMethod && beMethod !== 'ALL') continue;
-      if (be.normalizedPath === feNorm) {
-        matchedIdx = i;
-        matchKind = 'exact';
-        break;
+    // Tier 1：精确匹配（优先精确 HTTP 方法，其次允许 ALL 通配）
+    for (const allowWildcard of [false, true]) {
+      for (let i = 0; i < backendRoutes.length; i += 1) {
+        const be = backendRoutes[i];
+        const beMethod = (be.method || 'GET').toUpperCase();
+        if (!methodsMatch(feMethod, beMethod, allowWildcard)) continue;
+        if (be.normalizedPath === feNorm) {
+          matchedIdx = i;
+          matchKind = 'exact';
+          break;
+        }
+      }
+      if (matchedIdx >= 0) break;
+    }
+
+    // Tier 2a：单层已知前缀剥离（或两端各自剥离不同前缀后对齐）
+    if (matchedIdx < 0) {
+      outerSingle: for (const allowWildcard of [false, true]) {
+        for (const prefix of stripCandidates) {
+          const feStripped = stripCandidatePrefix(feNorm, prefix);
+          for (let i = 0; i < backendRoutes.length; i += 1) {
+            const be = backendRoutes[i];
+            const beMethod = (be.method || 'GET').toUpperCase();
+            if (!methodsMatch(feMethod, beMethod, allowWildcard)) continue;
+            const beNorm = be.normalizedPath || '/';
+            const beStripped = stripCandidatePrefix(beNorm, prefix);
+            if ((feStripped && feStripped === beNorm) || (beStripped && beStripped === feNorm)) {
+              matchedIdx = i;
+              matchKind = 'suffix_prefix_stripped';
+              break outerSingle;
+            }
+          }
+        }
       }
     }
 
-    // 2. 次优匹配：剥离常见代理/网关前缀（如 vite proxy `/api` -> 后端 `/orders`）
+    // Tier 2b：前端连续剥离 2 层已知前缀（如 /prod-api + /czgs-report）或前端后端分别剥离各自前缀
     if (matchedIdx < 0) {
-      outer: for (const prefix of stripCandidates) {
-        const feStripped = stripCandidatePrefix(feNorm, prefix);
-        for (let i = 0; i < backendRoutes.length; i += 1) {
-          const be = backendRoutes[i];
-          const beMethod = (be.method || 'GET').toUpperCase();
-          if (beMethod !== feMethod && beMethod !== 'ALL') continue;
-          const beNorm = be.normalizedPath || '/';
-          const beStripped = stripCandidatePrefix(beNorm, prefix);
-          if ((feStripped && feStripped === beNorm) || (beStripped && beStripped === feNorm)) {
-            matchedIdx = i;
-            matchKind = 'suffix_prefix_stripped';
-            break outer;
+      outerDouble: for (const allowWildcard of [false, true]) {
+        for (const p1 of stripCandidates) {
+          const fe1 = stripCandidatePrefix(feNorm, p1);
+          if (!fe1) continue;
+          for (const p2 of stripCandidates) {
+            if (p2 === p1) continue;
+            const fe2 = stripCandidatePrefix(fe1, p2);
+            for (let i = 0; i < backendRoutes.length; i += 1) {
+              const be = backendRoutes[i];
+              const beMethod = (be.method || 'GET').toUpperCase();
+              if (!methodsMatch(feMethod, beMethod, allowWildcard)) continue;
+              const beNorm = be.normalizedPath || '/';
+              const be2 = stripCandidatePrefix(beNorm, p2);
+              if ((fe2 && fe2 === beNorm) || (be2 && fe1 === be2)) {
+                matchedIdx = i;
+                matchKind = 'suffix_prefix_stripped';
+                break outerDouble;
+              }
+            }
           }
         }
+      }
+    }
+
+    // Tier 3：未知网关前缀唯一后缀兜底（多出 1~2 段前缀且仅命中唯一后端路由时才配对）
+    if (matchedIdx < 0) {
+      const exactHits: number[] = [];
+      const wildcardHits: number[] = [];
+      for (let i = 0; i < backendRoutes.length; i += 1) {
+        const be = backendRoutes[i];
+        const beMethod = (be.method || 'GET').toUpperCase();
+        const beSegs = backendSegsList[i];
+        const suffixMatched =
+          isStrictSuffixWithPrefixOffset(feSegs, beSegs) ||
+          isStrictSuffixWithPrefixOffset(beSegs, feSegs);
+        if (!suffixMatched) continue;
+        if (beMethod === feMethod) {
+          exactHits.push(i);
+        } else if (beMethod === 'ALL' || feMethod === 'ALL') {
+          wildcardHits.push(i);
+        }
+      }
+      if (exactHits.length === 1) {
+        matchedIdx = exactHits[0];
+        matchKind = 'suffix_prefix_stripped';
+      } else if (exactHits.length === 0 && wildcardHits.length === 1) {
+        matchedIdx = wildcardHits[0];
+        matchKind = 'suffix_prefix_stripped';
       }
     }
 

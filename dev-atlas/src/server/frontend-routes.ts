@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { RouteSummary } from '../shared/protocol.js';
 
-const MAX_API_ROUTES = 400;
+const MAX_API_ROUTES = 800;
 const MAX_API_FILE_BYTES = 300 * 1024;
 const MAX_CALLER_RESULTS = 15;
 
@@ -80,6 +80,39 @@ const SUBPROJECT_SKIP_SRC_NAMES = new Set([
   '__tests__',
 ]);
 
+// 常见前端请求实例标识符白名单，避免误抓 Map.get / URLSearchParams.get 等非接口调用
+const DEFAULT_HTTP_CLIENTS = [
+  'request',
+  'axios',
+  'http',
+  'service',
+  'api',
+  'client',
+  'httpClient',
+  'apiClient',
+  'defHttp',
+  'req',
+  'ajax',
+  'alova',
+  '$http',
+  '$axios',
+  'instance',
+  'server',
+];
+
+// Jeecg 等企业 Vue 脚手架常见的函数式请求方法名映射
+const ACTION_FN_METHODS: Record<string, string> = {
+  getAction: 'GET',
+  postAction: 'POST',
+  putAction: 'PUT',
+  deleteAction: 'DELETE',
+  downFile: 'GET',
+};
+
+// 模块内独立 API 文件命名特征（如 src/views/report/reportApi.ts 或 src/modules/order/api/index.ts）
+const MODULE_API_FILE_RE =
+  /(?:^|\/)(?:api|apis|services?|requests?)\/|(?:api|service|request)\.[jt]sx?$/i;
+
 /** 判断文件名是否为压缩或打包产物 */
 function isMinifiedFileName(fileName: string): boolean {
   return (
@@ -103,6 +136,244 @@ async function isFile(filePath: string): Promise<boolean> {
     .stat(filePath)
     .then((s) => s.isFile())
     .catch(() => false);
+}
+
+/** 转义正则特殊字符 */
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 在 JS/TS 文本中以引号、模板字符串和注释感知的方式查找配对结束括号下标：
+ * 用于安全读取嵌套对象字面量（如 vite proxy 块、axios 配置对象）和调用实参列表。
+ */
+function findMatchingDelimiter(
+  text: string,
+  openIdx: number,
+  openChar: '{' | '(',
+  closeChar: '}' | ')',
+  maxLen = 6000,
+): number {
+  if (text[openIdx] !== openChar) return -1;
+  const limit = Math.min(text.length, openIdx + maxLen);
+  const stack: string[] = [openChar];
+  let inQuote: "'" | '"' | null = null;
+  let inTemplate = false;
+
+  for (let i = openIdx + 1; i < limit; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (inQuote) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+
+    if (inTemplate) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        stack.push('${');
+        inTemplate = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '`') inTemplate = false;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      const nl = text.indexOf('\n', i + 2);
+      if (nl === -1) return -1;
+      i = nl;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const endComment = text.indexOf('*/', i + 2);
+      if (endComment === -1) return -1;
+      i = endComment + 1;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '`') {
+      inTemplate = true;
+      continue;
+    }
+
+    if (ch === '{' || ch === '(' || ch === '[') {
+      stack.push(ch);
+      continue;
+    }
+
+    if (ch === '}' || ch === ')' || ch === ']') {
+      const top = stack[stack.length - 1];
+      const matches =
+        (ch === '}' && (top === '{' || top === '${')) ||
+        (ch === ')' && top === '(') ||
+        (ch === ']' && top === '[');
+      if (matches) {
+        const popped = stack.pop();
+        if (stack.length === 0 && ch === closeChar) {
+          return i;
+        }
+        if (popped === '${') {
+          inTemplate = true;
+        }
+      }
+    }
+  }
+
+  return -1;
+}
+
+/** 提取从 `{` 开始的完整大括号代码块内容（不含外层花括号） */
+function extractBracedBlock(text: string, openBraceIdx: number, maxLen = 6000): string | null {
+  const closeIdx = findMatchingDelimiter(text, openBraceIdx, '{', '}', maxLen);
+  if (closeIdx < 0) return null;
+  return text.slice(openBraceIdx + 1, closeIdx);
+}
+
+/** 按顶层分隔符（如 `,` 或 `+`）安全切分 JS/TS 表达式，忽略引号、模板字符串和内嵌括号内的符号 */
+function splitTopLevel(expr: string, delimiter: ',' | '+'): string[] {
+  const parts: string[] = [];
+  const stack: string[] = [];
+  let inQuote: "'" | '"' | null = null;
+  let inTemplate = false;
+  let start = 0;
+
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    const next = expr[i + 1];
+
+    if (inQuote) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+
+    if (inTemplate) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        stack.push('${');
+        inTemplate = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '`') inTemplate = false;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      const nl = expr.indexOf('\n', i + 2);
+      if (nl === -1) break;
+      i = nl;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const endComment = expr.indexOf('*/', i + 2);
+      if (endComment === -1) break;
+      i = endComment + 1;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '`') {
+      inTemplate = true;
+      continue;
+    }
+
+    if (ch === '{' || ch === '(' || ch === '[') {
+      stack.push(ch);
+      continue;
+    }
+    if (ch === '}' || ch === ')' || ch === ']') {
+      const popped = stack.pop();
+      if (popped === '${') inTemplate = true;
+      continue;
+    }
+
+    if (stack.length === 0 && ch === delimiter) {
+      parts.push(expr.slice(start, i));
+      start = i + 1;
+    }
+  }
+
+  parts.push(expr.slice(start));
+  return parts;
+}
+
+/** 跳过空白与可选 TypeScript 泛型参数 `<...>`，定位函数调用左括号 `(` */
+function findCallOpenParen(content: string, startIdx: number): number {
+  let i = startIdx;
+  const limit = Math.min(content.length, startIdx + 240);
+  while (i < limit && /\s/.test(content[i])) i += 1;
+
+  if (content[i] === '<') {
+    let depth = 0;
+    while (i < limit) {
+      if (content[i] === '<') depth += 1;
+      else if (content[i] === '>') {
+        depth -= 1;
+        if (depth === 0) {
+          i += 1;
+          break;
+        }
+      }
+      i += 1;
+    }
+    while (i < limit && /\s/.test(content[i])) i += 1;
+  }
+
+  return content[i] === '(' ? i : -1;
+}
+
+/** 提取函数调用括号内的顶层实参列表 */
+function extractCallArgs(content: string, openParenIdx: number, maxLen = 1500): string[] {
+  const closeIdx = findMatchingDelimiter(content, openParenIdx, '(', ')', maxLen);
+  if (closeIdx < 0) return [];
+  const inner = content.slice(openParenIdx + 1, closeIdx);
+  return splitTopLevel(inner, ',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** 从对象字面量内部提取指定顶层属性的原始值表达式 */
+function extractObjectPropExpr(block: string, propName: string): string | null {
+  const segments = splitTopLevel(block, ',');
+  const propRe = new RegExp(`^(?:['"])${escapeRegExp(propName)}\\1\\s*:|^${escapeRegExp(propName)}\\s*:`);
+  for (const seg of segments) {
+    // 剥离属性前导注释，再判断属性名是否匹配
+    const cleaned = seg.replace(/^(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/, '').trim();
+    if (!cleaned) continue;
+    const match = cleaned.match(propRe);
+    if (!match) continue;
+    // 去除末尾单行/块注释
+    const rawVal = cleaned
+      .slice(match[0].length)
+      .replace(/\/\/[^\n]*$/, '')
+      .trim();
+    if (rawVal) return rawVal;
+  }
+  return null;
 }
 
 /** 递归收集指定目录下的前端源码文件，自动跳过构建产物、测试文件与第三方目录 */
@@ -208,66 +479,69 @@ async function hasFrontendPackageJson(dirPath: string): Promise<boolean> {
 }
 
 /**
- * 自动探测项目中所有前端根路径（兼容根目录直放 src，以及任意命名的如 UI/、web-ui/、frontend/ 等子目录）：
- * 1. 检查根目录及深度 1~2 层的子目录（跳过构建目录与源码内部子目录如 src/views）；
- * 2. 命中前端 package.json 依赖、前端视图源码信号或约定接口目录即纳入；
+ * 自动探测项目中所有前端根路径（兼容根目录直放 src，以及最多 3 层嵌套的任意命名子目录）：
+ * 1. 检查根目录及深度 1~3 层的子目录（跳过构建目录、源码内部目录与 Java 模块目录）；
+ * 2. 命中前端 package.json 依赖后不再继续向下钻取，否则继续探查下一层；
  * 3. 若根目录下存在 src/ 且无独立后端标记阻塞，也保留根目录以完全兼容老单仓结构。
  */
 export async function discoverFrontendRoots(repoPath: string): Promise<string[]> {
   const realRoot = await fs.realpath(path.resolve(repoPath)).catch(() => path.resolve(repoPath));
-  const candidates: string[] = [realRoot];
-
-  // 收集 1~2 层候选子目录，跳过常见源码内部目录和构建/隐藏目录
-  let level1: string[] = [];
-  try {
-    const entries = await fs.readdir(realRoot, { withFileTypes: true });
-    level1 = entries
-      .filter(
-        (e) =>
-          e.isDirectory() &&
-          !SKIP_DIR_NAMES.has(e.name) &&
-          !SUBPROJECT_SKIP_SRC_NAMES.has(e.name) &&
-          !e.name.startsWith('.'),
-      )
-      .map((e) => path.join(realRoot, e.name));
-  } catch {
-    level1 = [];
-  }
-  candidates.push(...level1);
-
-  for (const dir1 of level1) {
-    try {
-      const entries = await fs.readdir(dir1, { withFileTypes: true });
-      for (const e of entries) {
-        if (
-          e.isDirectory() &&
-          !SKIP_DIR_NAMES.has(e.name) &&
-          !SUBPROJECT_SKIP_SRC_NAMES.has(e.name) &&
-          !e.name.startsWith('.')
-        ) {
-          candidates.push(path.join(dir1, e.name));
-        }
-      }
-    } catch {
-      continue;
-    }
-  }
-
   const matched: string[] = [];
-  for (const dir of candidates) {
-    if (await hasFrontendPackageJson(dir)) {
-      matched.push(dir);
-      continue;
-    }
-    if (await hasFrontendSrcSignals(dir)) {
-      matched.push(dir);
-      continue;
-    }
+
+  const inspectDir = async (dir: string): Promise<{ hitPkg: boolean; hitFe: boolean }> => {
+    if (await hasFrontendPackageJson(dir)) return { hitPkg: true, hitFe: true };
+    if (await hasFrontendSrcSignals(dir)) return { hitPkg: false, hitFe: true };
     // 根目录存在 src/ 时保底纳入，兼容纯 API 封装无视图文件的轻前端测试/单仓项目
     if (dir === realRoot && (await isDirectory(path.join(realRoot, 'src')))) {
       const isPureJava = await isDirectory(path.join(realRoot, 'src', 'main', 'java'));
-      if (!isPureJava) {
-        matched.push(dir);
+      if (!isPureJava) return { hitPkg: false, hitFe: true };
+    }
+    return { hitPkg: false, hitFe: false };
+  };
+
+  const listCandidateChildren = async (parentDir: string): Promise<string[]> => {
+    try {
+      const entries = await fs.readdir(parentDir, { withFileTypes: true });
+      const children: string[] = [];
+      for (const e of entries) {
+        if (
+          !e.isDirectory() ||
+          SKIP_DIR_NAMES.has(e.name) ||
+          SUBPROJECT_SKIP_SRC_NAMES.has(e.name) ||
+          e.name.startsWith('.')
+        ) {
+          continue;
+        }
+        const child = path.join(parentDir, e.name);
+        if (await isDirectory(path.join(child, 'src', 'main', 'java'))) continue;
+        children.push(child);
+      }
+      return children;
+    } catch {
+      return [];
+    }
+  };
+
+  if ((await inspectDir(realRoot)).hitFe) {
+    matched.push(realRoot);
+  }
+
+  const level1 = await listCandidateChildren(realRoot);
+  for (const d1 of level1) {
+    const r1 = await inspectDir(d1);
+    if (r1.hitFe) matched.push(d1);
+    if (r1.hitPkg) continue;
+
+    const level2 = await listCandidateChildren(d1);
+    for (const d2 of level2) {
+      const r2 = await inspectDir(d2);
+      if (r2.hitFe) matched.push(d2);
+      if (r2.hitPkg) continue;
+
+      const level3 = await listCandidateChildren(d2);
+      for (const d3 of level3) {
+        const r3 = await inspectDir(d3);
+        if (r3.hitFe) matched.push(d3);
       }
     }
   }
@@ -309,6 +583,16 @@ export async function detectFrontendProxyPrefixes(repoPath: string): Promise<str
     'src/api/request.js',
     'src/api/index.ts',
     'src/api/index.js',
+    'src/router/axios.ts',
+    'src/router/axios.js',
+    'src/utils/axios.ts',
+    'src/utils/axios.js',
+    'src/utils/http/index.ts',
+    'src/utils/http/index.js',
+    'src/utils/http/axios/index.ts',
+    'src/utils/http/axios/index.js',
+    'src/config/axios/index.ts',
+    'src/config/axios/index.js',
   ];
 
   for (const feRoot of feRoots) {
@@ -316,16 +600,37 @@ export async function detectFrontendProxyPrefixes(repoPath: string): Promise<str
       const full = path.join(feRoot, cfg);
       const text = await fs.readFile(full, 'utf8').catch(() => '');
       if (!text) continue;
-      // 匹配 proxy: { '/api': { ... } } 或 '^/api': ...
-      const proxyBlockMatch = text.match(/\bproxy\s*:\s*\{([\s\S]{1,1600}?)\}/);
-      if (proxyBlockMatch) {
+
+      // 使用引号/括号感知的区块提取完整 proxy: { ... }，覆盖多代理规则与 pathRewrite
+      const proxyHeaderRe = /\bproxy\s*:\s*\{/g;
+      let pm: RegExpExecArray | null;
+      while ((pm = proxyHeaderRe.exec(text)) !== null) {
+        const openIdx = pm.index + pm[0].length - 1;
+        const block = extractBracedBlock(text, openIdx, 8000);
+        if (!block) continue;
         const keyRe = /(['"])(\^?\/[A-Za-z0-9_/-]+)\1\s*:/g;
         let m: RegExpExecArray | null;
-        while ((m = keyRe.exec(proxyBlockMatch[1])) !== null) {
+        while ((m = keyRe.exec(block)) !== null) {
           const norm = normalizePrefix(m[2]);
           if (norm) prefixes.add(norm);
         }
       }
+
+      // 独立匹配 pathRewrite: { '^/prod-api': '' }
+      const rewriteBlockRe = /\bpathRewrite\s*:\s*\{/g;
+      let rbm: RegExpExecArray | null;
+      while ((rbm = rewriteBlockRe.exec(text)) !== null) {
+        const openIdx = rbm.index + rbm[0].length - 1;
+        const block = extractBracedBlock(text, openIdx, 2000);
+        if (!block) continue;
+        const keyRe = /(['"])(\^?\/[A-Za-z0-9_/-]+)\1\s*:/g;
+        let m: RegExpExecArray | null;
+        while ((m = keyRe.exec(block)) !== null) {
+          const norm = normalizePrefix(m[2]);
+          if (norm) prefixes.add(norm);
+        }
+      }
+
       // 匹配 path.replace(/^\/api/, '') 里的前缀
       const rewriteRe = /\.replace\(\s*\/\^?\\\/([A-Za-z0-9_/-]+)\//g;
       let rm: RegExpExecArray | null;
@@ -338,8 +643,9 @@ export async function detectFrontendProxyPrefixes(repoPath: string): Promise<str
     for (const envName of envFiles) {
       const text = await fs.readFile(path.join(feRoot, envName), 'utf8').catch(() => '');
       if (!text) continue;
+      // 兼容直写前缀（/prod-api）与带协议域名的完整地址（http://localhost:8080/prod-api）
       const envRe =
-        /(?:VITE|VUE_APP|REACT_APP|NEXT_PUBLIC)_[A-Z0-9_]*(?:API|BASE|PREFIX)[A-Z0-9_]*\s*=\s*['"]?(\/[A-Za-z0-9_/-]+)['"]?/g;
+        /(?:VITE|VUE_APP|REACT_APP|NEXT_PUBLIC)_[A-Z0-9_]*(?:API|BASE|PREFIX)[A-Z0-9_]*\s*=\s*['"]?(?:https?:\/\/[^/\s'"#]+)?(\/[A-Za-z0-9_/-]+)['"]?/g;
       let m: RegExpExecArray | null;
       while ((m = envRe.exec(text)) !== null) {
         const norm = normalizePrefix(m[1]);
@@ -350,7 +656,7 @@ export async function detectFrontendProxyPrefixes(repoPath: string): Promise<str
     for (const reqFile of requestFiles) {
       const text = await fs.readFile(path.join(feRoot, reqFile), 'utf8').catch(() => '');
       if (!text) continue;
-      const baseRe = /\bbaseURL\s*:\s*(['"])(\/[A-Za-z0-9_/-]+)\1/g;
+      const baseRe = /\bbaseURL\s*[:=]\s*(['"])(?:https?:\/\/[^/'"]+)?(\/[A-Za-z0-9_/-]+)\1/g;
       let m: RegExpExecArray | null;
       while ((m = baseRe.exec(text)) !== null) {
         const norm = normalizePrefix(m[2]);
@@ -371,35 +677,47 @@ function lineNumberAt(content: string, offset: number): number {
   return line;
 }
 
-/** 向上回溯最多 12 行，提取包含当前请求调用的外层导出或局部函数名 */
+/** 向上回溯最多 18 行，提取包含当前请求调用的外层导出或局部函数名（兼容 TS 类型标注与多行参数） */
 function extractEnclosingFnName(lines: string[], callLineIdx: number): string | undefined {
-  const minIdx = Math.max(0, callLineIdx - 12);
+  const minIdx = Math.max(0, callLineIdx - 18);
   for (let i = callLineIdx; i >= minIdx; i -= 1) {
     const line = lines[i];
-    // export function foo(...) / function foo(...)
+    // export function foo(...) / export async function foo<T>(...): Promise<R>
     const fnMatch = line.match(
-      /\b(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/,
+      /\b(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/,
     );
     if (fnMatch) return fnMatch[1];
-    // export const foo = (...) => / const foo = function(...)
+
+    // export const foo: Type = (...) => / const foo = async (...): Promise<T> => / const foo = function
     const varMatch = line.match(
-      /\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
+      /\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s*)?(?:<[^=]+?>\s*)?(?:\([^)]*\)(?:\s*:\s*[^=>{]+)?\s*=>|[A-Za-z_$][\w$]*\s*=>|function\b)/,
     );
     if (varMatch) return varMatch[1];
-    const varFnMatch = line.match(
-      /\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function\b/,
+
+    // 多行参数箭头函数声明头：export const foo = async (\n ... \n): Promise<T> => {
+    const multiArrowHead = line.match(
+      /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s*)?(?:<[^(\n]+>\s*)?\(/,
     );
-    if (varFnMatch) return varFnMatch[1];
-    // 对象方法简写：fetchInfo(query) { 或 fetchInfo: (query) =>
-    const objMethodMatch = line.match(/^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/);
+    if (multiArrowHead) {
+      const lookEnd = Math.min(callLineIdx, i + 6);
+      const headSlice = lines.slice(i, lookEnd + 1).join('\n');
+      if (/=>/.test(headSlice)) return multiArrowHead[1];
+    }
+
+    // 对象方法简写（含可选 TS 返回类型）：fetchInfo(query): Promise<any> { 或 fetchInfo: (query) =>
+    const objMethodMatch = line.match(
+      /^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)(?:\s*:\s*[^{\n]+)?\s*\{/,
+    );
     if (
       objMethodMatch &&
-      !['if', 'for', 'while', 'switch', 'catch', 'return'].includes(objMethodMatch[1])
+      !['if', 'for', 'while', 'switch', 'catch', 'return', 'constructor'].includes(
+        objMethodMatch[1],
+      )
     ) {
       return objMethodMatch[1];
     }
     const objArrowMatch = line.match(
-      /^\s*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
+      /^\s*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s*)?(?:\([^)]*\)(?:\s*:\s*[^=>{]+)?\s*=>|[A-Za-z_$][\w$]*\s*=>)/,
     );
     if (objArrowMatch) return objArrowMatch[1];
   }
@@ -416,23 +734,346 @@ function normalizeUrl(rawUrl: string): string {
 /** 判断提取到的 URL 是否像真实的 HTTP/API 路径 */
 function looksLikeApiUrl(url: string): boolean {
   if (!url || url.length < 2) return false;
+  // 过滤示例代码或注释中的省略占位符（如 '/...'、'...'、'/…'）
+  if (/^\/?(?:\.{2,}|…)$/.test(url)) return false;
   if (url.startsWith('/') || url.startsWith('http://') || url.startsWith('https://')) return true;
   if (url.includes('/') && !url.startsWith('./') && !url.startsWith('../')) return true;
   if (/^\$\{[^}]+\}\//.test(url)) return true;
   return false;
 }
 
+/**
+ * 剥离 JS/TS 源码中的单行与块级注释，同时以空格等长替换非换行字符：
+ * 1. 准确跳过字符串、模板字符串（含 `${...}` 插值）与正则字面量中的 `//` / `/*`；
+ * 2. 完整保留 `\r` 与 `\n`，确保剥离注释后所有字符偏移和 1-based 行号完全不变。
+ */
+function stripJsCommentsPreserveLines(content: string): string {
+  const out: string[] = [];
+  const stack: string[] = [];
+  let inQuote: "'" | '"' | null = null;
+  let inTemplate = false;
+  let inRegex = false;
+  let inRegexClass = false;
+  let canStartRegex = true;
+
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i];
+    const next = content[i + 1];
+
+    if (inQuote) {
+      out.push(ch);
+      if (ch === '\\' && i + 1 < content.length) {
+        out.push(content[i + 1]);
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+        canStartRegex = false;
+      }
+      continue;
+    }
+
+    if (inTemplate) {
+      if (ch === '\\' && i + 1 < content.length) {
+        out.push(ch, content[i + 1]);
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        out.push('${');
+        stack.push('${');
+        inTemplate = false;
+        canStartRegex = true;
+        i += 1;
+        continue;
+      }
+      out.push(ch);
+      if (ch === '`') {
+        inTemplate = false;
+        canStartRegex = false;
+      }
+      continue;
+    }
+
+    if (inRegex) {
+      out.push(ch);
+      if (ch === '\\' && i + 1 < content.length) {
+        out.push(content[i + 1]);
+        i += 1;
+        continue;
+      }
+      if (ch === '[') {
+        inRegexClass = true;
+        continue;
+      }
+      if (ch === ']' && inRegexClass) {
+        inRegexClass = false;
+        continue;
+      }
+      if (ch === '/' && !inRegexClass) {
+        inRegex = false;
+        canStartRegex = false;
+      }
+      if (ch === '\n' || ch === '\r') {
+        inRegex = false;
+        inRegexClass = false;
+        canStartRegex = true;
+      }
+      continue;
+    }
+
+    // 单行注释：保留换行符，其余替换为空格
+    if (ch === '/' && next === '/') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < content.length && content[i] !== '\n' && content[i] !== '\r') {
+        out.push(' ');
+        i += 1;
+      }
+      if (i < content.length) {
+        out.push(content[i]);
+      }
+      continue;
+    }
+
+    // 块级注释：保留其中的换行与回车，其余替换为空格
+    if (ch === '/' && next === '*') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < content.length) {
+        const c = content[i];
+        if (c === '*' && content[i + 1] === '/') {
+          out.push(' ', ' ');
+          i += 1;
+          break;
+        }
+        out.push(c === '\n' || c === '\r' ? c : ' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      out.push(ch);
+      continue;
+    }
+
+    if (ch === '`') {
+      inTemplate = true;
+      out.push(ch);
+      continue;
+    }
+
+    if (ch === '/' && canStartRegex) {
+      inRegex = true;
+      inRegexClass = false;
+      out.push(ch);
+      continue;
+    }
+
+    if (ch === '{' || ch === '(' || ch === '[') {
+      stack.push(ch);
+      canStartRegex = true;
+      out.push(ch);
+      continue;
+    }
+
+    if (ch === '}' || ch === ')' || ch === ']') {
+      const popped = stack.pop();
+      if (popped === '${') {
+        inTemplate = true;
+      }
+      canStartRegex = ch === '}';
+      out.push(ch);
+      continue;
+    }
+
+    out.push(ch);
+    if (!/\s/.test(ch)) {
+      if (/[=,:;!?&|^~+\-*%<>]/.test(ch)) {
+        canStartRegex = true;
+      } else if (/[A-Za-z0-9_$]/.test(ch)) {
+        // return / typeof / yield 等关键字后允许直接跟正则字面量
+        const tail = content.slice(Math.max(0, i - 10), i + 1);
+        canStartRegex =
+          /(?:^|[^A-Za-z0-9_$])(?:return|throw|case|typeof|void|delete|in|of|yield|await|else|do)$/.test(
+            tail,
+          );
+      } else {
+        canStartRegex = false;
+      }
+    }
+  }
+
+  return out.join('');
+}
+
+/** 收集同文件内的字符串常量与枚举/常量对象映射（如 `const BASE = '/api'`、`enum Api { List = '/...' }`） */
+function collectLocalUrlConstants(content: string): {
+  constMap: Map<string, string>;
+  memberMap: Map<string, string>;
+} {
+  const constMap = new Map<string, string>();
+  const memberMap = new Map<string, string>();
+
+  // 1. 提取单行字符串常量声明（按出现顺序支持前面常量被后续常量引用）
+  const scalarRe =
+    /\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*string)?\s*=\s*([^\n;]+)/g;
+  let sm: RegExpExecArray | null;
+  while ((sm = scalarRe.exec(content)) !== null) {
+    const varName = sm[1];
+    const rhs = sm[2].replace(/\/\/[^\n]*$/, '').trim();
+    if (!rhs || rhs.startsWith('{') || rhs.startsWith('(') || rhs.startsWith('[')) continue;
+    const resolved = resolveJsUrlExpr(rhs, constMap, memberMap);
+    if (resolved && looksLikeApiUrl(resolved)) {
+      constMap.set(varName, resolved);
+    }
+  }
+
+  // 2. 提取 TypeScript enum 与常量对象（如 enum Api { List = '/...' } / const Api = { List: '/...' }）
+  const enumHeaderRe = /\b(?:export\s+)?enum\s+([A-Za-z_$][\w$]*)\s*\{/g;
+  let em: RegExpExecArray | null;
+  while ((em = enumHeaderRe.exec(content)) !== null) {
+    const enumName = em[1];
+    const body = extractBracedBlock(content, em.index + em[0].length - 1, 6000);
+    if (!body) continue;
+    for (const seg of splitTopLevel(body, ',')) {
+      const cleaned = seg.replace(/^(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/, '').trim();
+      const kv = cleaned.match(/^([A-Za-z_$][\w$]*)\s*=\s*([\s\S]+)$/);
+      if (!kv) continue;
+      const val = resolveJsUrlExpr(kv[2].replace(/\/\/[^\n]*$/, '').trim(), constMap, memberMap);
+      if (val) memberMap.set(`${enumName}.${kv[1]}`, val);
+    }
+  }
+
+  const objHeaderRe =
+    /\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=]+)?\s*=\s*\{/g;
+  let om: RegExpExecArray | null;
+  while ((om = objHeaderRe.exec(content)) !== null) {
+    const objName = om[1];
+    const body = extractBracedBlock(content, om.index + om[0].length - 1, 6000);
+    if (!body) continue;
+    for (const seg of splitTopLevel(body, ',')) {
+      const cleaned = seg.replace(/^(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/, '').trim();
+      const kv = cleaned.match(/^(?:['"]?)([A-Za-z_$][\w$]*)(?:['"]?)\s*:\s*([\s\S]+)$/);
+      if (!kv) continue;
+      const val = resolveJsUrlExpr(kv[2].replace(/\/\/[^\n]*$/, '').trim(), constMap, memberMap);
+      if (val) memberMap.set(`${objName}.${kv[1]}`, val);
+    }
+  }
+
+  return { constMap, memberMap };
+}
+
+/**
+ * 解析 JS/TS 请求路径表达式（兼容字面量、模板字符串、本地常量/枚举引用及 `+` 字符串拼接）：
+ * 对模板字符串中未知的动态插值（如 `${id}`）必须原样保留，仅替换已解析出的常量引用。
+ */
+function resolveJsUrlExpr(
+  rawExpr: string,
+  constMap: Map<string, string>,
+  memberMap: Map<string, string>,
+): string {
+  const expr = rawExpr.replace(/\s+as\s+[A-Za-z_$][\w$<>\[\]\s|&]*$/, '').trim();
+  if (!expr) return '';
+
+  const parts = splitTopLevel(expr, '+');
+  if (parts.length === 1) {
+    const single = parts[0].trim();
+    const quoteMatch = single.match(/^(['"])((?:\\.|(?!\1)[\s\S])*)\1$/);
+    if (quoteMatch) return quoteMatch[2];
+
+    const tplMatch = single.match(/^`((?:\\.|[^`])*)`$/);
+    if (tplMatch) {
+      return tplMatch[1].replace(/\$\{([^}]+)\}/g, (full, inner) => {
+        const key = String(inner).trim();
+        if (constMap.has(key)) return constMap.get(key)!;
+        if (memberMap.has(key)) return memberMap.get(key)!;
+        return full;
+      });
+    }
+
+    if (/^[A-Za-z_$][\w$]*$/.test(single)) {
+      return constMap.get(single) ?? '';
+    }
+    const memMatch = single.match(/^([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)$/);
+    if (memMatch) {
+      return memberMap.get(`${memMatch[1]}.${memMatch[2]}`) ?? '';
+    }
+    return '';
+  }
+
+  // 多段 `+` 拼接：至少有一段能解析出静态片段/已知常量，未知变量段统一占位为 ${param}
+  let hasStaticAnchor = false;
+  let combined = '';
+  for (const part of parts) {
+    const p = part.trim();
+    if (!p) continue;
+    const resolvedPart = resolveJsUrlExpr(p, constMap, memberMap);
+    if (resolvedPart) {
+      hasStaticAnchor = true;
+      combined += resolvedPart;
+    } else {
+      combined += '${param}';
+    }
+  }
+
+  return hasStaticAnchor ? combined : '';
+}
+
+/** 收集当前文件内所有 HTTP 请求客户端标识符（内置白名单 + 导入自请求相关模块的名称） */
+function collectKnownHttpClients(content: string): string[] {
+  const clients = new Set<string>(DEFAULT_HTTP_CLIENTS);
+
+  const importRe =
+    /\bimport\s+([\s\S]{1,220}?)\s+from\s+(['"])([^'"]+)\2/g;
+  let im: RegExpExecArray | null;
+  while ((im = importRe.exec(content)) !== null) {
+    const spec = im[3];
+    if (!/(?:request|axios|http|fetch|service|ajax|alova)/i.test(spec)) continue;
+    const clause = im[1].trim();
+    const defMatch = clause.match(/^([A-Za-z_$][\w$]*)(?:\s*,|$)/);
+    if (defMatch && defMatch[1] !== 'type') clients.add(defMatch[1]);
+    const namedMatch = clause.match(/\{([^}]+)\}/);
+    if (namedMatch) {
+      for (const item of namedMatch[1].split(',')) {
+        const aliasMatch = item.trim().match(/(?:[A-Za-z_$][\w$]*\s+as\s+)?([A-Za-z_$][\w$]*)$/);
+        if (aliasMatch && !ACTION_FN_METHODS[aliasMatch[1]] && aliasMatch[1] !== 'httpAction') {
+          clients.add(aliasMatch[1]);
+        }
+      }
+    }
+  }
+
+  const reqRe =
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*(['"])([^'"]+)\2\s*\)/g;
+  let rm: RegExpExecArray | null;
+  while ((rm = reqRe.exec(content)) !== null) {
+    if (/(?:request|axios|http|fetch|service|ajax|alova)/i.test(rm[3])) {
+      clients.add(rm[1]);
+    }
+  }
+
+  return Array.from(clients).sort((a, b) => b.length - a.length);
+}
+
 /** 从单个源码文件文本中提取前端 API 请求定义 */
 function parseApiRoutesFromText(relPath: string, content: string): RouteSummary[] {
+  // 先剥离 JS/TS 注释（等长空格替换），防止注释里的示例代码（如 axios.post('/...')）被误判为接口路由
+  const code = stripJsCommentsPreserveLines(content);
   const found: RouteSummary[] = [];
-  const lines = content.split(/\r?\n/);
+  const lines = code.split(/\r?\n/);
   const dedup = new Set<string>();
+  const { constMap, memberMap } = collectLocalUrlConstants(code);
+  const clientAlternation = collectKnownHttpClients(code).map(escapeRegExp).join('|');
 
   const pushRoute = (method: string, rawUrl: string, offset: number) => {
     const url = normalizeUrl(rawUrl);
     if (!looksLikeApiUrl(url)) return;
     const upperMethod = method.toUpperCase();
-    const line = lineNumberAt(content, offset);
+    const line = lineNumberAt(code, offset);
     const fnName = extractEnclosingFnName(lines, line - 1);
     const routeLabel = `${upperMethod} ${url}`;
     const key = `${routeLabel}|${relPath}|${fnName || line}`;
@@ -452,34 +1093,104 @@ function parseApiRoutesFromText(relPath: string, content: string): RouteSummary[
     });
   };
 
-  // 模式 1：对象配置式调用 request({ ... }) / axios({ ... }) / http({ ... }) / service({ ... })
-  const objCallRe =
-    /\b(?:request|axios|http|service|api|client|httpClient|apiClient)\s*\(\s*\{([\s\S]{1,700}?)\}\s*\)/g;
   let match: RegExpExecArray | null;
-  while ((match = objCallRe.exec(content)) !== null) {
-    const block = match[1];
-    const urlMatch = block.match(/\burl\s*:\s*(['"`])((?:\\.|(?!\1).)+)\1/);
-    if (!urlMatch) continue;
-    const methodMatch = block.match(/\bmethod\s*:\s*(['"`])([a-zA-Z]+)\1/);
-    const method = methodMatch ? methodMatch[2] : 'GET';
-    pushRoute(method, urlMatch[2], match.index);
+
+  // 模式 1：对象配置式调用 client({ url: ... }) / client.request({ ... }) / this.$http({ ... })
+  const objCallRe = new RegExp(
+    `(?:this\\.(?=\\$)|(?<![A-Za-z0-9_$.]))(?:${clientAlternation})(?:\\.request)?\\s*(?:<[^()\\n]{1,160}>)?\\s*\\(\\s*\\{`,
+    'g',
+  );
+  while ((match = objCallRe.exec(code)) !== null) {
+    const openBraceIdx = match.index + match[0].length - 1;
+    const block = extractBracedBlock(code, openBraceIdx, 4000);
+    if (!block) continue;
+    const urlExpr = extractObjectPropExpr(block, 'url');
+    if (!urlExpr) continue;
+    const resolvedUrl = resolveJsUrlExpr(urlExpr, constMap, memberMap);
+    if (!resolvedUrl) continue;
+    const methodExpr = extractObjectPropExpr(block, 'method');
+    const methodLit = methodExpr?.match(/^(['"`])([a-zA-Z]+)\1$/)?.[2];
+    pushRoute(methodLit || 'GET', resolvedUrl, match.index);
   }
 
-  // 模式 2：快捷方法调用 axios.get('/...') / request.post('/...') / http.delete(`/...`)
-  const shortCallRe =
-    /\b(?:request|axios|http|service|api|client|httpClient|apiClient)\.(get|post|put|delete|patch|head|options)\s*(?:<[^>]+>)?\s*\(\s*(['"`])((?:\\.|(?!\2).)+)\2/gi;
-  while ((match = shortCallRe.exec(content)) !== null) {
-    pushRoute(match[1], match[3], match.index);
+  // 模式 2：方法快捷式（兼容 Vben/芋道对象首参 `defHttp.get({ url: Api.List })` 与传统 `axios.post('/...')`）
+  const shortCallRe = new RegExp(
+    `(?:this\\.(?=\\$)|(?<![A-Za-z0-9_$.]))(?:${clientAlternation})\\.(get|post|put|delete|patch|head|options|download|upload)\\b`,
+    'gi',
+  );
+  while ((match = shortCallRe.exec(code)) !== null) {
+    const openParenIdx = findCallOpenParen(code, match.index + match[0].length);
+    if (openParenIdx < 0) continue;
+    const args = extractCallArgs(code, openParenIdx, 2500);
+    if (args.length === 0) continue;
+
+    const rawVerb = match[1].toLowerCase();
+    let method =
+      rawVerb === 'download' ? 'GET' : rawVerb === 'upload' ? 'POST' : rawVerb.toUpperCase();
+    let rawUrl = '';
+
+    if (args[0].startsWith('{')) {
+      const innerObj = extractBracedBlock(args[0], 0, 2500);
+      if (!innerObj) continue;
+      const urlExpr = extractObjectPropExpr(innerObj, 'url');
+      if (!urlExpr) continue;
+      rawUrl = resolveJsUrlExpr(urlExpr, constMap, memberMap);
+      const methodExpr = extractObjectPropExpr(innerObj, 'method');
+      const methodLit = methodExpr?.match(/^(['"`])([a-zA-Z]+)\1$/)?.[2];
+      if (methodLit) method = methodLit.toUpperCase();
+    } else {
+      rawUrl = resolveJsUrlExpr(args[0], constMap, memberMap);
+    }
+
+    if (rawUrl) pushRoute(method, rawUrl, match.index);
   }
 
-  // 模式 3：原生 fetch('/api/...') 或 fetch(`/api/...`, { method: 'POST' })
-  const fetchCallRe =
-    /\bfetch\s*\(\s*(['"`])((?:\\.|(?!\1).)+)\1(?:\s*,\s*\{([\s\S]{0,300}?)\})?/g;
-  while ((match = fetchCallRe.exec(content)) !== null) {
-    const opts = match[3] || '';
-    const methodMatch = opts.match(/\bmethod\s*:\s*(['"`])([a-zA-Z]+)\1/);
-    const method = methodMatch ? methodMatch[2] : 'GET';
-    pushRoute(method, match[2], match.index);
+  // 模式 3：函数式请求封装（Jeecg 等：getAction / postAction / putAction / deleteAction / downFile / httpAction）
+  const actionFnRe =
+    /(?<![A-Za-z0-9_$.])(getAction|postAction|putAction|deleteAction|downFile|httpAction)\b/g;
+  while ((match = actionFnRe.exec(code)) !== null) {
+    const fn = match[1];
+    const openParenIdx = findCallOpenParen(code, match.index + match[0].length);
+    if (openParenIdx < 0) continue;
+    const args = extractCallArgs(code, openParenIdx, 2000);
+    if (args.length === 0) continue;
+
+    let method = ACTION_FN_METHODS[fn] || 'POST';
+    if (fn === 'httpAction' && args.length >= 3) {
+      const mLit = args[2].match(/^(['"`])([a-zA-Z]+)\1$/)?.[2];
+      if (mLit) method = mLit.toUpperCase();
+    }
+
+    let rawUrl = '';
+    if (args[0].startsWith('{')) {
+      const innerObj = extractBracedBlock(args[0], 0, 2000);
+      if (!innerObj) continue;
+      const urlExpr = extractObjectPropExpr(innerObj, 'url');
+      if (urlExpr) rawUrl = resolveJsUrlExpr(urlExpr, constMap, memberMap);
+    } else {
+      rawUrl = resolveJsUrlExpr(args[0], constMap, memberMap);
+    }
+
+    if (rawUrl) pushRoute(method, rawUrl, match.index);
+  }
+
+  // 模式 4：原生 fetch(urlExpr, { method })
+  const fetchCallRe = /(?<![A-Za-z0-9_$.])fetch\s*\(/g;
+  while ((match = fetchCallRe.exec(code)) !== null) {
+    const openParenIdx = match.index + match[0].length - 1;
+    const args = extractCallArgs(code, openParenIdx, 1500);
+    if (args.length === 0) continue;
+    const rawUrl = resolveJsUrlExpr(args[0], constMap, memberMap);
+    if (!rawUrl) continue;
+
+    let method = 'GET';
+    if (args[1]?.startsWith('{')) {
+      const optsObj = extractBracedBlock(args[1], 0, 1500);
+      const methodExpr = optsObj ? extractObjectPropExpr(optsObj, 'method') : null;
+      const methodLit = methodExpr?.match(/^(['"`])([a-zA-Z]+)\1$/)?.[2];
+      if (methodLit) method = methodLit.toUpperCase();
+    }
+    pushRoute(method, rawUrl, match.index);
   }
 
   return found;
@@ -487,20 +1198,22 @@ function parseApiRoutesFromText(relPath: string, content: string): RouteSummary[
 
 /**
  * 提取纯前端或全栈任意子目录结构中定义的前端 API 请求列表：
- * 1. 先通过 `discoverFrontendRoots` 探测所有前端子项目根目录（如 UI/、web-ui/ 或仓库根目录）；
- * 2. 对每个前端根目录优先扫描 `src/api`、`src/services` 等约定目录，未命中时回退扫描该前端根下的 `src/`；
- * 3. 输出标准化 `RouteSummary`（`handler` 为相对于主仓库根的 POSIX 路径，`framework: 'frontend_api'`）。
+ * 1. 先通过 `discoverFrontendRoots` 探测所有前端子项目根目录；
+ * 2. 优先扫描 `src/api`、`src/services` 及模块内的 `*Api.ts`/`api/` 文件；
+ * 3. 若某个前端根目录从优先文件中未提取到任何路由，则回退扫描其 `src/` 下全部源码文件。
  */
 export async function extractFrontendApiRoutes(repoPath: string): Promise<RouteSummary[]> {
   const realRoot = await fs.realpath(path.resolve(repoPath)).catch(() => path.resolve(repoPath));
   const feRoots = await discoverFrontendRoots(realRoot);
   const excludeOtherRoots = new Set(feRoots.filter((r) => r !== realRoot));
 
-  const candidateFiles: string[] = [];
+  const routes: RouteSummary[] = [];
   const seenFiles = new Set<string>();
 
   for (const feRoot of feRoots) {
-    const feFiles: string[] = [];
+    if (routes.length >= MAX_API_ROUTES) break;
+    const priorityFiles: string[] = [];
+
     for (const relDir of PREFERRED_API_DIRS) {
       const absDir = path.join(feRoot, relDir);
       if (!(await isDirectory(absDir))) continue;
@@ -508,39 +1221,57 @@ export async function extractFrontendApiRoutes(repoPath: string): Promise<RouteS
       for (const f of files) {
         if (!seenFiles.has(f)) {
           seenFiles.add(f);
-          feFiles.push(f);
+          priorityFiles.push(f);
         }
       }
     }
 
-    // 该前端目录下没有约定接口目录时，回退扫描其 src/ 目录
-    if (feFiles.length === 0) {
-      const srcDir = path.join(feRoot, 'src');
-      const fallbackDir = (await isDirectory(srcDir)) ? srcDir : feRoot !== realRoot ? feRoot : '';
-      if (fallbackDir) {
-        const files = await collectSourceFiles(realRoot, fallbackDir, excludeOtherRoots);
-        for (const f of files) {
-          if (!seenFiles.has(f)) {
-            seenFiles.add(f);
-            feFiles.push(f);
-          }
+    // 补充扫描 src/ 下模块内部按 api 目录或 *Api.ts 命名的文件（如 src/views/report/reportApi.ts）
+    const srcDir = path.join(feRoot, 'src');
+    let allSrcFiles: string[] | null = null;
+    if (await isDirectory(srcDir)) {
+      allSrcFiles = await collectSourceFiles(realRoot, srcDir, excludeOtherRoots);
+      for (const f of allSrcFiles) {
+        if (seenFiles.has(f)) continue;
+        const relToFe = path.relative(feRoot, f).split(path.sep).join('/');
+        if (MODULE_API_FILE_RE.test(relToFe)) {
+          seenFiles.add(f);
+          priorityFiles.push(f);
         }
       }
     }
 
-    candidateFiles.push(...feFiles);
-  }
+    let extractedForRoot = 0;
+    const parseAndCollect = async (absFiles: string[]) => {
+      for (const absFile of absFiles) {
+        if (routes.length >= MAX_API_ROUTES) break;
+        const content = await fs.readFile(absFile, 'utf8').catch(() => '');
+        if (!content) continue;
+        const relPosix = path.relative(realRoot, absFile).split(path.sep).join('/');
+        const parsed = parseApiRoutesFromText(relPosix, content);
+        for (const item of parsed) {
+          routes.push(item);
+          extractedForRoot += 1;
+          if (routes.length >= MAX_API_ROUTES) break;
+        }
+      }
+    };
 
-  const routes: RouteSummary[] = [];
-  for (const absFile of candidateFiles) {
-    if (routes.length >= MAX_API_ROUTES) break;
-    const content = await fs.readFile(absFile, 'utf8').catch(() => '');
-    if (!content) continue;
-    const relPosix = path.relative(realRoot, absFile).split(path.sep).join('/');
-    const parsed = parseApiRoutesFromText(relPosix, content);
-    for (const item of parsed) {
-      routes.push(item);
-      if (routes.length >= MAX_API_ROUTES) break;
+    await parseAndCollect(priorityFiles);
+
+    // 若优先接口文件中未提取到任何路由，则回退扫描该前端根下的全部源码（如请求直写在 .vue 页面内）
+    if (extractedForRoot === 0 && routes.length < MAX_API_ROUTES) {
+      const fallbackFiles =
+        allSrcFiles ??
+        (feRoot !== realRoot
+          ? await collectSourceFiles(realRoot, feRoot, excludeOtherRoots)
+          : []);
+      const remaining = fallbackFiles.filter((f) => {
+        if (seenFiles.has(f)) return false;
+        seenFiles.add(f);
+        return true;
+      });
+      await parseAndCollect(remaining);
     }
   }
 
@@ -595,8 +1326,8 @@ export async function findFrontendApiCallers(
 
   const files = await collectSourceFiles(realRoot, searchDir);
   const apiBase = path.basename(apiRelPath, path.extname(apiRelPath));
-  const escapedFn = fnName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const escapedBase = apiBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedFn = escapeRegExp(fnName);
+  const escapedBase = escapeRegExp(apiBase);
   const importHintRe = new RegExp(
     `(?:import|require)[\\s\\S]{0,400}(?:['"\`][^'"\`]*\\b${escapedBase}\\b[^'"\`]*['"\`]|\\b${escapedFn}\\b)`,
   );

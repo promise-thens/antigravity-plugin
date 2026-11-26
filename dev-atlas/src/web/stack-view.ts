@@ -36,17 +36,20 @@ export class StackView {
   private selectedNodeId: string | null = null;
   private readonly onSelectNode: (node: GraphNodeData | null) => void;
   private readonly onDoubleClickNode?: (node: GraphNodeData) => void;
+  private readonly onContextMenuNode?: (node: GraphNodeData, event: MouseEvent) => void;
 
   constructor(
     host: HTMLElement,
     callbacks: {
       onSelectNode: (node: GraphNodeData | null) => void;
       onDoubleClickNode?: (node: GraphNodeData) => void;
+      onContextMenuNode?: (node: GraphNodeData, event: MouseEvent) => void;
     },
   ) {
     this.host = host;
     this.onSelectNode = callbacks.onSelectNode;
     this.onDoubleClickNode = callbacks.onDoubleClickNode;
+    this.onContextMenuNode = callbacks.onContextMenuNode;
   }
 
   /** 渲染路线步骤时间轴 */
@@ -174,6 +177,13 @@ export class StackView {
       });
       card.addEventListener('dblclick', () => {
         this.onDoubleClickNode?.(node);
+      });
+      // 绑定步骤卡片右键事件，先选中卡片再触发右键上下文菜单
+      card.addEventListener('contextmenu', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.selectNode(node.id, true);
+        this.onContextMenuNode?.(node, ev);
       });
 
       timeline.appendChild(card);

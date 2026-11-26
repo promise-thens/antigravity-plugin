@@ -58,9 +58,36 @@ async function main() {
       'export default {',
       '  server: {',
       '    proxy: {',
-      '      "/api": { target: "http://localhost:8080", changeOrigin: true }',
+      '      "/api": { target: "http://localhost:8080", changeOrigin: true },',
+      '      "/prod-api": {',
+      '        target: "http://localhost:9090",',
+      '        changeOrigin: true,',
+      '        rewrite: (p) => p.replace(/^\\/prod-api/, "")',
+      '      }',
       '    }',
       '  }',
+      '};',
+    ].join('\n'),
+    'utf8',
+  );
+  // 补充模块内 *Api.ts 文件，覆盖 enum Api + defHttp 对象首参及 const + postAction 拼接写法
+  await fs.mkdir(path.join(workspaceA, 'web-ui', 'src', 'views', 'report'), { recursive: true });
+  await fs.writeFile(
+    path.join(workspaceA, 'web-ui', 'src', 'views', 'report', 'reportApi.ts'),
+    [
+      'import { defHttp } from "@/utils/http/axios";',
+      'import { postAction } from "@/api/manage";',
+      '// 兼容 axios.post(\'/...\') 与 defHttp.get({ url: \'/fake-comment-route\' })',
+      '/* enum FakeApi { Demo = \'/...\' } */',
+      'enum Api {',
+      '  List = "/prod-api/czgs-report/report/list",',
+      '}',
+      'const REPORT_BASE = "/gateway-x/report";',
+      'export function fetchReportList(params: Record<string, any>): Promise<any> {',
+      '  return defHttp.get<any>({ url: Api.List, params });',
+      '}',
+      'export const exportReport = (data: Record<string, any>) => {',
+      '  return postAction(REPORT_BASE + "/export", data);',
       '};',
     ].join('\n'),
     'utf8',
@@ -120,6 +147,139 @@ async function main() {
       '  @Scheduled(cron = "0 */5 * * * *")',
       '  public void closeExpiredOrders() {',
       '  }',
+      '}',
+    ].join('\n'),
+    'utf8',
+  );
+  // 补充 3 层多模块微服务 + XXL-JOB（@XxlJob / @JobHandler + IJobHandler）+ Javadoc class 干扰测试
+  await fs.mkdir(
+    path.join(
+      workspaceA,
+      'server',
+      'czgs-report',
+      'czgs-report-biz',
+      'src',
+      'main',
+      'java',
+      'cn',
+      'demo',
+      'report',
+    ),
+    { recursive: true },
+  );
+  await fs.mkdir(
+    path.join(
+      workspaceA,
+      'server',
+      'czgs-report',
+      'czgs-report-biz',
+      'src',
+      'main',
+      'resources',
+    ),
+    { recursive: true },
+  );
+  await fs.writeFile(
+    path.join(workspaceA, 'server', 'czgs-report', 'pom.xml'),
+    '<project><packaging>pom</packaging><modules><module>czgs-report-biz</module></modules></project>\n',
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(workspaceA, 'server', 'czgs-report', 'czgs-report-biz', 'pom.xml'),
+    '<project><dependencies><dependency><groupId>org.springframework.boot</groupId></dependency></dependencies></project>\n',
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(
+      workspaceA,
+      'server',
+      'czgs-report',
+      'czgs-report-biz',
+      'src',
+      'main',
+      'resources',
+      'application.yml',
+    ),
+    ['server:', '  servlet:', '    context-path: /czgs-report'].join('\n'),
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(
+      workspaceA,
+      'server',
+      'czgs-report',
+      'czgs-report-biz',
+      'src',
+      'main',
+      'java',
+      'cn',
+      'demo',
+      'report',
+      'ReportController.java',
+    ),
+    [
+      'package cn.demo.report;',
+      'import org.springframework.web.bind.annotation.*;',
+      '/**',
+      ' * 报表控制器 class 注释干扰测试',
+      ' */',
+      '@RestController',
+      '@RequestMapping(API_PREFIX)',
+      'public class ReportController {',
+      '  private static final String API_PREFIX = "/report";',
+      '  @GetMapping("/list")',
+      '  public String listReports() { return "ok"; }',
+      '  @RequestMapping("/export")',
+      '  public String exportReport() { return "ok"; }',
+      '}',
+    ].join('\n'),
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(
+      workspaceA,
+      'server',
+      'czgs-report',
+      'czgs-report-biz',
+      'src',
+      'main',
+      'java',
+      'cn',
+      'demo',
+      'report',
+      'ReportSyncJob.java',
+    ),
+    [
+      'package cn.demo.report;',
+      'import com.xxl.job.core.handler.annotation.XxlJob;',
+      'public class ReportSyncJob {',
+      '  @XxlJob("syncDailyReportJob")',
+      '  public void syncDailyReport() {}',
+      '}',
+    ].join('\n'),
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(
+      workspaceA,
+      'server',
+      'czgs-report',
+      'czgs-report-biz',
+      'src',
+      'main',
+      'java',
+      'cn',
+      'demo',
+      'report',
+      'LegacyReportHandler.java',
+    ),
+    [
+      'package cn.demo.report;',
+      'import com.xxl.job.core.handler.IJobHandler;',
+      'import com.xxl.job.core.handler.annotation.JobHandler;',
+      '@JobHandler("legacyReportJob")',
+      'public class LegacyReportHandler extends IJobHandler {',
+      '  public void execute() {}',
       '}',
     ].join('\n'),
     'utf8',
@@ -275,7 +435,7 @@ async function main() {
     },
   });
 
-  const client = new Client({ name: 'dev-atlas-verifier', version: '0.1.0' });
+  const client = new Client({ name: 'dev-atlas-verifier', version: '1.0.0' });
 
   try {
     await client.connect(transport);
@@ -306,9 +466,29 @@ async function main() {
     assert.ok(
       html.includes('cm-host') &&
         html.includes('btn-view-stack') &&
+        html.includes('data-mode="files"') &&
+        !html.includes('data-mode="processes"') &&
+        /(?:class="atlas-seg-btn active"[^>]*data-mode="files"|data-mode="files"[^>]*class="atlas-seg-btn active")/.test(
+          html,
+        ) &&
+        html.includes('btn-symbol-trace') &&
+        html.includes('btn-symbol-neighbors') &&
+        html.includes('--editor-selection') &&
+        html.includes('--selection-pill-kbd-bg') &&
+        /data-theme=["']?dark["']?/.test(html) &&
+        html.includes('.selection-pill kbd') &&
+        html.includes('项目文件') &&
         html.includes('biz-mindmap-stage') &&
-        html.includes('biz-read-pane'),
-      '单文件 HTML 必须包含 CodeMirror、步骤视图、业务思维导图与纯阅读面板',
+        html.includes('biz-read-pane') &&
+        html.includes('modal-workspace-group') &&
+        html.includes('btn-new-workspace-group') &&
+        html.includes('btn-pick-native-folders') &&
+        html.includes('group-selected-folders') &&
+        html.includes('atlas-context-menu') &&
+        html.includes('data-action="research-default"') &&
+        html.includes('data-research-angle="trace"') &&
+        html.includes('研究此线'),
+      '单文件 HTML 必须包含 CodeMirror、步骤视图、默认激活的项目文件树模式、符号追踪切换、业务思维导图、纯阅读面板、多文件夹组合弹窗以及节点右键 AI 研究菜单',
     );
 
     // 3. 校验工具可见性隔离
@@ -322,12 +502,14 @@ async function main() {
     );
 
     for (const modelToolName of [
+      'atlas_list_workspaces',
       'atlas_search_symbols',
       'atlas_inspect_route',
       'atlas_project_overview',
       'atlas_save_project_overview',
       'atlas_save_business_flow',
       'atlas_list_business_flows',
+      'atlas_ack_business_flows',
     ]) {
       const t = tools.find((item) => item.name === modelToolName);
       assert.ok(t, `必须存在模型可见工具 ${modelToolName}`);
@@ -337,8 +519,8 @@ async function main() {
     const appTools = tools.filter((t) => t.name.startsWith('app_'));
     assert.equal(
       appTools.length,
-      31,
-      '12 个文件工作台工具 + 19 个图谱与业务树工具共计 31 个 app_* 内部工具',
+      35,
+      '12 个文件工作台工具 + 20 个图谱与业务树工具 + 3 个组合工作区工具共计 35 个 app_* 内部工具',
     );
     for (const t of appTools) {
       assert.deepEqual(t._meta?.ui?.visibility, ['app'], `${t.name} 必须设置 visibility: ["app"]`);
@@ -487,10 +669,29 @@ async function main() {
       name: 'app_get_code_catalog',
       arguments: { repoPath: realWorkspaceA },
     });
+    assert.equal(
+      typeof catalogRes.structuredContent.totalProcesses,
+      'number',
+      'app_get_code_catalog 必须返回图谱中真实的执行流总数 totalProcesses',
+    );
+    assert.ok(
+      catalogRes.structuredContent.totalProcesses >= catalogRes.structuredContent.processes.length,
+      'totalProcesses 不得小于当前返回的 processes 数量',
+    );
+    assert.ok(
+      catalogRes.structuredContent.processLimit >= 5000,
+      '执行流查询上限 processLimit 必须放宽至 >= 5000',
+    );
     const feApiRoute = catalogRes.structuredContent.routes.find(
       (r) => r.route === 'POST /api/order/create',
     );
     assert.ok(feApiRoute && feApiRoute.fnName === 'createOrderApi', '必须提取前端 API 路由');
+    assert.ok(
+      !catalogRes.structuredContent.routes.some(
+        (r) => r.route.includes('/...') || r.route.includes('/fake-comment-route'),
+      ),
+      '前端路由提取必须剥离注释并过滤 /... 等占位示例，严禁误报假路由',
+    );
 
     // 验证任意命名子目录的前端 API、Java Spring 与 Node Express 路由提取及跨端自动配对
     const subFeRoute = catalogRes.structuredContent.routes.find(
@@ -544,22 +745,49 @@ async function main() {
         ) &&
         overviewSnap.structuredContent.subprojects.some(
           (s) => s.dir === 'node-serve' && s.frameworks.includes('Node Express'),
+        ) &&
+        overviewSnap.structuredContent.subprojects.some(
+          (s) =>
+            s.dir === 'server/czgs-report/czgs-report-biz' &&
+            s.frameworks.includes('Java Spring'),
         ),
-      'atlas_project_overview 必须准确识别前后端任意命名子目录与技术栈',
+      'atlas_project_overview 必须准确识别前后端任意命名及 3 层多模块子目录与技术栈',
     );
     assert.ok(
       overviewSnap.structuredContent.pairedRoutes.some(
         (p) =>
           p.normalizedPath === '/orders/{param}/cancel' &&
           p.matchKind === 'suffix_prefix_stripped',
-      ),
-      'atlas_project_overview 必须返回剥离代理前缀后的跨端配对结果',
+      ) &&
+        overviewSnap.structuredContent.pairedRoutes.some(
+          (p) =>
+            p.frontend?.route === 'GET /prod-api/czgs-report/report/list' &&
+            p.backend?.route === 'GET /report/list' &&
+            p.matchKind === 'suffix_prefix_stripped',
+        ) &&
+        overviewSnap.structuredContent.pairedRoutes.some(
+          (p) =>
+            p.frontend?.route === 'POST /gateway-x/report/export' &&
+            p.backend?.route === 'ALL /report/export' &&
+            p.matchKind === 'suffix_prefix_stripped',
+        ),
+      'atlas_project_overview 必须返回剥离双层及未知网关前缀后的跨端配对结果',
     );
     assert.ok(
       overviewSnap.structuredContent.backgroundEntries.some(
         (b) => b.name === 'closeExpiredOrders' && b.kind === 'cron' && b.framework === 'spring',
-      ),
-      'atlas_project_overview 必须捕获 @Scheduled 定时任务暗线',
+      ) &&
+        overviewSnap.structuredContent.backgroundEntries.some(
+          (b) =>
+            b.name === 'syncDailyReport' &&
+            b.kind === 'cron' &&
+            b.framework === 'xxl-job' &&
+            b.trigger.includes('@XxlJob("syncDailyReportJob")'),
+        ) &&
+        overviewSnap.structuredContent.backgroundEntries.some(
+          (b) => b.name === 'LegacyReportHandler' && b.kind === 'cron' && b.framework === 'xxl-job',
+        ),
+      'atlas_project_overview 必须捕获 @Scheduled 及 XXL-JOB (@XxlJob / @JobHandler) 定时任务暗线',
     );
 
     const feRouteGraph = await client.callTool({
@@ -594,6 +822,68 @@ async function main() {
     const vendorHit = vendorSearch.structuredContent.hits.find((h) => h.name === 'vendorInit');
     assert.ok(vendorHit?.isVendor === true, 'public/cdn 符号必须标记 isVendor: true');
 
+    // 验证「项目文件」完整目录树展开具体文件时使用的单文件符号列表接口
+    const orderFileSyms = await client.callTool({
+      name: 'app_get_file_symbols',
+      arguments: { repoPath: realWorkspaceA, filePath: 'src/order.ts', includeTests: false },
+    });
+    const orderNames = orderFileSyms.structuredContent.hits.map((h) => h.name);
+    assert.ok(
+      orderNames.includes('persistOrder') && orderNames.includes('submitOrder'),
+      'app_get_file_symbols 必须返回 src/order.ts 内的 persistOrder 与 submitOrder',
+    );
+    assert.ok(
+      orderFileSyms.structuredContent.hits.every((h) => h.filePath === 'src/order.ts'),
+      'app_get_file_symbols 返回的符号路径必须精确归属目标文件',
+    );
+    assert.ok(
+      orderNames.indexOf('persistOrder') < orderNames.indexOf('submitOrder'),
+      'app_get_file_symbols 返回结果必须按源码行号升序排列',
+    );
+
+    const invFileSyms = await client.callTool({
+      name: 'app_get_file_symbols',
+      arguments: { repoPath: realWorkspaceA, filePath: 'src/inventory.ts', includeTests: false },
+    });
+    const invNames = invFileSyms.structuredContent.hits.map((h) => h.name);
+    assert.ok(
+      invNames.includes('checkInventory') && invNames.includes('reserveInventory'),
+      'app_get_file_symbols 必须返回 src/inventory.ts 内的 checkInventory 与 reserveInventory',
+    );
+
+    // 回归校验：并发调用图谱查询与单文件符号查询时，MCP 响应帧严禁被 GitNexus stdout 静音吞包
+    if (catalogRes.structuredContent.processes.length > 0) {
+      const firstProc = catalogRes.structuredContent.processes[0];
+      const concurrentPromise = Promise.all([
+        client.callTool({
+          name: 'app_get_process_graph',
+          arguments: {
+            repoPath: realWorkspaceA,
+            processName: firstProc.name,
+            processId: firstProc.id,
+            includeTests: false,
+          },
+        }),
+        client.callTool({
+          name: 'app_get_file_symbols',
+          arguments: { repoPath: realWorkspaceA, filePath: 'src/order.ts', includeTests: false },
+        }),
+        client.callTool({
+          name: 'app_search_symbols',
+          arguments: { repoPath: realWorkspaceA, query: 'submitOrder', includeTests: false },
+        }),
+      ]);
+      const [concProcGraph, concFileSyms, concSearch] = await Promise.race([
+        concurrentPromise,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('并发 MCP 工具调用超时（疑为 stdout 静音吞包）')), 10_000),
+        ),
+      ]);
+      assert.ok(concProcGraph.structuredContent.nodes.length >= 1, '并发执行流图必须正常返回');
+      assert.ok(concFileSyms.structuredContent.hits.length >= 2, '并发文件符号查询必须正常返回');
+      assert.ok(concSearch.structuredContent.hits.length >= 1, '并发符号搜索必须正常返回');
+    }
+
     // 验证模型按名称片段定位入口后，可以直接用 UID 读取该定义的调用图。
     const modelSearch = await client.callTool({
       name: 'atlas_search_symbols',
@@ -606,6 +896,63 @@ async function main() {
       arguments: { repoPath: realWorkspaceA, sourceKind: 'symbol', target: entry.uid },
     });
     assert.ok(byUid.structuredContent.graph.nodes.some((node) => node.symbolUid === entry.uid));
+
+    // 验证按需实时多步执行流追踪（跨文件 2 跳）与 1 跳上下游影响模式切换
+    const submitTraceGraph = await client.callTool({
+      name: 'app_get_symbol_graph',
+      arguments: {
+        repoPath: realWorkspaceA,
+        uid: entry.uid,
+        name: 'submitOrder',
+        filePath: 'src/order.ts',
+        includeTests: false,
+      },
+    });
+    const traceNodes = submitTraceGraph.structuredContent.nodes;
+    assert.equal(
+      submitTraceGraph.structuredContent.summary?.viewMode,
+      'trace',
+      'app_get_symbol_graph 默认必须返回 viewMode: "trace" 多步执行流',
+    );
+    const submitCenter = traceNodes.find((n) => n.label === 'submitOrder');
+    const reserveNode = traceNodes.find((n) => n.label === 'reserveInventory');
+    const persistNode = traceNodes.find((n) => n.label === 'persistOrder');
+    const checkNode = traceNodes.find(
+      (n) => n.label === 'checkInventory' && n.filePath === 'src/inventory.ts',
+    );
+    assert.ok(submitCenter && submitCenter.role === 'center', '多步执行流必须包含中心节点 submitOrder');
+    assert.ok(reserveNode && persistNode, '多步执行流必须包含 1 跳下游 reserveInventory 与 persistOrder');
+    assert.ok(
+      checkNode && checkNode.layer >= submitCenter.layer + 2,
+      '多步执行流必须跨文件向下追到第 2 跳 checkInventory (src/inventory.ts)',
+    );
+
+    const submitNeighborGraph = await client.callTool({
+      name: 'app_get_symbol_graph',
+      arguments: {
+        repoPath: realWorkspaceA,
+        uid: entry.uid,
+        name: 'submitOrder',
+        filePath: 'src/order.ts',
+        includeTests: false,
+        viewMode: 'neighborhood',
+      },
+    });
+    assert.equal(
+      submitNeighborGraph.structuredContent.summary?.viewMode,
+      'neighborhood',
+      '切换 neighborhood 模式后必须返回 viewMode: "neighborhood"',
+    );
+    const neighborNodes = submitNeighborGraph.structuredContent.nodes;
+    assert.ok(
+      neighborNodes.some((n) => n.label === 'reserveInventory') &&
+        neighborNodes.some((n) => n.label === 'persistOrder'),
+      '上下游影响模式必须包含直接下游 reserveInventory 与 persistOrder',
+    );
+    assert.ok(
+      !neighborNodes.some((n) => n.label === 'checkInventory'),
+      '1 跳上下游影响模式不应包含第 2 跳节点 checkInventory',
+    );
 
     const inspectRes = await client.callTool({
       name: 'atlas_inspect_route',
@@ -669,7 +1016,7 @@ async function main() {
     });
     const flowId = saveFlowRes.structuredContent.flow.id;
 
-    // 再保存两条共用 reserveInventory 且含待确认步骤的业务动作，验证双向反查与业务树导出
+    // 再保存两条共用 reserveInventory 且含待确认步骤的业务动作，以及一条含取数口径/公式/页面联动的全栈业务动作
     await client.callTool({
       name: 'atlas_save_business_flow',
       arguments: {
@@ -703,6 +1050,84 @@ async function main() {
         ],
       },
     });
+
+    const saveRichFlowRes = await client.callTool({
+      name: 'atlas_save_business_flow',
+      arguments: {
+        repoPath: realWorkspaceA,
+        title: '智能中枢安全模拟与储量测算',
+        description: '后端按井场字典聚合测点温压均值，前端根据调节流量重算液位高度并驱动罐体展示',
+        domainPath: ['运行监测', '智能中枢'],
+        actor: '运行人员',
+        triggerKind: 'ui_action',
+        entryLabel: '智能中枢 → 安全模拟面板（调节流量）',
+        sourceKind: 'route',
+        sourceRef: 'GET /report/list',
+        steps: [
+          {
+            id: 'r1',
+            title: '按井场字典查询最新温压并求均值',
+            summary: '后端根据字典筛选在用井场，取最新一条温度与压力测点求算术平均值返回给前端。',
+            lane: '后端取数与计算',
+            confidence: 'verified',
+            dataSources: [
+              {
+                source: 't_well_telemetry / sys_dict_data',
+                fields: ['well_id', 'well_pressure', 'well_temp', 'collect_time'],
+                filter: 'dict_type="well_site" 且 status=1，按 collect_time DESC 取各井场最新 1 条',
+              },
+            ],
+            inputs: ['wellGroupCode（井场分组编码）'],
+            outputs: ['avgPressure（平均井口压力）', 'avgTemp（平均温度）', 'totalBrineVolume（卤水总体积）'],
+            formula: 'avgPressure = sum(well_pressure) / validWellCount; avgTemp = sum(well_temp) / validWellCount',
+            rules: ['过滤 well_pressure 为 null 或 <= 0 的无效测点', '后端返回字段为 totalBrineVolume'],
+            codeRefs: [
+              {
+                symbolName: 'listReports',
+                filePath: 'server/czgs-report/czgs-report-biz/src/main/java/cn/demo/report/ReportController.java',
+                line: 10,
+              },
+            ],
+          },
+          {
+            id: 'r2',
+            title: '按调节流量重算液位高度与安全距离',
+            summary: '用户拖动流量滑块后，前端扣减出液量并结合罐体截面积重算液位与安全距离。',
+            lane: '前端计算与画布联动',
+            confidence: 'verified',
+            inputs: ['totalBrineVolume（卤水总体积）', 'flowRate（调节流量）', 'tankCrossArea（罐体截面积）', 'tankTotalHeight（罐体总高）'],
+            outputs: ['liquidHeight（液位高度）', 'gasColumnHeight（气柱高度）', 'safetyDistance（安全距离）'],
+            formula: 'liquidHeight = (totalBrineVolume - flowRate * deltaTime) / tankCrossArea; safetyDistance = tankTotalHeight - liquidHeight',
+            rules: ['liquidHeight 夹紧在 [0, tankTotalHeight] 之间'],
+            uiEffect: '依据 liquidHeight 占 tankTotalHeight 的比例实时调整罐体液位高度与气柱区域，并在 safetyDistance 低于阈值时触发警戒提示。',
+            codeRefs: [
+              {
+                symbolName: 'fetchReportList',
+                filePath: 'web-ui/src/views/report/reportApi.ts',
+                line: 7,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const richFlowId = saveRichFlowRes.structuredContent.flow.id;
+    assert.equal(
+      saveRichFlowRes.structuredContent.flow.steps[0].dataSources?.[0]?.source,
+      't_well_telemetry / sys_dict_data',
+      'atlas_save_business_flow 必须完整持久化 dataSources / formula / uiEffect 等结构化字段',
+    );
+
+    const queryFlowsRes = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA, query: 't_well_telemetry' },
+    });
+    assert.equal(
+      queryFlowsRes.structuredContent.flows.length,
+      1,
+      'atlas_list_business_flows 按表名关键词过滤必须精准命中对应业务路线',
+    );
+    assert.equal(queryFlowsRes.structuredContent.flows[0].id, richFlowId);
 
     const findBizRes = await client.callTool({
       name: 'app_find_business_by_code',
@@ -738,6 +1163,17 @@ async function main() {
     });
     assert.ok(exportRes.structuredContent.markdown.includes('```mermaid'));
 
+    const exportRichRes = await client.callTool({
+      name: 'app_export_business_flow_md',
+      arguments: { repoPath: realWorkspaceA, flowId: richFlowId },
+    });
+    assert.ok(
+      exportRichRes.structuredContent.markdown.includes('t_well_telemetry / sys_dict_data') &&
+        exportRichRes.structuredContent.markdown.includes('liquidHeight =') &&
+        exportRichRes.structuredContent.markdown.includes('页面联动：'),
+      'app_export_business_flow_md 必须导出取数来源、计算公式与页面联动说明',
+    );
+
     const exportTreeRes = await client.callTool({
       name: 'app_export_business_tree_md',
       arguments: { repoPath: realWorkspaceA },
@@ -746,8 +1182,220 @@ async function main() {
       exportTreeRes.structuredContent.markdown.includes('订单交易与库存履约示例系统') &&
         exportTreeRes.structuredContent.markdown.includes('**交易**') &&
         exportTreeRes.structuredContent.markdown.includes('用户取消待付款订单') &&
+        exportTreeRes.structuredContent.markdown.includes('t_well_telemetry / sys_dict_data') &&
         exportTreeRes.structuredContent.markdown.includes('待确认'),
-      'app_export_business_tree_md 必须导出包含项目概览、业务逻辑树和待确认提示的 Markdown 手册',
+      'app_export_business_tree_md 必须导出包含项目概览、业务逻辑树、结构化口径和待确认提示的 Markdown 手册',
+    );
+
+    // 验证文件级 SHA-256 精准标脏与局部增量更新闭环
+    const beforeChangeFlows = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    assert.ok(
+      beforeChangeFlows.structuredContent.flows.every((f) => f.stale === false),
+      '刚保存的业务路线初始应均为最新状态 (stale: false)',
+    );
+
+    const reportCtrlRel =
+      'server/czgs-report/czgs-report-biz/src/main/java/cn/demo/report/ReportController.java';
+    await fs.writeFile(
+      path.join(realWorkspaceA, reportCtrlRel),
+      [
+        'package cn.demo.report;',
+        'import org.springframework.web.bind.annotation.*;',
+        '@RestController',
+        '@RequestMapping("/report")',
+        'public class ReportController {',
+        '  @GetMapping("/list")',
+        '  public String listReports() { return "updated"; }',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const afterChangeFlows = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    const staleRichFlow = afterChangeFlows.structuredContent.flows.find((f) => f.id === richFlowId);
+    const untouchedFlows = afterChangeFlows.structuredContent.flows.filter(
+      (f) => f.id !== richFlowId,
+    );
+    assert.ok(
+      staleRichFlow &&
+        staleRichFlow.stale === true &&
+        staleRichFlow.changedFiles?.includes(reportCtrlRel) &&
+        staleRichFlow.changedStepIds?.includes('r1') &&
+        !staleRichFlow.changedStepIds?.includes('r2'),
+      '修改单个源码文件后应仅标脏命中该文件的业务及具体步骤 (r1)',
+    );
+    assert.ok(
+      untouchedFlows.every((f) => f.stale === false),
+      '未修改关联文件的其他业务路线严禁被误伤标脏',
+    );
+
+    // 携带原 id 做局部增量更新并验证指纹刷新恢复最新态
+    await client.callTool({
+      name: 'atlas_save_business_flow',
+      arguments: {
+        id: richFlowId,
+        repoPath: realWorkspaceA,
+        title: staleRichFlow.title,
+        description: staleRichFlow.description,
+        domainPath: staleRichFlow.domainPath,
+        actor: staleRichFlow.actor,
+        triggerKind: staleRichFlow.triggerKind,
+        entryLabel: staleRichFlow.entryLabel,
+        sourceKind: staleRichFlow.sourceKind,
+        sourceRef: staleRichFlow.sourceRef,
+        steps: staleRichFlow.steps.map((s) =>
+          s.id === 'r1' ? { ...s, summary: '已根据最新 ReportController.java 增量核对温压均值口径。' } : s,
+        ),
+      },
+    });
+    const syncedFlows = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    const syncedRich = syncedFlows.structuredContent.flows.find((f) => f.id === richFlowId);
+    assert.ok(
+      syncedRich && syncedRich.stale === false && !syncedRich.changedFiles?.length,
+      '携带原 id 局部增量保存后必须刷新文件指纹并清除 stale 标记',
+    );
+
+    // 验证 atlas_ack_business_flows 仅刷指纹、不改内容，且支持并发防覆盖与缺失文件保留标脏
+    const orderFileAbs = path.join(realWorkspaceA, 'src', 'order.ts');
+    const originalOrderCode = await fs.readFile(orderFileAbs, 'utf8');
+    await fs.writeFile(
+      orderFileAbs,
+      `${originalOrderCode}\n// 仅补充注释，未改变下单与库存预占业务口径\n`,
+      'utf8',
+    );
+    const beforeAckFlows = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    const staleOrderFlow = beforeAckFlows.structuredContent.flows.find((f) => f.id === flowId);
+    assert.ok(
+      staleOrderFlow &&
+        staleOrderFlow.stale === true &&
+        staleOrderFlow.changedFiles?.includes('src/order.ts'),
+      '追加注释后对应业务路线必须被精确标脏',
+    );
+
+    const ackCleanRes = await client.callTool({
+      name: 'atlas_ack_business_flows',
+      arguments: {
+        repoPath: realWorkspaceA,
+        flowIds: [flowId, 'non-existent-id'],
+      },
+    });
+    assert.equal(ackCleanRes.structuredContent.acknowledged.length, 1);
+    assert.equal(ackCleanRes.structuredContent.acknowledged[0].id, flowId);
+    assert.equal(ackCleanRes.structuredContent.acknowledged[0].stillStale, false);
+    assert.deepEqual(ackCleanRes.structuredContent.acknowledged[0].missingFiles, []);
+    assert.deepEqual(ackCleanRes.structuredContent.notFoundIds, ['non-existent-id']);
+
+    const afterAckFlows = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    const cleanOrderFlow = afterAckFlows.structuredContent.flows.find((f) => f.id === flowId);
+    assert.ok(
+      cleanOrderFlow && cleanOrderFlow.stale === false && !cleanOrderFlow.changedFiles?.length,
+      'atlas_ack_business_flows 刷新指纹后必须清除 stale 标记',
+    );
+    assert.equal(cleanOrderFlow.title, staleOrderFlow.title);
+    assert.equal(cleanOrderFlow.description, staleOrderFlow.description);
+    assert.deepEqual(cleanOrderFlow.domainPath, staleOrderFlow.domainPath);
+    assert.deepEqual(cleanOrderFlow.steps, staleOrderFlow.steps);
+    assert.deepEqual(cleanOrderFlow.edges, staleOrderFlow.edges);
+    assert.equal(cleanOrderFlow.updatedAt, staleOrderFlow.updatedAt, '仅刷指纹严禁篡改路线内容与 updatedAt');
+
+    // 验证并行调用 atlas_save_business_flow 与 atlas_ack_business_flows 不会互相覆盖
+    await fs.writeFile(
+      orderFileAbs,
+      `${originalOrderCode}\n// 第二次仅注释调整，触发并发测试\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(realWorkspaceA, reportCtrlRel),
+      [
+        'package cn.demo.report;',
+        'import org.springframework.web.bind.annotation.*;',
+        '@RestController',
+        '@RequestMapping("/report")',
+        'public class ReportController {',
+        '  @GetMapping("/list")',
+        '  public String listReports() { return "updated-v2"; }',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    const concurrentSummary = '并行更新 ReportController.java 后的最新温压均值口径。';
+    await Promise.all([
+      client.callTool({
+        name: 'atlas_save_business_flow',
+        arguments: {
+          id: richFlowId,
+          repoPath: realWorkspaceA,
+          title: syncedRich.title,
+          description: syncedRich.description,
+          domainPath: syncedRich.domainPath,
+          actor: syncedRich.actor,
+          triggerKind: syncedRich.triggerKind,
+          entryLabel: syncedRich.entryLabel,
+          sourceKind: syncedRich.sourceKind,
+          sourceRef: syncedRich.sourceRef,
+          steps: syncedRich.steps.map((s) =>
+            s.id === 'r1' ? { ...s, summary: concurrentSummary } : s,
+          ),
+        },
+      }),
+      client.callTool({
+        name: 'atlas_ack_business_flows',
+        arguments: { repoPath: realWorkspaceA, flowIds: [flowId] },
+      }),
+    ]);
+    const afterConcurrentFlows = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    const concurrentOrder = afterConcurrentFlows.structuredContent.flows.find((f) => f.id === flowId);
+    const concurrentRich = afterConcurrentFlows.structuredContent.flows.find(
+      (f) => f.id === richFlowId,
+    );
+    assert.ok(
+      concurrentOrder &&
+        concurrentOrder.stale === false &&
+        concurrentRich &&
+        concurrentRich.stale === false &&
+        concurrentRich.steps.find((s) => s.id === 'r1')?.summary === concurrentSummary,
+      '并行调用 save 与 ack 必须由队列串行落盘，严禁互相覆盖并均恢复 stale: false',
+    );
+
+    // 验证锚定源码文件缺失时，acknowledgeFlows 不得强行清零而必须如实保留 stale 状态
+    await fs.rm(orderFileAbs, { force: true });
+    const ackMissingRes = await client.callTool({
+      name: 'atlas_ack_business_flows',
+      arguments: { repoPath: realWorkspaceA, flowIds: [flowId] },
+    });
+    assert.equal(ackMissingRes.structuredContent.acknowledged[0].stillStale, true);
+    assert.ok(
+      ackMissingRes.structuredContent.acknowledged[0].missingFiles.includes('src/order.ts'),
+      '缺失锚定文件时必须在 missingFiles 中如实返回',
+    );
+    const afterMissingFlows = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    const missingOrderFlow = afterMissingFlows.structuredContent.flows.find((f) => f.id === flowId);
+    assert.ok(
+      missingOrderFlow &&
+        missingOrderFlow.stale === true &&
+        missingOrderFlow.changedFiles?.includes('src/order.ts'),
+      '锚定文件缺失后重新查询仍应保持 stale: true 且列出缺失文件',
     );
 
     const delIndexRes = await client.callTool({
@@ -761,7 +1409,7 @@ async function main() {
       name: 'app_list_business_flows',
       arguments: { repoPath: realWorkspaceA },
     });
-    assert.equal(flowsLeft.structuredContent.flows.length, 2, '仅删索引必须保留所有业务路线');
+    assert.equal(flowsLeft.structuredContent.flows.length, 3, '仅删索引必须保留所有业务路线');
     assert.equal(
       flowsLeft.structuredContent.overview?.summary,
       '订单交易与库存履约示例系统',
@@ -774,7 +1422,377 @@ async function main() {
     });
     assert.equal(delAllRes.structuredContent.deletedFlows, true);
 
-    console.log('✅ Dev Atlas 全链路端到端验证通过（文件编辑/冲突检测/图谱扫描/路由映射/业务路线/两档删除全部正常）！');
+    // 9. 验证「多文件夹组合项目」跨独立仓库联合检索、跨仓接口配对、符号追踪与业务路线标脏闭环
+    const splitFrontend = path.join(tempBase, 'split-frontend');
+    const splitBackend = path.join(tempBase, 'split-backend');
+    await fs.mkdir(path.join(splitFrontend, 'src', 'api'), { recursive: true });
+    await fs.mkdir(path.join(splitFrontend, 'src', 'views'), { recursive: true });
+    await fs.mkdir(path.join(splitBackend, 'src', 'main', 'java', 'com', 'split'), {
+      recursive: true,
+    });
+
+    await fs.writeFile(
+      path.join(splitFrontend, 'package.json'),
+      JSON.stringify({
+        name: 'split-frontend',
+        private: true,
+        dependencies: { vue: '^3.5.0', axios: '^1.7.0' },
+        devDependencies: { vite: '^6.0.0' },
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(splitFrontend, 'vite.config.ts'),
+      'export default { server: { proxy: { "/api": { target: "http://localhost:8080" } } } };\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(splitFrontend, 'src', 'api', 'orderApi.ts'),
+      [
+        'import axios from "axios";',
+        'export function cancelSplitOrderApi(id: string) {',
+        '  return axios.post(`/api/orders/${id}/cancel`);',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(splitFrontend, 'src', 'views', 'OrderDetail.vue'),
+      [
+        '<template><button @click="onCancel">取消</button></template>',
+        '<script setup lang="ts">',
+        'import { cancelSplitOrderApi } from "@/api/orderApi";',
+        'function onCancel(id: string) {',
+        '  return cancelSplitOrderApi(id);',
+        '}',
+        '</script>',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(splitBackend, 'pom.xml'),
+      '<project><dependencies><dependency><groupId>org.springframework.boot</groupId></dependency></dependencies></project>\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(splitBackend, 'src', 'main', 'java', 'com', 'split', 'SplitOrderController.java'),
+      [
+        'package com.split;',
+        'import org.springframework.web.bind.annotation.*;',
+        'import org.springframework.scheduling.annotation.Scheduled;',
+        '@RestController',
+        '@RequestMapping("/orders")',
+        'public class SplitOrderController {',
+        '  @PostMapping("/{id}/cancel")',
+        '  public String cancelSplitOrder(String id) {',
+        '    return "split-cancelled:" + id;',
+        '  }',
+        '  @Scheduled(cron = "0 */10 * * * *")',
+        '  public void cleanupSplitOrders() {}',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const realSplitFe = await fs.realpath(splitFrontend);
+    const realSplitBe = await fs.realpath(splitBackend);
+
+    const saveGroupRes = await client.callTool({
+      name: 'app_save_workspace_group',
+      arguments: {
+        name: '前后端分仓联调组',
+        folders: [
+          { path: realSplitFe, alias: 'web-fe' },
+          { path: realSplitBe, alias: 'java-be' },
+        ],
+      },
+    });
+    const groupObj = saveGroupRes.structuredContent.group;
+    assert.ok(groupObj?.id, 'app_save_workspace_group 必须生成组合项目 ID');
+    const groupRef = `group:${groupObj.id}`;
+
+    const wsListRes = await client.callTool({ name: 'atlas_list_workspaces', arguments: {} });
+    assert.ok(
+      wsListRes.structuredContent.workspaceGroups.some(
+        (g) => g.repoPath === groupRef && g.folders.length === 2,
+      ),
+      'atlas_list_workspaces 必须返回新建的组合项目与成员清单',
+    );
+
+    const openGroupRes = await client.callTool({
+      name: 'open_dev_atlas',
+      arguments: { rootPath: '前后端分仓联调组', tab: 'code' },
+    });
+    assert.equal(openGroupRes.structuredContent.rootPath, groupRef);
+    assert.equal(openGroupRes.structuredContent.activeGroup?.name, '前后端分仓联调组');
+
+    // 验证组合文件树、跨仓全文搜索、读写以及顶层成员保护
+    const groupTopDir = await client.callTool({
+      name: 'app_list_dir',
+      arguments: { rootPath: groupRef, relPath: '' },
+    });
+    assert.deepEqual(
+      groupTopDir.structuredContent.entries.map((e) => e.relPath),
+      ['web-fe', 'java-be'],
+      '组合顶层目录必须按别名列出成员文件夹',
+    );
+
+    const groupContentSearch = await client.callTool({
+      name: 'app_search_files',
+      arguments: { rootPath: groupRef, query: 'cancelSplitOrder', mode: 'content' },
+    });
+    assert.ok(
+      groupContentSearch.structuredContent.hits.some((h) => h.relPath === 'web-fe/src/api/orderApi.ts') &&
+        groupContentSearch.structuredContent.hits.some((h) =>
+          h.relPath.startsWith('java-be/') && h.relPath.endsWith('SplitOrderController.java'),
+        ),
+      '组合项目全文搜索必须同时命中分散的前端与后端成员文件',
+    );
+
+    const readSplitFeFile = await client.callTool({
+      name: 'app_read_file',
+      arguments: { rootPath: groupRef, relPath: 'web-fe/src/api/orderApi.ts' },
+    });
+    assert.equal(readSplitFeFile.structuredContent.relPath, 'web-fe/src/api/orderApi.ts');
+
+    const delMemberErr = await client.callTool({
+      name: 'app_fs_mutate',
+      arguments: { rootPath: groupRef, action: 'delete', targetRelPath: 'web-fe' },
+    });
+    assert.equal(delMemberErr.isError, true, '必须拦截直接删除组合项目顶层成员文件夹');
+
+    const crossRenameErr = await client.callTool({
+      name: 'app_fs_mutate',
+      arguments: {
+        rootPath: groupRef,
+        action: 'rename',
+        targetRelPath: 'web-fe/src/api/orderApi.ts',
+        newRelPath: 'java-be/orderApi.ts',
+      },
+    });
+    assert.equal(crossRenameErr.isError, true, '必须拦截跨成员文件夹移动文件');
+
+    // 扫描组合项目并校验零污染
+    const groupScanStart = await client.callTool({
+      name: 'app_scan_project',
+      arguments: { repoPath: groupRef, force: false },
+    });
+    let groupScanJob = groupScanStart.structuredContent.job;
+    const groupDeadline = Date.now() + 90_000;
+    while (
+      (groupScanJob.status === 'running' || groupScanJob.status === 'queued') &&
+      Date.now() < groupDeadline
+    ) {
+      await new Promise((r) => setTimeout(r, 500));
+      const poll = await client.callTool({
+        name: 'app_get_scan_job',
+        arguments: { jobId: groupScanJob.id },
+      });
+      groupScanJob = poll.structuredContent.job;
+    }
+    assert.equal(
+      groupScanJob.status,
+      'completed',
+      `组合项目扫描必须完成，当前状态=${groupScanJob.status}，日志=${(groupScanJob.logs || []).join(' | ')}`,
+    );
+
+    for (const dir of [realSplitFe, realSplitBe]) {
+      for (const polluted of ['AGENTS.md', 'CLAUDE.md', '.claude']) {
+        const exists = await fs
+          .access(path.join(dir, polluted))
+          .then(() => true)
+          .catch(() => false);
+        assert.equal(exists, false, `组合扫描严禁在成员目录 ${dir} 生成 ${polluted}`);
+      }
+    }
+
+    // 校验跨独立文件夹的接口自动配对与调用链
+    const groupCatalog = await client.callTool({
+      name: 'app_get_code_catalog',
+      arguments: { repoPath: groupRef },
+    });
+    const pairedSplitFe = groupCatalog.structuredContent.routes.find(
+      (r) => r.route === 'POST /api/orders/${id}/cancel' && r.handler.startsWith('web-fe/'),
+    );
+    assert.ok(
+      pairedSplitFe && pairedSplitFe.pairedBackendRoute === 'POST /orders/{id}/cancel',
+      '分开的前端与后端文件夹必须自动剥离前缀并完成跨仓接口配对',
+    );
+
+    const groupRouteGraph = await client.callTool({
+      name: 'app_get_route_graph',
+      arguments: { repoPath: groupRef, route: 'POST /api/orders/${id}/cancel' },
+    });
+    assert.ok(
+      groupRouteGraph.structuredContent.nodes.some(
+        (n) => n.label === 'OrderDetail.vue' && (n.filePath || '').startsWith('web-fe/'),
+      ) &&
+        groupRouteGraph.structuredContent.nodes.some(
+          (n) => n.label === 'cancelSplitOrderApi' && (n.filePath || '').startsWith('web-fe/'),
+        ) &&
+        groupRouteGraph.structuredContent.nodes.some(
+          (n) =>
+            (n.filePath || '').startsWith('java-be/') &&
+            (n.filePath || '').includes('SplitOrderController.java'),
+        ),
+      '跨仓接口路由图必须完整串联 web-fe/OrderDetail.vue -> cancelSplitOrderApi -> java-be/SplitOrderController.java',
+    );
+
+    // 校验跨仓符号搜索、单文件符号与调用链读取
+    const groupSymSearch = await client.callTool({
+      name: 'atlas_search_symbols',
+      arguments: { repoPath: groupRef, query: 'cancelSplitOrder', includeTests: false },
+    });
+    const feSymHit = groupSymSearch.structuredContent.hits.find(
+      (h) => h.name === 'cancelSplitOrderApi',
+    );
+    const beSymHit = groupSymSearch.structuredContent.hits.find(
+      (h) => h.name === 'cancelSplitOrder',
+    );
+    assert.ok(
+      feSymHit &&
+        feSymHit.uid.startsWith('wsg:web-fe::') &&
+        beSymHit &&
+        beSymHit.uid.startsWith('wsg:java-be::'),
+      'atlas_search_symbols 在组合项目下必须同时搜出两个文件夹的符号并带 wsg:<alias>:: 前缀',
+    );
+
+    const inspectGroupSym = await client.callTool({
+      name: 'atlas_inspect_route',
+      arguments: { repoPath: groupRef, sourceKind: 'symbol', target: feSymHit.uid, includeSnippets: true },
+    });
+    assert.ok(
+      inspectGroupSym.structuredContent.graph.nodes.some(
+        (n) => n.filePath === 'web-fe/src/api/orderApi.ts',
+      ) && inspectGroupSym.structuredContent.snippets.length >= 1,
+      'atlas_inspect_route 必须能凭 wsg: UID 读取组合内成员的调用图与源码片段',
+    );
+
+    const groupFileSyms = await client.callTool({
+      name: 'app_get_file_symbols',
+      arguments: {
+        repoPath: groupRef,
+        filePath: 'web-fe/src/api/orderApi.ts',
+        includeTests: false,
+      },
+    });
+    assert.ok(
+      groupFileSyms.structuredContent.hits.some(
+        (h) => h.name === 'cancelSplitOrderApi' && h.filePath === 'web-fe/src/api/orderApi.ts',
+      ),
+      'app_get_file_symbols 必须返回带成员前缀的符号列表',
+    );
+
+    // 校验组合项目全仓侦察与跨仓业务路线精准标脏
+    const groupOverview = await client.callTool({
+      name: 'atlas_project_overview',
+      arguments: { repoPath: groupRef },
+    });
+    assert.ok(
+      groupOverview.structuredContent.members?.length === 2 &&
+        groupOverview.structuredContent.subprojects.some((s) => s.dir === 'web-fe') &&
+        groupOverview.structuredContent.subprojects.some((s) => s.dir === 'java-be') &&
+        groupOverview.structuredContent.pairedRoutes.some(
+          (p) => p.normalizedPath === '/orders/{param}/cancel',
+        ) &&
+        groupOverview.structuredContent.backgroundEntries.some(
+          (b) => b.name === 'cleanupSplitOrders' && b.filePath.startsWith('java-be/'),
+        ),
+      'atlas_project_overview 必须返回组合成员、跨仓子项目、配对接口与后台任务暗线',
+    );
+
+    const groupFlowSave = await client.callTool({
+      name: 'atlas_save_business_flow',
+      arguments: {
+        repoPath: groupRef,
+        title: '跨仓取消订单',
+        description: '串联 web-fe 与 java-be 取消订单',
+        domainPath: ['交易', '订单'],
+        sourceKind: 'route',
+        sourceRef: 'POST /orders/{id}/cancel',
+        steps: [
+          {
+            id: 'gs1',
+            title: '前端触发取消接口',
+            summary: '调用 cancelSplitOrderApi',
+            codeRefs: [
+              { symbolName: 'cancelSplitOrderApi', filePath: 'web-fe/src/api/orderApi.ts', line: 2 },
+            ],
+          },
+          {
+            id: 'gs2',
+            title: '后端处理取消请求',
+            summary: '执行 SplitOrderController.cancelSplitOrder',
+            codeRefs: [
+              {
+                symbolName: 'cancelSplitOrder',
+                filePath: 'java-be/src/main/java/com/split/SplitOrderController.java',
+                line: 8,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const groupFlowId = groupFlowSave.structuredContent.flow.id;
+
+    // 修改前端成员文件，验证跨仓业务路线精准识别仅前端步骤 gs1 变更
+    await fs.writeFile(
+      path.join(realSplitFe, 'src', 'api', 'orderApi.ts'),
+      [
+        'import axios from "axios";',
+        '// modified comment',
+        'export function cancelSplitOrderApi(id: string) {',
+        '  return axios.post(`/api/orders/${id}/cancel`);',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    const groupStaleCheck = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: groupRef },
+    });
+    const staleGroupFlow = groupStaleCheck.structuredContent.flows.find((f) => f.id === groupFlowId);
+    assert.ok(
+      staleGroupFlow?.stale === true &&
+        staleGroupFlow.changedFiles?.includes('web-fe/src/api/orderApi.ts') &&
+        staleGroupFlow.changedStepIds?.includes('gs1') &&
+        !staleGroupFlow.changedStepIds?.includes('gs2'),
+      '组合业务路线修改某个成员源码后，必须精准标脏对应成员步骤',
+    );
+
+    await client.callTool({
+      name: 'atlas_ack_business_flows',
+      arguments: { repoPath: groupRef, flowIds: [groupFlowId] },
+    });
+    const groupCleanCheck = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: groupRef },
+    });
+    assert.equal(
+      groupCleanCheck.structuredContent.flows.find((f) => f.id === groupFlowId)?.stale,
+      false,
+      '组合业务路线刷新指纹后必须恢复最新状态',
+    );
+
+    // 删除组合项目后，必须保留两个独立成员的 .gitnexus 索引目录
+    const delGroupRes = await client.callTool({
+      name: 'app_delete_workspace_group',
+      arguments: { groupId: groupObj.id, deleteFlows: true },
+    });
+    assert.equal(delGroupRes.structuredContent.deleted, true);
+    const feStillExists = await fs
+      .stat(path.join(realSplitFe, '.gitnexus'))
+      .then((s) => s.isDirectory())
+      .catch(() => false);
+    const beStillExists = await fs
+      .stat(path.join(realSplitBe, '.gitnexus'))
+      .then((s) => s.isDirectory())
+      .catch(() => false);
+    assert.ok(feStillExists && beStillExists, '解散组合项目绝不能删除成员文件夹自身的 .gitnexus 索引');
+
+    console.log('✅ Dev Atlas 全链路端到端验证通过（文件编辑/冲突检测/图谱扫描/路由映射/业务路线/两档删除/多文件夹组合全部正常）！');
   } finally {
     await client.close().catch(() => undefined);
     await fs.rm(tempBase, { recursive: true, force: true });

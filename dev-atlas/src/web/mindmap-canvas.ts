@@ -1,10 +1,18 @@
 import type {
   BusinessFlow,
   BusinessFlowStep,
+  BusinessTriggerKind,
   ProjectBusinessOverview,
 } from '../shared/protocol.js';
 
 export type MindMapNodeKind = 'root' | 'domain' | 'flow' | 'step';
+export type StepLaneKind = 'fe' | 'api' | 'be' | 'db' | 'async' | 'error';
+
+/** 导图卡片右上角紧凑语义角标 */
+export interface MindMapBadge {
+  label: string;
+  kind: 'formula' | 'data' | 'ui' | 'warn' | 'stale';
+}
 
 /** 业务思维导图节点数据模型 */
 export interface MindMapNode {
@@ -16,6 +24,11 @@ export interface MindMapNode {
   hasChildren: boolean;
   childCount: number;
   isError?: boolean;
+  /** 当前模块、业务功能或步骤是否命中关联源码文件变更 */
+  isStale?: boolean;
+  laneKind?: StepLaneKind;
+  triggerKind?: BusinessTriggerKind;
+  badges?: MindMapBadge[];
   children: MindMapNode[];
   domainPath?: string[];
   flow?: BusinessFlow;
@@ -33,9 +46,18 @@ interface LayoutBox {
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const COL_GAP = 64;
-const ROW_GAP = 14;
+const ROW_GAP = 16;
 const PAD_X = 48;
 const PAD_Y = 48;
+
+const TRIGGER_LABELS: Record<BusinessTriggerKind, string> = {
+  ui_action: '界面操作',
+  api: '接口调用',
+  cron: '定时任务',
+  event: '事件/消息',
+  webhook: '外部回调',
+  manual: '手工整理',
+};
 
 function svgEl<K extends keyof SVGElementTagNameMap>(
   tag: K,
@@ -70,6 +92,18 @@ function shortFileName(filePath?: string): string {
   return idx >= 0 ? clean.slice(idx + 1) : clean;
 }
 
+/** 根据步骤泳道文案和异常标记归类前端/接口/后端/取数/异步色标 */
+function classifyLaneKind(lane?: string, isErrorPath?: boolean): StepLaneKind {
+  if (isErrorPath) return 'error';
+  const text = (lane || '').trim();
+  if (!text) return 'be';
+  if (/异步|定时|任务|事件|消息|回调|cron|mq|job/i.test(text)) return 'async';
+  if (/库|表|持久|sql|存储|缓存|redis|db|取数/i.test(text)) return 'db';
+  if (/接口|网关|路由|api|http|controller/i.test(text)) return 'api';
+  if (/前端|页面|交互|画布|视图|ui|canvas/i.test(text)) return 'fe';
+  return 'be';
+}
+
 /** 计算导图单个节点的视觉宽高 */
 function getNodeSize(node: MindMapNode): { w: number; h: number } {
   switch (node.kind) {
@@ -78,15 +112,16 @@ function getNodeSize(node: MindMapNode): { w: number; h: number } {
     case 'domain':
       return { w: 158, h: 40 };
     case 'flow':
-      return { w: 214, h: 44 };
+      return { w: 228, h: 52 };
     case 'step':
-      return { w: 228, h: node.subtitle ? 54 : 42 };
+      return { w: 262, h: node.subtitle ? 58 : 46 };
   }
 }
 
 /**
  * 将项目业务概览与业务动作清单构建为横向思维导图树：
- * 层级依次为 `root（项目）→ domain（业务模块）→ flow（业务功能）→ step（执行步骤）`。
+ * 层级依次为 `root（项目）→ domain（业务模块）→ flow（业务功能）→ step（执行步骤）`，
+ * 并附带触发方式、泳道分类及公式/取数/页面联动/待确认紧凑角标。
  */
 export function buildBusinessMindMapTree(
   repoName: string,
@@ -138,21 +173,44 @@ export function buildBusinessMindMapTree(
   const buildFlowNode = (flow: BusinessFlow, domainPath: string[]): MindMapNode => {
     const flowNodeId = `flow:${flow.id}`;
     const expanded = expandedIds.has(flowNodeId);
+    const unconfirmedCount = flow.steps.filter((s) => s.confidence === 'unconfirmed').length;
+    const trigLabel = flow.triggerKind ? TRIGGER_LABELS[flow.triggerKind] : '业务流程';
+    const subParts = [trigLabel, `${flow.steps.length} 步`];
+    if (unconfirmedCount > 0) subParts.push(`${unconfirmedCount} 待确认`);
+    if (flow.stale) subParts.push('源码已变');
+    const flowSub = subParts.join(' · ');
+    const changedStepSet = new Set(flow.changedStepIds || []);
+
     const stepNodes: MindMapNode[] = expanded
       ? flow.steps.map((step, idx) => {
           const firstRef = step.codeRefs?.[0];
           const refLabel = firstRef
             ? `${shortFileName(firstRef.filePath)}${firstRef.line ? `:${firstRef.line}` : ''}`
-            : undefined;
+            : '';
+          const stepSub = [step.lane?.trim(), refLabel].filter(Boolean).join(' · ') || undefined;
+          const isStepStale = changedStepSet.has(step.id);
+
+          const badges: MindMapBadge[] = [];
+          if (step.formula?.trim()) badges.push({ label: 'fx', kind: 'formula' });
+          if (step.dataSources && step.dataSources.length > 0) {
+            badges.push({ label: 'DB', kind: 'data' });
+          }
+          if (step.uiEffect?.trim()) badges.push({ label: 'UI', kind: 'ui' });
+          if (step.confidence === 'unconfirmed') badges.push({ label: '!', kind: 'warn' });
+          if (isStepStale) badges.push({ label: '改', kind: 'stale' });
+
           return {
             id: `step:${flow.id}:${step.id}`,
             kind: 'step',
             title: `${idx + 1}. ${step.title}`,
-            ...(refLabel ? { subtitle: refLabel } : {}),
+            ...(stepSub ? { subtitle: stepSub } : {}),
             expanded: false,
             hasChildren: false,
             childCount: 0,
             ...(step.isErrorPath ? { isError: true } : {}),
+            ...(isStepStale ? { isStale: true } : {}),
+            laneKind: classifyLaneKind(step.lane, step.isErrorPath),
+            ...(badges.length > 0 ? { badges } : {}),
             children: [],
             domainPath,
             flow,
@@ -162,13 +220,19 @@ export function buildBusinessMindMapTree(
         })
       : [];
 
+    const flowBadges: MindMapBadge[] = flow.stale ? [{ label: '改', kind: 'stale' }] : [];
+
     return {
       id: flowNodeId,
       kind: 'flow',
       title: flow.title,
+      subtitle: flowSub,
       expanded,
       hasChildren: flow.steps.length > 0,
       childCount: flow.steps.length,
+      ...(flow.stale ? { isStale: true } : {}),
+      ...(flowBadges.length > 0 ? { badges: flowBadges } : {}),
+      ...(flow.triggerKind ? { triggerKind: flow.triggerKind } : {}),
       children: stepNodes,
       domainPath,
       flow,
@@ -184,6 +248,7 @@ export function buildBusinessMindMapTree(
       .map((child) => buildDomainNode(child));
     const flowNodes = bucket.flows.map((f) => buildFlowNode(f, bucket.domainPath));
     const allChildren = [...subDomains, ...flowNodes];
+    const isStale = allChildren.some((child) => Boolean(child.isStale));
 
     return {
       id: nodeId,
@@ -192,6 +257,7 @@ export function buildBusinessMindMapTree(
       expanded,
       hasChildren: allChildren.length > 0,
       childCount: allChildren.length,
+      ...(isStale ? { isStale: true } : {}),
       children: expanded ? allChildren : [],
       domainPath: bucket.domainPath,
     };
@@ -214,9 +280,9 @@ export function buildBusinessMindMapTree(
 }
 
 /**
- * 极简横向业务思维导图 SVG 画布：
+ * 横向业务思维导图 SVG 画布：
  * 1. 自左向右无重叠自动排版（root → domain → flow → step），支持逐级展开与收起；
- * 2. 平滑三次贝塞尔曲线连接，点击节点即可同步右侧纯阅读卡与左侧业务大纲；
+ * 2. 在展开的步骤序列之间绘制竖向顺序箭头连线，直观表达先后流转关系而非并列子节点；
  * 3. 原生支持拖动画布平移、滚轮居中缩放以及按节点 ID 平滑定位。
  */
 export class BusinessMindMap {
@@ -248,17 +314,20 @@ export class BusinessMindMap {
 
   private readonly onSelectNode: (node: MindMapNode) => void;
   private readonly onToggleExpand: (nodeId: string) => void;
+  private readonly onContextMenuNode?: (node: MindMapNode, event: MouseEvent) => void;
 
   constructor(
     host: HTMLElement,
     callbacks: {
       onSelectNode: (node: MindMapNode) => void;
       onToggleExpand: (nodeId: string) => void;
+      onContextMenuNode?: (node: MindMapNode, event: MouseEvent) => void;
     },
   ) {
     this.host = host;
     this.onSelectNode = callbacks.onSelectNode;
     this.onToggleExpand = callbacks.onToggleExpand;
+    this.onContextMenuNode = callbacks.onContextMenuNode;
 
     this.svg = svgEl('svg', { class: 'atlas-svg mm-svg' });
 
@@ -468,6 +537,36 @@ export class BusinessMindMap {
       );
     }
 
+    // 3.5 在同一业务功能下相邻步骤间绘制竖向顺序箭头，直观体现 1 → 2 → 3 执行顺序
+    for (const box of this.boxes.values()) {
+      if (box.node.kind !== 'flow' || !box.node.expanded || box.node.children.length < 2) {
+        continue;
+      }
+      for (let i = 0; i < box.node.children.length - 1; i += 1) {
+        const curBox = this.boxes.get(box.node.children[i].id);
+        const nextBox = this.boxes.get(box.node.children[i + 1].id);
+        if (!curBox || !nextBox) continue;
+        const lineX = curBox.x + 22;
+        const y1 = curBox.y + curBox.h + 1;
+        const y2 = nextBox.y - 1;
+        if (y2 <= y1 + 4) continue;
+        const isErr = Boolean(nextBox.node.isError);
+
+        this.edgeLayer.appendChild(
+          svgEl('path', {
+            d: `M ${lineX} ${y1} L ${lineX} ${y2 - 3.5}`,
+            class: `mm-step-seq-line${isErr ? ' is-error' : ''}`,
+          }),
+        );
+        this.edgeLayer.appendChild(
+          svgEl('path', {
+            d: `M ${lineX - 3.5} ${y2 - 5} L ${lineX} ${y2} L ${lineX + 3.5} ${y2 - 5}`,
+            class: `mm-step-seq-arrow${isErr ? ' is-error' : ''}`,
+          }),
+        );
+      }
+    }
+
     // 4. 绘制思维导图卡片节点
     for (const box of this.boxes.values()) {
       this.drawNode(box);
@@ -488,8 +587,17 @@ export class BusinessMindMap {
 
   private drawNode(box: LayoutBox): void {
     const { node, x, y, w, h } = box;
+    const extraCls = [
+      node.kind === 'step' && node.laneKind ? `mm-lane-${node.laneKind}` : '',
+      node.kind === 'flow' && node.triggerKind ? `mm-trigger-${node.triggerKind}` : '',
+      node.isError ? 'is-error' : '',
+      node.isStale ? 'is-stale' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
     const g = svgEl('g', {
-      class: `mm-node mm-kind-${node.kind}${node.isError ? ' is-error' : ''}`,
+      class: `mm-node mm-kind-${node.kind}${extraCls ? ` ${extraCls}` : ''}`,
       transform: `translate(${x}, ${y})`,
       'data-id': node.id,
     });
@@ -512,13 +620,77 @@ export class BusinessMindMap {
       g.appendChild(
         svgEl('rect', {
           x: 0,
-          y: 7,
-          width: 3.5,
-          height: h - 14,
+          y: 8,
+          width: 4,
+          height: h - 16,
           rx: 2,
           class: 'mm-flow-stripe',
         }),
       );
+    } else if (node.kind === 'step') {
+      g.appendChild(
+        svgEl('rect', {
+          x: 0,
+          y: 8,
+          width: 4,
+          height: h - 16,
+          rx: 2,
+          class: 'mm-step-stripe',
+        }),
+      );
+    }
+
+    // 模块节点存在关联代码变更时，在右上角点亮小橙点提示
+    if (node.kind === 'domain' && node.isStale) {
+      g.appendChild(
+        svgEl('circle', {
+          cx: w - 11,
+          cy: 10,
+          r: 3.8,
+          class: 'mm-domain-stale-dot',
+        }),
+      );
+    }
+
+    // 业务功能与步骤卡片右上角紧凑语义角标（公式 fx / 取数 DB / 页面 UI / 待确认 ! / 源码变更 改）
+    let badgesTotalW = 0;
+    if ((node.kind === 'step' || node.kind === 'flow') && node.badges && node.badges.length > 0) {
+      let cursorRight = w - 10;
+      for (let i = node.badges.length - 1; i >= 0; i -= 1) {
+        const badge = node.badges[i];
+        const bw = badge.label.length >= 2 ? 22 : 16;
+        const bh = 16;
+        const bx = cursorRight - bw;
+        const by = 8;
+
+        const bg = svgEl('g', {
+          class: `mm-badge mm-badge-${badge.kind}`,
+          transform: `translate(${bx}, ${by})`,
+        });
+        bg.appendChild(
+          svgEl('rect', {
+            x: 0,
+            y: 0,
+            width: bw,
+            height: bh,
+            rx: 4,
+            ry: 4,
+            class: 'mm-badge-bg',
+          }),
+        );
+        const bt = svgEl('text', {
+          x: bw / 2,
+          y: 11.5,
+          'text-anchor': 'middle',
+          class: 'mm-badge-text',
+        });
+        bt.textContent = badge.label;
+        bg.appendChild(bt);
+        g.appendChild(bg);
+
+        cursorRight = bx - 4;
+        badgesTotalW += bw + 4;
+      }
     }
 
     const titleText = svgEl('text', {
@@ -534,8 +706,8 @@ export class BusinessMindMap {
         : node.kind === 'root'
           ? 14
           : node.kind === 'flow'
-            ? 14
-            : 15.5;
+            ? Math.max(10.5, 15 - badgesTotalW / 11)
+            : Math.max(9.5, 17.5 - badgesTotalW / 11);
     titleText.textContent = clampDisplayText(node.title, maxUnits);
     g.appendChild(titleText);
 
@@ -545,7 +717,8 @@ export class BusinessMindMap {
         y: Math.round(h * 0.74),
         class: 'mm-node-sub',
       });
-      subText.textContent = clampDisplayText(node.subtitle, node.kind === 'root' ? 17 : 22);
+      const subMaxUnits = node.kind === 'root' ? 17 : node.kind === 'flow' ? 23 : 26;
+      subText.textContent = clampDisplayText(node.subtitle, subMaxUnits);
       g.appendChild(subText);
     }
 
@@ -594,6 +767,14 @@ export class BusinessMindMap {
       if (node.hasChildren) {
         this.onToggleExpand(node.id);
       }
+    });
+
+    // 绑定节点右键菜单事件，先高亮选中当前节点再交由外层弹出 AI 研究菜单
+    g.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.selectNode(node.id, true);
+      this.onContextMenuNode?.(node, ev);
     });
 
     this.nodeLayer.appendChild(g);

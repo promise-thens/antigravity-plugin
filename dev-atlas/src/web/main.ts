@@ -9,6 +9,7 @@ import type {
   OpenWorkspaceResult,
   SearchResults,
   TreeEntry,
+  WorkspaceGroup,
 } from '../shared/protocol.js';
 import { AtlasController } from './atlas-controller.js';
 import { AppBridge } from './bridge.js';
@@ -81,6 +82,8 @@ async function bootstrap(): Promise<void> {
   let rootPath = '';
   let activeWorkspaces: string[] = [];
   let recentRoots: string[] = [];
+  let workspaceGroups: WorkspaceGroup[] = [];
+  let activeGroup: WorkspaceGroup | null = null;
   let activeTab: DevAtlasTab = 'editor';
   const sidebarCollapsedByTab: Record<DevAtlasTab, boolean> = {
     editor: false,
@@ -101,6 +104,7 @@ async function bootstrap(): Promise<void> {
   // 核心 DOM 引用
   const workspaceEl = document.getElementById('workspace')!;
   const workspaceNameEl = document.getElementById('workspace-name')!;
+  const workspaceGroupBadgeEl = document.getElementById('workspace-group-badge')!;
   const recentPopover = document.getElementById('recent-popover') as HTMLElement & {
     hidePopover?: () => void;
     matches?: (selector: string) => boolean;
@@ -291,6 +295,8 @@ async function bootstrap(): Promise<void> {
 
     syncSidebarCollapseUi();
     hideSelectionPill();
+    // 切换工作台标签时顺手收起画布或大纲的右键菜单，避免浮层残留
+    atlas.hideContextMenu();
 
     if (tab === 'code' || tab === 'business') {
       void atlas.activateForTab(tab, atlasOptions);
@@ -350,10 +356,25 @@ async function bootstrap(): Promise<void> {
       return;
     }
     selectionPillEl.hidden = false;
+    // 以编辑器宿主可视区域为边界夹紧浮动胶囊，避免选区在行首时左侧裁切或压到侧边栏
+    const hostRect = cmHostEl.getBoundingClientRect();
     const pillW = selectionPillEl.offsetWidth || 160;
-    const left = Math.max(12, Math.min(window.innerWidth - pillW - 16, rect.anchorX - pillW / 2));
-    const preferBottom = rect.bottom + 40 < window.innerHeight;
-    const top = preferBottom ? rect.bottom + 6 : Math.max(52, rect.top - 34);
+    const pillH = selectionPillEl.offsetHeight || 30;
+    const minLeft = Math.max(12, hostRect.left + 12);
+    const maxLeft = Math.max(
+      minLeft,
+      Math.min(window.innerWidth - pillW - 12, hostRect.right - pillW - 12),
+    );
+    const left = Math.max(minLeft, Math.min(maxLeft, rect.anchorX - pillW / 2));
+
+    const minTop = Math.max(52, hostRect.top + 8);
+    const maxTop = Math.max(
+      minTop,
+      Math.min(window.innerHeight - pillH - 12, hostRect.bottom - pillH - 8),
+    );
+    const preferBottom = rect.bottom + pillH + 12 < Math.min(window.innerHeight, hostRect.bottom);
+    const rawTop = preferBottom ? rect.bottom + 6 : rect.top - pillH - 6;
+    const top = Math.max(minTop, Math.min(maxTop, rawTop));
     selectionPillEl.style.left = `${left}px`;
     selectionPillEl.style.top = `${top}px`;
   }
@@ -731,9 +752,16 @@ async function bootstrap(): Promise<void> {
     externalBannerEl.hidden = true;
   });
 
-  window.addEventListener('focus', () => void checkExternalModification());
+  /** 切回工作台窗口时同步检查外部文件修改，并在业务路线页静默刷新路线指纹状态 */
+  const handleWindowReturn = () => {
+    void checkExternalModification();
+    if (activeTab === 'business') {
+      void atlas.refreshBusinessFlowsSilently();
+    }
+  };
+  window.addEventListener('focus', handleWindowReturn);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') void checkExternalModification();
+    if (document.visibilityState === 'visible') handleWindowReturn();
   });
 
   // ============================================================================
@@ -742,10 +770,19 @@ async function bootstrap(): Promise<void> {
 
   async function createEntry(kind: 'file' | 'dir', parentRelPath: string): Promise<void> {
     const label = kind === 'file' ? '新建文件' : '新建文件夹';
-    const baseTip = parentRelPath ? `位置：${parentRelPath}/` : '位置：工作区根目录';
+    const defaultPrefix =
+      !parentRelPath && activeGroup && activeGroup.folders.length > 0
+        ? `${activeGroup.folders[0].alias}/`
+        : '';
+    const baseTip = parentRelPath
+      ? `位置：${parentRelPath}/`
+      : activeGroup
+        ? `组合项目请指定成员文件夹前缀（如 ${activeGroup.folders.map((f) => `${f.alias}/`).join(' 或 ')}）`
+        : '位置：工作区根目录';
     const name = await openPromptModal({
       title: label,
       desc: baseTip,
+      ...(defaultPrefix ? { initialValue: defaultPrefix } : {}),
     });
     if (!name) return;
     const targetRelPath = parentRelPath ? `${parentRelPath}/${name}` : name;
@@ -1046,7 +1083,32 @@ async function bootstrap(): Promise<void> {
     onProjectsUpdated: () => {
       renderRecentPopover();
     },
-      showToast: (msg, kind) => showToast(msg, kind),
+    // 将图谱节点“附带到下条对话”动作接入顶部 ReferenceList 胶囊列表
+    onAttachReference: (item) => {
+      attachReferenceItem(item);
+    },
+    onGroupsUpdated: (nextGroups, switchToRoot) => {
+      workspaceGroups = nextGroups;
+      if (activeGroup) {
+        activeGroup = nextGroups.find((g) => g.id === activeGroup!.id) ?? null;
+      }
+      if (switchToRoot !== undefined) {
+        if (switchToRoot) {
+          void switchRoot(switchToRoot, true);
+        } else {
+          const fallback = activeWorkspaces[0] || recentRoots[0] || '';
+          if (fallback) void switchRoot(fallback, true);
+        }
+      } else {
+        if (activeGroup) {
+          workspaceNameEl.textContent = activeGroup.name;
+          workspaceGroupBadgeEl.hidden = false;
+          workspaceGroupBadgeEl.textContent = `${activeGroup.folders.length} 目录`;
+        }
+        renderRecentPopover();
+      }
+    },
+    showToast: (msg, kind) => showToast(msg, kind),
   });
 
   document.getElementById('btn-open-projects')?.addEventListener('click', () => {
@@ -1134,8 +1196,64 @@ async function bootstrap(): Promise<void> {
       recentPopoverBody.appendChild(row);
     };
 
+    // 0. 多文件夹组合项目（置顶，方便随时一键切换或编辑成员目录）
+    if (workspaceGroups.length > 0) {
+      appendSection('组合项目（多文件夹）');
+      for (const grp of workspaceGroups) {
+        const groupRef = `group:${grp.id}`;
+        const proj = indexedByPath.get(groupRef);
+        const row = document.createElement('div');
+        row.className = `popover-item${groupRef === rootPath ? ' is-active' : ''}`;
+
+        const mainBtn = document.createElement('button');
+        mainBtn.type = 'button';
+        mainBtn.className = 'popover-item-main';
+        mainBtn.style.border = 'none';
+        mainBtn.style.background = 'transparent';
+        mainBtn.style.textAlign = 'left';
+        mainBtn.style.padding = '0';
+        mainBtn.style.cursor = 'pointer';
+
+        const nameRow = document.createElement('div');
+        nameRow.className = 'popover-item-name';
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = grp.name;
+        const countTag = document.createElement('span');
+        countTag.className = `popover-tag${proj?.indexed ? ' indexed' : ''}`;
+        countTag.textContent = proj
+          ? `${grp.folders.length} 目录 · ${proj.indexedMemberCount ?? 0}/${grp.folders.length} 已索引`
+          : `${grp.folders.length} 目录`;
+        nameRow.append(titleSpan, countTag);
+
+        const pathDiv = document.createElement('div');
+        pathDiv.className = 'popover-item-path';
+        pathDiv.textContent = grp.folders.map((f) => f.alias).join(' + ');
+        mainBtn.append(nameRow, pathDiv);
+        mainBtn.addEventListener('click', () => {
+          recentPopover.hidePopover?.();
+          void switchRoot(groupRef);
+        });
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'popover-edit-btn';
+        editBtn.title = '编辑组合文件夹';
+        editBtn.textContent = '✎';
+        editBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          recentPopover.hidePopover?.();
+          atlas.openWorkspaceGroupModal(grp);
+        });
+
+        row.append(mainBtn, editBtn);
+        recentPopoverBody.appendChild(row);
+      }
+    }
+
     // 1. 当前工作区
-    const activeSet = new Set(activeWorkspaces.length ? activeWorkspaces : rootPath ? [rootPath] : []);
+    const activeSet = new Set(
+      activeWorkspaces.length ? activeWorkspaces : rootPath && !rootPath.startsWith('group:') ? [rootPath] : [],
+    );
     if (activeSet.size > 0) {
       appendSection('当前对话工作区');
       for (const wp of activeSet) {
@@ -1148,7 +1266,9 @@ async function bootstrap(): Promise<void> {
     }
 
     // 2. 已建立索引的项目
-    const indexedOthers = atlas.getCachedProjects().filter((p) => !activeSet.has(p.repoPath) && p.indexed);
+    const indexedOthers = atlas
+      .getCachedProjects()
+      .filter((p) => !p.isGroup && !activeSet.has(p.repoPath) && p.indexed);
     if (indexedOthers.length > 0) {
       appendSection('已建立索引项目');
       for (const proj of indexedOthers) {
@@ -1161,7 +1281,9 @@ async function bootstrap(): Promise<void> {
 
     // 3. 常用历史目录
     const indexedPaths = new Set(atlas.getCachedProjects().map((p) => p.repoPath));
-    const recentOthers = recentRoots.filter((r) => !activeSet.has(r) && !indexedPaths.has(r));
+    const recentOthers = recentRoots.filter(
+      (r) => !r.startsWith('group:') && !activeSet.has(r) && !indexedPaths.has(r),
+    );
     if (recentOthers.length > 0) {
       appendSection('常用目录');
       for (const r of recentOthers) {
@@ -1173,6 +1295,18 @@ async function bootstrap(): Promise<void> {
     divider.className = 'popover-divider';
     recentPopoverBody.appendChild(divider);
 
+    const footerWrap = document.createElement('div');
+    footerWrap.className = 'popover-footer-actions';
+
+    const newGroupBtn = document.createElement('button');
+    newGroupBtn.type = 'button';
+    newGroupBtn.className = 'popover-footer-btn';
+    newGroupBtn.textContent = '＋ 组合多文件夹联合检索…';
+    newGroupBtn.addEventListener('click', () => {
+      recentPopover.hidePopover?.();
+      atlas.openWorkspaceGroupModal();
+    });
+
     const manageBtn = document.createElement('button');
     manageBtn.type = 'button';
     manageBtn.className = 'popover-footer-btn';
@@ -1181,7 +1315,9 @@ async function bootstrap(): Promise<void> {
       recentPopover.hidePopover?.();
       void atlas.openProjectsModal();
     });
-    recentPopoverBody.appendChild(manageBtn);
+
+    footerWrap.append(newGroupBtn, manageBtn);
+    recentPopoverBody.appendChild(footerWrap);
   }
 
   recentPopover.addEventListener('toggle', (ev) => {
@@ -1206,11 +1342,28 @@ async function bootstrap(): Promise<void> {
     rootPath = payload.rootPath;
     activeWorkspaces = payload.activeWorkspaces ?? [];
     recentRoots = payload.recentRoots ?? [];
+    if (Array.isArray(payload.workspaceGroups)) {
+      workspaceGroups = payload.workspaceGroups;
+    }
+    activeGroup =
+      payload.activeGroup ??
+      (rootPath.startsWith('group:')
+        ? (workspaceGroups.find((g) => `group:${g.id}` === rootPath) ?? null)
+        : null);
     mdViewMode = payload.mdViewMode ?? mdViewMode;
     showIgnored = payload.showIgnored ?? showIgnored;
 
-    workspaceNameEl.textContent = basenameOf(rootPath);
-    workspaceNameEl.title = rootPath;
+    if (activeGroup) {
+      workspaceNameEl.textContent = activeGroup.name;
+      workspaceNameEl.title = `${activeGroup.name}\n${activeGroup.folders.map((f) => `${f.alias}: ${f.path}`).join('\n')}`;
+      workspaceGroupBadgeEl.hidden = false;
+      workspaceGroupBadgeEl.textContent = `${activeGroup.folders.length} 目录`;
+    } else {
+      workspaceNameEl.textContent = basenameOf(rootPath);
+      workspaceNameEl.title = rootPath;
+      workspaceGroupBadgeEl.hidden = true;
+      workspaceGroupBadgeEl.textContent = '';
+    }
 
     // 切项目时重置当前文件、编辑历史，并同步通知图谱控制器与目录树
     currentFile = null;
@@ -1225,7 +1378,8 @@ async function bootstrap(): Promise<void> {
     externalBannerEl.hidden = true;
     renderBreadcrumb('');
 
-    atlas.setActiveRoot(rootPath);
+    atlas.setWorkspaceMeta({ workspaceGroups, recentRoots, activeWorkspaces });
+    atlas.setActiveRoot(rootPath, activeGroup);
     await sidebar.resetAndLoadRoot().catch((err) => {
       showToast(`加载文件树失败：${err instanceof Error ? err.message : String(err)}`, true);
     });
@@ -1248,8 +1402,8 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  async function switchRoot(nextRoot: string): Promise<void> {
-    if (!nextRoot || nextRoot === rootPath) return;
+  async function switchRoot(nextRoot: string, forceReload = false): Promise<void> {
+    if (!nextRoot || (nextRoot === rootPath && !forceReload)) return;
     if (currentFile?.dirty) {
       const choice = await confirmLeaveDirty();
       if (choice === 'cancel') return;
@@ -1263,7 +1417,8 @@ async function bootstrap(): Promise<void> {
         rootPath: nextRoot,
       });
       await applyWorkspaceState(nextState, { keepTab: true });
-      showToast(`已切换工作区至 ${basenameOf(nextState.rootPath)}`);
+      const label = nextState.activeGroup ? nextState.activeGroup.name : basenameOf(nextState.rootPath);
+      showToast(`已切换工作区至 ${label}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
