@@ -19,14 +19,16 @@ import type {
   SearchHit,
   SearchResults,
   SymbolGraphViewMode,
+  SymbolImpact,
   SymbolHit,
   TreeEntry,
   WorkspaceGroup,
 } from '../shared/protocol.js';
 import { AtlasTreeView } from './atlas-tree.js';
+import { BusinessNodeFinder } from './business-node-finder.js';
 import type { AppBridge } from './bridge.js';
 import { GraphCanvas } from './graph-canvas.js';
-import { renderHighlightedSnippet } from './highlight.js';
+import { renderHighlightedSnippet, renderInlinePreview } from './highlight.js';
 import { createFileIcon, createFolderIcon } from './icons.js';
 import {
   BusinessMindMap,
@@ -40,6 +42,12 @@ import { StackView } from './stack-view.js';
 function normalizeRelPath(rawPath?: string): string {
   return (rawPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
 }
+
+type SymbolTarget = { uid?: string; name?: string; filePath?: string; previewLine?: number };
+type GraphSelection =
+  | ({ kind: 'symbol' } & SymbolTarget)
+  | { kind: 'route'; route: string }
+  | { kind: 'process'; processName: string; processId?: string };
 
 export type CodeDisplayView = 'vertical' | 'horizontal' | 'stack';
 
@@ -87,7 +95,7 @@ function freshnessLabel(project: ProjectInfo): { text: string; cls: string } {
 export interface AtlasControllerCallbacks {
   onOpenFileInEditor: (relPath: string, line?: number) => Promise<void>;
   onSwitchRoot: (repoPath: string) => Promise<void>;
-  onSwitchTab: (tab: DevAtlasTab) => void;
+  onSwitchTab: (tab: DevAtlasTab) => Promise<void>;
   onProjectsUpdated: (projects: ProjectInfo[]) => void;
   onGroupsUpdated: (groups: WorkspaceGroup[], switchToRoot?: string) => void;
   onAttachReference: (item: Reference) => void;
@@ -152,24 +160,33 @@ export class AtlasController {
   private groupNameManuallyEdited = false;
   private projects: ProjectInfo[] = [];
   private projectsLoaded = false;
+  private initialProjectsRequest?: Promise<ProjectInfo[]>;
   private currentMode: CodeBrowseMode = 'files';
   private symbolGraphViewMode: SymbolGraphViewMode = 'trace';
-  private lastSymbolTarget: { uid?: string; name?: string; filePath?: string } | null = null;
+  // 请求序号同时保护图谱、延迟加载的影响面和自动打开的文件入口。
+  private graphSelection: GraphSelection | null = null;
+  private graphSeq = 0;
+  private sourceLocation?: { filePath: string; line?: number };
+  private pendingGraph?: { key: string; promise: Promise<void> };
   private codeDisplayView: CodeDisplayView = 'vertical';
-  private catalog: CodeCatalog | null = null;
+  private catalog: Pick<CodeCatalog, 'repoPath' | 'routes'> | null = null;
   private symbolSearchHits: SymbolHit[] = [];
-  private activeProcessId = '';
-  private activeRouteName = '';
-  private activeSymbolUid = '';
+  private get activeRouteName(): string {
+    return this.graphSelection?.kind === 'route' ? this.graphSelection.route : '';
+  }
+
+  private get activeSymbolUid(): string {
+    return this.graphSelection?.kind === 'symbol' ? this.graphSelection.uid || '' : '';
+  }
   private currentCodeGraph: GraphPayload | null = null;
   private selectedCodeNode: GraphNodeData | null = null;
   // 「项目文件」完整目录树缓存与展开状态
   private fileDirCache = new Map<string, TreeEntry[]>();
-  private fileDirLoading = new Set<string>();
+  private fileDirLoading = new Map<string, Promise<void>>();
   private expandedFileDirs = new Set<string>();
   private expandedFiles = new Set<string>();
   private fileSymbolsCache = new Map<string, SymbolHit[]>();
-  private fileSymbolsLoading = new Set<string>();
+  private fileSymbolsLoading = new Map<string, Promise<void>>();
   private fileSearchHits: SearchHit[] = [];
   private fileSearchTruncated = false;
   private fileSearchSeq = 0;
@@ -178,6 +195,7 @@ export class AtlasController {
   private catalogEntryCountByDir = new Map<string, number>();
   private lastRenderedMode: CodeBrowseMode = 'files';
   private businessFlows: BusinessFlow[] = [];
+  private businessLoadSeq = 0;
   private projectOverview: ProjectBusinessOverview | null = null;
   private editingFlowMetaId: string | null = null;
   private linkedBizSeq = 0;
@@ -202,6 +220,7 @@ export class AtlasController {
   private readonly codeCanvas: GraphCanvas;
   private readonly stackView: StackView;
   private readonly bizMindMap: BusinessMindMap;
+  private readonly bizNodeFinder: BusinessNodeFinder;
 
   // 关键 DOM 引用
   private readonly btnIndexStatus = el<HTMLButtonElement>('btn-index-status');
@@ -235,6 +254,8 @@ export class AtlasController {
   private readonly btnAttachCodeRoute = el<HTMLButtonElement>('btn-attach-code-route');
   private readonly btnDeriveBusiness = el<HTMLButtonElement>('btn-derive-business');
   private readonly codeCanvasStage = el<HTMLDivElement>('code-canvas-stage');
+  private readonly codeGraphLoading = el<HTMLDivElement>('code-graph-loading');
+  private readonly codeLoadingTarget = el<HTMLSpanElement>('code-loading-target');
   private readonly codeCanvasEmpty = el<HTMLDivElement>('code-canvas-empty');
   private readonly codeEmptyTitle = el<HTMLDivElement>('code-empty-title');
   private readonly codeEmptyDesc = el<HTMLDivElement>('code-empty-desc');
@@ -412,6 +433,22 @@ export class AtlasController {
       },
     });
 
+    this.bizNodeFinder = new BusinessNodeFinder(({ id, ancestors }) => {
+      // 可见节点只更新选中态与视口；折叠节点仅展开通往目标的祖先。
+      if (this.findNodeInMindMap(this.currentMindMapRoot, id)) {
+        this.bizMindMap.selectNode(id);
+        this.bizMindMap.focusNode(id);
+        return;
+      }
+      if (this.bizSearchInput.value.trim()) {
+        this.bizSearchInput.value = '';
+        this.callbacks.showToast('已清除左侧目录筛选，显示目标节点');
+      }
+      for (const ancestor of ancestors) this.expandedBizNodes.add(ancestor);
+      this.selectedBizNodeId = id;
+      this.isEditingBizStep = false;
+      this.rebuildAndRenderMindMap({ preserveViewport: true, focusNodeId: id });
+    });
     this.bindEvents();
     this.syncModeButtons();
     this.syncHostCapabilities();
@@ -489,17 +526,14 @@ export class AtlasController {
     this.activeGroup = activeGroup;
     this.catalog = null;
     this.symbolSearchHits = [];
-    this.activeProcessId = '';
-    this.activeRouteName = '';
-    this.activeSymbolUid = '';
-    this.lastSymbolTarget = null;
-    this.currentCodeGraph = null;
-    this.selectedCodeNode = null;
+    this.resetGraphSelection();
     this.symbolScopeToggle.hidden = true;
     this.resetFileTreeState();
     this.catalogRouteByFile.clear();
     this.catalogEntryCountByDir.clear();
     this.businessFlows = [];
+    this.businessLoadSeq++;
+    this.bizNodeFinder.setSource('', this.businessFlows);
     this.projectOverview = null;
     this.editingFlowMetaId = null;
     this.selectedBizNodeId = 'root';
@@ -532,7 +566,11 @@ export class AtlasController {
   /** 确保已拉取项目与索引列表（懒加载，不拖慢首屏文件编辑启动） */
   async ensureProjectsLoaded(): Promise<ProjectInfo[]> {
     if (this.projectsLoaded) return this.projects;
-    return this.refreshProjects();
+    // 启动预加载和首次打开面板可能重叠，等同一次在途请求即可。
+    this.initialProjectsRequest ??= this.refreshProjects().finally(() => {
+      this.initialProjectsRequest = undefined;
+    });
+    return this.initialProjectsRequest;
   }
 
   getCachedProjects(): ProjectInfo[] {
@@ -577,7 +615,7 @@ export class AtlasController {
       if (this.currentMode === 'files' && this.activeRepoPath) {
         void this.ensureFileDirLoaded('');
       }
-      await this.loadCodeCatalogIfNeeded();
+      await this.loadCodeCatalogIfNeeded(!options?.target);
       if (options?.target) {
         if (options.mode === 'routes') await this.openRouteGraph(options.target);
         else if (options.mode === 'processes') await this.openProcessGraph(options.target);
@@ -597,12 +635,11 @@ export class AtlasController {
     this.codeSearchInput.value = '';
     this.fileSearchHits = [];
     this.fileSearchTruncated = false;
-    this.callbacks.onSwitchTab('code');
-
-    await this.ensureProjectsLoaded();
-    await this.loadCodeCatalogIfNeeded();
-
-    if (!norm || !this.activeRepoPath) return;
+    const repoPath = this.activeRepoPath;
+    const selectionSeq = this.graphSeq;
+    // 切换视图本身会加载项目和目录，直接等它完成，避免并发读取两份目录。
+    await this.callbacks.onSwitchTab('code');
+    if (!norm || !repoPath || repoPath !== this.activeRepoPath || selectionSeq !== this.graphSeq) return;
 
     // 逐级展开文件所在的全部上级目录及目标文件自身
     const parts = norm.split('/').filter(Boolean);
@@ -621,8 +658,10 @@ export class AtlasController {
 
     const proj = this.currentProject();
     if (proj?.indexed) {
-      await this.ensureFileSymbolsLoaded(norm, false);
-      this.openFirstEntryInFile(norm);
+      await this.ensureFileSymbolsLoaded(norm);
+      if (repoPath === this.activeRepoPath && selectionSeq === this.graphSeq && this.activeFileRelPath === norm) {
+        this.openFirstEntryInFile(norm);
+      }
     }
   }
 
@@ -666,7 +705,7 @@ export class AtlasController {
     this.btnIndexStatus.title = proj.freshnessHint || proj.repoPath;
   }
 
-  private async loadCodeCatalogIfNeeded(): Promise<void> {
+  private async loadCodeCatalogIfNeeded(openDefault = true): Promise<void> {
     const proj = this.currentProject();
     if (!this.activeRepoPath || !proj?.indexed) {
       this.catalog = null;
@@ -676,13 +715,15 @@ export class AtlasController {
       return;
     }
     if (!this.catalog || this.catalog.repoPath !== proj.repoPath) {
-      this.catalog = await this.bridge
-        .callTool<CodeCatalog>('app_get_code_catalog', { repoPath: proj.repoPath })
+      const catalog = await this.bridge
+        .callTool<Pick<CodeCatalog, 'repoPath' | 'routes'>>('app_get_code_catalog', { repoPath: proj.repoPath, routesOnly: true })
         .catch(() => null);
+      if (proj.repoPath !== this.currentProject()?.repoPath) return;
+      this.catalog = catalog;
       this.rebuildCatalogFileIndex();
     }
     this.renderCodeList();
-    if (this.catalog && !this.currentCodeGraph) {
+    if (openDefault && this.catalog && !this.graphSelection) {
       if (this.currentMode === 'routes' && this.catalog.routes.length > 0) {
         await this.openRouteGraph(this.catalog.routes[0].route);
       } else if (this.currentMode === 'files') {
@@ -795,12 +836,15 @@ export class AtlasController {
 
   private async loadBusinessFlows(): Promise<void> {
     if (!this.activeRepoPath) return;
+    const seq = ++this.businessLoadSeq;
     const res = await this.bridge
       .callTool<{ overview?: ProjectBusinessOverview | null; flows: BusinessFlow[] }>(
         'app_list_business_flows',
         { repoPath: this.activeRepoPath },
       )
       .catch(() => ({ overview: null, flows: [] }));
+    // 切换项目后，晚到的旧数据不能重新进入当前项目的导图与查找结果。
+    if (seq !== this.businessLoadSeq) return;
     this.projectOverview = res.overview ?? null;
     this.businessFlows = res.flows;
 
@@ -836,6 +880,7 @@ export class AtlasController {
     if (!this.activeRepoPath || this.isEditingBizStep || this.isRefreshingBizFlows) return;
     const targetRepo = this.activeRepoPath;
     this.isRefreshingBizFlows = true;
+    const seq = this.businessLoadSeq;
     try {
       const res = await this.bridge
         .callTool<{ overview?: ProjectBusinessOverview | null; flows: BusinessFlow[] }>(
@@ -843,7 +888,7 @@ export class AtlasController {
           { repoPath: targetRepo },
         )
         .catch(() => null);
-      if (!res || this.activeRepoPath !== targetRepo || this.isEditingBizStep) return;
+      if (!res || seq !== this.businessLoadSeq || this.isEditingBizStep) return;
 
       const nextOverview = res.overview ?? null;
       const prevSnapshot = JSON.stringify({
@@ -907,6 +952,7 @@ export class AtlasController {
   }
 
   private setCodeDisplayView(view: CodeDisplayView): void {
+    const wasStack = this.codeDisplayView === 'stack';
     this.codeDisplayView = view;
     this.btnViewVertical.setAttribute('aria-pressed', String(view === 'vertical'));
     this.btnViewHorizontal.setAttribute('aria-pressed', String(view === 'horizontal'));
@@ -919,7 +965,11 @@ export class AtlasController {
 
     if (!isStack) {
       this.codeCanvas.setLayout(view);
-      this.codeCanvas.fitView();
+      if (wasStack && this.currentCodeGraph) {
+        this.codeCanvas.render(this.currentCodeGraph, this.selectedCodeNode?.id);
+      } else {
+        this.codeCanvas.fitView();
+      }
     } else if (this.currentCodeGraph) {
       this.stackView.render(this.currentCodeGraph, this.selectedCodeNode?.id ?? null);
     }
@@ -930,6 +980,7 @@ export class AtlasController {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `atlas-tree-leaf${route.route === this.activeRouteName ? ' is-selected' : ''}`;
+    btn.dataset.route = route.route;
     btn.title = `${route.route}${route.fnName ? ` · ${route.fnName}()` : ''} (${route.handler})`;
 
     const validMethodRe = /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|ALL|ANY|API|RPC|WS)$/i;
@@ -974,25 +1025,21 @@ export class AtlasController {
     const repoPath = this.activeRepoPath;
     if (!repoPath) return;
     const norm = normalizeRelPath(relPath);
-    if (this.fileDirCache.has(norm) || this.fileDirLoading.has(norm)) return;
+    if (this.fileDirCache.has(norm)) return;
+    const pending = this.fileDirLoading.get(norm);
+    if (pending) return pending;
 
-    this.fileDirLoading.add(norm);
-    try {
-      const res = await this.bridge.callTool<{ relPath: string; entries: TreeEntry[] }>(
-        'app_list_dir',
-        { rootPath: repoPath, relPath: norm, showIgnored: false },
-      );
-      if (this.activeRepoPath !== repoPath) return;
-      this.fileDirCache.set(norm, res.entries || []);
-    } catch {
-      if (this.activeRepoPath !== repoPath) return;
-      this.fileDirCache.set(norm, []);
-    } finally {
+    const request = this.bridge.callTool<{ entries: TreeEntry[] }>('app_list_dir', {
+      rootPath: repoPath, relPath: norm, showIgnored: false,
+    }).then(res => res.entries || [], () => []).then(entries => {
+      if (this.fileDirLoading.get(norm) !== request) return;
       this.fileDirLoading.delete(norm);
-      if (this.activeRepoPath === repoPath && this.currentMode === 'files') {
-        this.renderCodeList();
-      }
-    }
+      this.fileDirCache.set(norm, entries);
+      // 根目录首次返回时建立整棵树，子目录由对应的展开节点原地填充。
+      if (!norm && this.currentMode === 'files') this.renderCodeList();
+    });
+    this.fileDirLoading.set(norm, request);
+    return request;
   }
 
   /** 按关键词搜索项目内真实文件与目录路径 */
@@ -1038,51 +1085,28 @@ export class AtlasController {
     if (syms.length > 0) {
       const primary =
         syms.find((s) => s.kind === 'Function' || s.kind === 'Method') ?? syms[0];
-      void this.openSymbolGraph({
-        uid: primary.uid,
-        name: primary.name,
-        filePath: primary.filePath,
-      });
+      void this.openFileSymbol(primary);
     }
   }
 
   /** 按需拉取单个源码文件内部的全部函数/方法/类/路由符号并缓存 */
-  private async ensureFileSymbolsLoaded(relPath: string, autoOpenFirst = false): Promise<void> {
-    const repoPath = this.activeRepoPath;
-    const proj = this.currentProject();
-    if (!repoPath || !proj?.indexed) return;
+  private async ensureFileSymbolsLoaded(norm: string): Promise<void> {
+    if (!norm || !this.currentProject()?.indexed || this.fileSymbolsCache.has(norm)) return;
+    const pending = this.fileSymbolsLoading.get(norm);
+    if (pending) return pending;
 
-    const norm = normalizeRelPath(relPath);
-    if (!norm) return;
-    if (this.fileSymbolsCache.has(norm)) {
-      if (autoOpenFirst && this.activeFileRelPath === norm && this.expandedFiles.has(norm)) {
-        this.openFirstEntryInFile(norm);
-      }
-      return;
-    }
-    if (this.fileSymbolsLoading.has(norm)) return;
-
-    this.fileSymbolsLoading.add(norm);
-    try {
-      const res = await this.bridge.callTool<{ hits: SymbolHit[] }>('app_get_file_symbols', {
-        repoPath,
-        filePath: norm,
-        includeTests: this.chkIncludeTests.checked,
-      });
-      if (this.activeRepoPath !== repoPath) return;
-      this.fileSymbolsCache.set(norm, res.hits || []);
-      if (autoOpenFirst && this.activeFileRelPath === norm && this.expandedFiles.has(norm)) {
-        this.openFirstEntryInFile(norm);
-      }
-    } catch {
-      if (this.activeRepoPath !== repoPath) return;
-      this.fileSymbolsCache.set(norm, []);
-    } finally {
+    const request = this.bridge.callTool<{ hits: SymbolHit[] }>('app_get_file_symbols', {
+      repoPath: this.activeRepoPath,
+      filePath: norm,
+      includeTests: this.chkIncludeTests.checked,
+    }).then(res => res.hits || [], () => []).then(hits => {
+      // 切换项目或过滤条件后，同一路径可能已有新的请求。
+      if (this.fileSymbolsLoading.get(norm) !== request) return;
       this.fileSymbolsLoading.delete(norm);
-      if (this.activeRepoPath === repoPath && this.currentMode === 'files') {
-        this.renderCodeList();
-      }
-    }
+      this.fileSymbolsCache.set(norm, hits);
+    });
+    this.fileSymbolsLoading.set(norm, request);
+    return request;
   }
 
   /** 构建「项目文件」模式下的单个文件可展开节点，展开后列出接口路由与函数/符号实时执行流入口 */
@@ -1099,13 +1123,6 @@ export class AtlasController {
     if (isOpen) details.open = true;
 
     const routes = this.catalogRouteByFile.get(norm) || [];
-    const cachedSyms = this.fileSymbolsCache.get(norm);
-    const symItems = cachedSyms
-      ? cachedSyms.filter(
-          (s) => s.kind !== 'Route' || !routes.some((r) => r.route.includes(s.name)),
-        )
-      : undefined;
-
     const summary = document.createElement('summary');
     summary.className = `atlas-tree-summary${this.activeFileRelPath === norm ? ' is-selected' : ''}`;
     summary.style.paddingLeft = `${depth * 14 + 6}px`;
@@ -1123,24 +1140,28 @@ export class AtlasController {
 
     summary.append(chevron, icon, nameEl);
 
-    const badgeTotal = symItems
-      ? new Set([
-          ...routes.map((r) => `r:${r.route}`),
-          ...symItems.map((s) => `s:${s.uid}`),
-        ]).size
-      : routes.length;
-    if (badgeTotal > 0) {
-      const countEl = document.createElement('span');
-      countEl.className = 'atlas-tree-count';
-      countEl.textContent = String(badgeTotal);
-      summary.appendChild(countEl);
-    }
+    const countEl = document.createElement('span');
+    countEl.className = 'atlas-tree-count';
+    summary.appendChild(countEl);
+
+    // 符号返回时只刷新本文件的数量与子项，保留摘要、焦点和滚动锚点。
+    const fileSymbols = () => this.fileSymbolsCache.get(norm)?.filter(
+      (s) => s.kind !== 'Route' || !routes.some((r) => r.route.includes(s.name)),
+    );
+    const updateCount = (symbols: SymbolHit[] | undefined) => {
+      const total = routes.length + (symbols?.length ?? 0);
+      countEl.hidden = total === 0;
+      countEl.textContent = String(total);
+    };
+    updateCount(fileSymbols());
 
     const leafBox = document.createElement('div');
     leafBox.className = 'atlas-tree-leaves';
     leafBox.style.paddingLeft = `${(depth + 1) * 14 + 8}px`;
 
     const populateFileBody = () => {
+      const symItems = fileSymbols();
+      updateCount(symItems);
       leafBox.textContent = '';
 
       if (routes.length > 0) {
@@ -1170,11 +1191,10 @@ export class AtlasController {
         return;
       }
 
-      if (this.fileSymbolsLoading.has(norm) || symItems === undefined) {
-        if (isOpen && !this.fileSymbolsLoading.has(norm)) {
-          // 若文件处于展开状态但缓存被清空（如切换「含测试」或重扫后切回），自动补拉一次符号
-          void this.ensureFileSymbolsLoaded(norm, false);
-        }
+      if (symItems === undefined) {
+        void this.ensureFileSymbolsLoaded(norm).then(() => {
+          if (details.isConnected && details.open && this.fileSymbolsCache.has(norm)) populateFileBody();
+        });
         const loading = document.createElement('div');
         loading.className = 'atlas-file-empty-row';
         loading.textContent = '正在加载文件内符号…';
@@ -1192,6 +1212,7 @@ export class AtlasController {
           btn.type = 'button';
           btn.className = `atlas-tree-leaf${sym.uid === this.activeSymbolUid ? ' is-selected' : ''}`;
           btn.title = `${sym.name} (${sym.kind}) · ${norm}${sym.startLine ? `:${sym.startLine}` : ''}`;
+          btn.dataset.symbolUid = sym.uid;
           const kindPill = document.createElement('span');
           kindPill.className = 'atlas-kind-pill';
           kindPill.textContent = sym.kind;
@@ -1206,7 +1227,7 @@ export class AtlasController {
             btn.appendChild(lineSpan);
           }
           btn.addEventListener('click', () => {
-            void this.openSymbolGraph({ uid: sym.uid, name: sym.name, filePath: sym.filePath });
+            void this.openFileSymbol(sym);
           });
           leafBox.appendChild(btn);
         }
@@ -1232,6 +1253,7 @@ export class AtlasController {
     }
 
     details.addEventListener('toggle', () => {
+      if (!details.isConnected) return;
       if (details.open) {
         // 仅在由折叠转为展开时记录状态、按需加载符号并联动画布，避免重建树时重复触发
         if (!this.expandedFiles.has(norm)) {
@@ -1242,12 +1264,16 @@ export class AtlasController {
             .forEach((el) => el.classList.remove('is-selected'));
           summary.classList.add('is-selected');
           populateFileBody();
-          const hasImmediateEntry = routes.length > 0;
-          if (hasImmediateEntry) {
+          if (routes.length > 0) {
             this.openFirstEntryInFile(norm);
-            void this.ensureFileSymbolsLoaded(norm, false);
-          } else {
-            void this.ensureFileSymbolsLoaded(norm, true);
+          } else if (isIndexed) {
+            const seq = this.graphSeq;
+            void this.ensureFileSymbolsLoaded(norm).then(() => {
+              if (seq === this.graphSeq && this.currentMode === 'files' &&
+                  this.activeFileRelPath === norm && this.expandedFiles.has(norm)) {
+                this.openFirstEntryInFile(norm);
+              }
+            });
           }
         }
       } else {
@@ -1384,10 +1410,9 @@ export class AtlasController {
       const populateDirBody = () => {
         const children = this.fileDirCache.get(dirPath);
         if (!children) {
-          if (shouldOpen && !this.fileDirLoading.has(dirPath)) {
-            // 若目录处于展开状态但缓存缺失，自动补拉目录子节点防止卡在加载提示
-            void this.ensureFileDirLoaded(dirPath);
-          }
+          void this.ensureFileDirLoaded(dirPath).then(() => {
+            if (details.isConnected && details.open && this.fileDirCache.has(dirPath)) populateDirBody();
+          });
           body.textContent = '';
           const loading = document.createElement('div');
           loading.className = 'atlas-file-empty-row';
@@ -1424,6 +1449,7 @@ export class AtlasController {
       }
 
       details.addEventListener('toggle', () => {
+        if (!details.isConnected) return;
         const folderSlot = summary.querySelector('.folder-icon');
         if (folderSlot) {
           folderSlot.replaceWith(createFolderIcon(details.open));
@@ -1431,12 +1457,7 @@ export class AtlasController {
         if (details.open) {
           if (!this.expandedFileDirs.has(dirPath)) {
             this.expandedFileDirs.add(dirPath);
-            if (!this.fileDirCache.has(dirPath)) {
-              populateDirBody();
-              void this.ensureFileDirLoaded(dirPath);
-            } else {
-              populateDirBody();
-            }
+            populateDirBody();
           }
         } else {
           this.expandedFileDirs.delete(dirPath);
@@ -1510,7 +1531,7 @@ export class AtlasController {
         return;
       }
 
-      this.atlasTree.renderRoutes(filtered, this.activeRouteName, Boolean(kw), (route) => {
+      this.atlasTree.renderRoutes(filtered, () => this.activeRouteName, Boolean(kw), (route) => {
         void this.openRouteGraph(route.route);
       });
       if (sameMode && prevScrollTop > 0) this.codeTreeHost.scrollTop = prevScrollTop;
@@ -1538,6 +1559,7 @@ export class AtlasController {
       const item = document.createElement('button');
       item.type = 'button';
       item.className = `list-item${this.activeSymbolUid === hit.uid ? ' is-selected' : ''}`;
+      item.dataset.symbolUid = hit.uid;
       const title = document.createElement('div');
       title.className = 'list-item-title';
       title.textContent = `${hit.name} (${hit.kind})`;
@@ -1565,6 +1587,9 @@ export class AtlasController {
       this.syncModeButtons();
       this.renderCodeList();
       this.codeCanvasEmpty.hidden = false;
+      void this.renderCodeInspector(null);
+      this.codeEmptyTitle.textContent = '请选择具体定义';
+      this.codeEmptyDesc.textContent = graph.subtitle || '';
       this.codeCanvas.render(null);
       this.stackView.render(null);
       this.callbacks.showToast('存在同名符号，请在左侧选择具体定义', 'info');
@@ -1582,96 +1607,187 @@ export class AtlasController {
     }
 
     this.codeCanvasEmpty.hidden = graph.nodes.length > 0;
+    if (!graph.nodes.length) {
+      this.codeEmptyTitle.textContent = '当前路线没有可展示的节点';
+      this.codeEmptyDesc.textContent = graph.subtitle || '';
+    }
     const initialNode = graph.nodes.find((n) => n.role === 'center') ?? graph.nodes[0] ?? null;
 
-    this.codeCanvas.render(graph, initialNode?.id ?? null);
-    this.stackView.render(graph, initialNode?.id ?? null);
+    // 一次只构建可见视图，避免纵向图加载时还给隐藏的步骤卡片逐行着色。
+    if (this.codeDisplayView === 'stack') this.stackView.render(graph, initialNode?.id);
+    else this.codeCanvas.render(graph, initialNode?.id);
 
     this.selectedCodeNode = initialNode;
-    void this.renderCodeInspector(initialNode);
+    // 符号图已在服务端查询中心节点的业务关联，首屏直接采用同一份结果。
+    const initialRefs = graph.sourceKind === 'symbol' && initialNode?.role === 'center'
+      ? graph.summary?.linkedBusinessFlows ?? [] : undefined;
+    void this.renderCodeInspector(initialNode, initialRefs, true);
     this.renderCodeImpact(graph);
   }
 
-  async openProcessGraph(processName: string, processId?: string): Promise<void> {
-    if (!this.activeRepoPath) return;
-    this.activeProcessId = processId || '';
-    this.activeRouteName = '';
-    this.activeSymbolUid = '';
-    this.renderCodeList();
+  openProcessGraph(processName: string, processId?: string): Promise<void> {
+    return this.loadCodeGraph({ kind: 'process', processName, processId });
+  }
+
+  openRouteGraph(route: string): Promise<void> {
+    return this.loadCodeGraph({ kind: 'route', route });
+  }
+
+  /** 文件符号的原始索引行号从 0 起算，源码读取接口和图谱中心节点从 1 起算。 */
+  private openFileSymbol(hit: SymbolHit): Promise<void> {
+    return this.openSymbolGraph({
+      uid: hit.uid, name: hit.name, filePath: hit.filePath,
+      previewLine: hit.startLine !== undefined ? hit.startLine + 1 : undefined,
+    });
+  }
+
+  openSymbolGraph(target: SymbolTarget): Promise<void> {
+    return this.loadCodeGraph({ ...target, kind: 'symbol' });
+  }
+
+  /** 工作区改变时，正在返回的旧图、源码和业务关联均失效。 */
+  private resetGraphSelection(): void {
+    this.graphSeq++;
+    this.pendingGraph = undefined;
+    this.graphSelection = null;
+    this.selectedCodeNode = null;
+    this.currentCodeGraph = null;
+    this.codeGraphLoading.hidden = true;
+    this.codeImpactBox.hidden = true;
+    void this.renderCodeInspector(null);
+  }
+
+  /** 切换路线仅更新选中按钮，保留左侧树、键盘焦点以及滚动位置。 */
+  private highlightGraphSelection(): void {
+    for (const item of this.codeTreeHost.querySelectorAll('button.is-selected')) {
+      item.classList.remove('is-selected');
+    }
+    const selector = this.activeRouteName
+      ? `[data-route="${CSS.escape(this.activeRouteName)}"]`
+      : this.activeSymbolUid ? `[data-symbol-uid="${CSS.escape(this.activeSymbolUid)}"]` : '';
+    if (!selector) return;
+    const targets = this.codeTreeHost.querySelectorAll(selector);
+    for (const item of targets) item.classList.add('is-selected');
+    // 从外部入口定位到尚未展开的接口时，沿用接口目录的自动展开逻辑。
+    if (this.currentMode === 'routes' && this.activeRouteName && !targets.length) this.renderCodeList();
+  }
+
+  /** 文件自动打开和手动连点同一入口时，只合并在途查询，完成后再次点击仍读取最新数据。 */
+  private loadCodeGraph(selection: GraphSelection): Promise<void> {
+    const target = selection.kind === 'symbol' ? [selection.uid, selection.name, selection.filePath]
+      : selection.kind === 'route' ? [selection.route] : [selection.processId, selection.processName];
+    const key = JSON.stringify([this.activeRepoPath, selection.kind, target, this.chkIncludeTests.checked, this.symbolGraphViewMode]);
+    if (this.pendingGraph?.key === key) return this.pendingGraph.promise;
+    const promise = this.fetchAndRenderCodeGraph(selection).finally(() => {
+      if (this.pendingGraph?.promise === promise) this.pendingGraph = undefined;
+    });
+    this.pendingGraph = { key, promise };
+    return promise;
+  }
+
+  /** 图谱和补充详情共享本次选择的序号，只允许最新点击更新界面。 */
+  private async fetchAndRenderCodeGraph(selection: GraphSelection): Promise<void> {
+    const repoPath = this.activeRepoPath;
+    if (!repoPath) return;
+    const seq = ++this.graphSeq;
+    const isCurrent = () => seq === this.graphSeq;
+    const includeTests = this.chkIncludeTests.checked;
+    const viewMode = this.symbolGraphViewMode;
+    const maxDepth = viewMode === 'trace' ? 5 : 2;
+    this.graphSelection = selection;
+    this.highlightGraphSelection();
+    const label = selection.kind === 'route' ? selection.route : selection.kind === 'process'
+      ? selection.processName : selection.name || selection.uid || '符号';
+    this.codeGraphTitle.textContent = label;
+    this.codeGraphSub.textContent = '';
+    this.codeLoadingTarget.textContent = `正在加载 ${label} 的代码路线…`;
+    this.codeGraphLoading.hidden = false;
+    this.codeCanvasEmpty.hidden = true;
+    this.codeEmptyActions.replaceChildren();
+    this.currentCodeGraph = null;
+    this.selectedCodeNode = null;
+    this.codeCanvas.render(null);
+    this.stackView.render(null);
+    this.symbolScopeToggle.hidden = selection.kind !== 'symbol';
+    this.codeImpactBox.hidden = true;
+    void this.renderCodeInspector(null);
+    this.codeInspectorTitle.textContent = label;
+    this.codeInspectorMeta.textContent = '正在读取节点详情…';
+    this.codeSnippetView.replaceChildren();
+
     try {
-      const graph = await this.bridge.callTool<GraphPayload>('app_get_process_graph', {
-        repoPath: this.activeRepoPath,
-        processName,
-        ...(processId ? { processId } : {}),
-        includeTests: this.chkIncludeTests.checked,
-      });
+      let graph: GraphPayload;
+      if (selection.kind === 'symbol') {
+        const { uid, name, filePath, previewLine } = selection;
+        const graphRequest = this.bridge.callTool<GraphPayload>('app_get_symbol_graph', {
+          uid, name, filePath, repoPath, includeTests, viewMode, maxDepth, deferImpact: true,
+        }, isCurrent);
+        // 已精确定位的函数可并行读取源码；图谱回来后会再核对中心节点位置。
+        if (uid && filePath && previewLine) void this.renderCodeSource(filePath, previewLine);
+        graph = await graphRequest;
+      } else if (selection.kind === 'route') {
+        graph = await this.bridge.callTool<GraphPayload>('app_get_route_graph', {
+          repoPath, route: selection.route,
+        }, isCurrent);
+      } else {
+        graph = await this.bridge.callTool<GraphPayload>('app_get_process_graph', {
+          repoPath, processName: selection.processName, processId: selection.processId, includeTests,
+        }, isCurrent);
+      }
+      if (seq !== this.graphSeq) return;
+      this.codeGraphLoading.hidden = true;
       this.applyCodeGraph(graph);
+      const center = graph.nodes.find(node => node.role === 'center');
+      if (selection.kind === 'symbol' && center?.symbolUid) {
+        // 图谱先上屏，影响面独立查询，较慢的上游分析不会挡住画布和源码。
+        this.renderCodeImpact(graph, true);
+        const impact = await this.bridge.callTool<SymbolImpact>(
+          'app_get_symbol_impact', { repoPath, uid: center.symbolUid, name: center.label, includeTests, maxDepth }, isCurrent,
+        ).catch(() => ({}));
+        if (seq !== this.graphSeq) return;
+        graph.summary = { ...graph.summary, ...impact };
+        this.renderCodeImpact(graph);
+      }
     } catch (err) {
-      this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+      if (seq !== this.graphSeq) return;
+      this.codeGraphLoading.hidden = true;
+      this.codeCanvasEmpty.hidden = false;
+      this.codeEmptyTitle.textContent = '代码路线加载失败';
+      this.codeEmptyDesc.textContent = err instanceof Error ? err.message : String(err);
+      this.codeInspectorMeta.textContent = '可重新点击左侧条目加载。';
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'btn btn-primary';
+      retry.textContent = '重试';
+      retry.onclick = () => void this.loadCodeGraph(selection);
+      this.codeEmptyActions.replaceChildren(retry);
     }
   }
 
-  async openRouteGraph(route: string): Promise<void> {
-    if (!this.activeRepoPath) return;
-    this.activeRouteName = route;
-    this.activeProcessId = '';
-    this.activeSymbolUid = '';
-    this.renderCodeList();
-    try {
-      const graph = await this.bridge.callTool<GraphPayload>('app_get_route_graph', {
-        repoPath: this.activeRepoPath,
-        route,
-      });
-      this.applyCodeGraph(graph);
-    } catch (err) {
-      this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
-    }
-  }
-
-  async openSymbolGraph(target: {
-    uid?: string;
-    name?: string;
-    filePath?: string;
-  }): Promise<void> {
-    if (!this.activeRepoPath) return;
-    this.activeProcessId = '';
-    this.activeRouteName = '';
-    this.lastSymbolTarget = target;
-    if (target.uid) this.activeSymbolUid = target.uid;
-    this.renderCodeList();
-    try {
-      const graph = await this.bridge.callTool<GraphPayload>('app_get_symbol_graph', {
-        repoPath: this.activeRepoPath,
-        ...(target.uid ? { uid: target.uid } : {}),
-        ...(target.name ? { name: target.name } : {}),
-        ...(target.filePath ? { filePath: target.filePath } : {}),
-        includeTests: this.chkIncludeTests.checked,
-        viewMode: this.symbolGraphViewMode,
-        maxDepth: this.symbolGraphViewMode === 'trace' ? 5 : 2,
-      });
-      this.applyCodeGraph(graph);
-    } catch (err) {
-      this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
-    }
-  }
-
-  private renderCodeImpact(graph: GraphPayload): void {
+  private renderCodeImpact(graph: GraphPayload, pending = false): void {
     const s = graph.summary;
-    if (!s || (!s.risk && s.impactedCount === undefined && !s.linkedFlows?.length)) {
+    if (!pending && !s?.risk && s?.impactedCount === undefined && !s?.linkedFlows?.length) {
       this.codeImpactBox.hidden = true;
       return;
     }
     this.codeImpactBox.hidden = false;
     const parts: string[] = [];
-    if (s.risk) parts.push(`上游变更风险：${s.risk}`);
-    if (typeof s.impactedCount === 'number') parts.push(`影响节点数：${s.impactedCount}`);
-    if (s.middleware?.length) parts.push(`中间件：${s.middleware.join(' → ')}`);
-    if (s.linkedFlows?.length) parts.push(`所属执行流：${s.linkedFlows.join('、')}`);
+    if (s?.risk) parts.push(`上游变更风险：${s.risk}`);
+    if (typeof s?.impactedCount === 'number') parts.push(`影响节点数：${s.impactedCount}`);
+    if (s?.middleware?.length) parts.push(`中间件：${s.middleware.join(' → ')}`);
+    if (s?.linkedFlows?.length) parts.push(`所属执行流：${s.linkedFlows.join('、')}`);
+    if (pending) parts.push('正在分析上游影响…');
     this.codeImpactBody.textContent = parts.join(' ｜ ');
   }
 
-  private async renderCodeInspector(node: GraphNodeData | null): Promise<void> {
+  private async renderCodeInspector(
+    node: GraphNodeData | null,
+    knownRefs?: LinkedBusinessFlowRef[],
+    reuseSource = false,
+  ): Promise<void> {
     if (!node) {
+      this.sourceLocation = undefined;
+      this.linkedBizSeq++;
       this.codeInspectorTitle.textContent = '节点详情';
       this.codeInspectorMeta.textContent = '点击画布或步骤卡片查看所在文件与源码片段。';
       this.btnOpenInEditor.disabled = true;
@@ -1695,9 +1811,10 @@ export class AtlasController {
     this.btnPivotSymbol.disabled = !node.symbolUid && node.kind === 'Route';
 
     // 并行反查当前代码节点被哪些业务动作引用（实现“改这个函数会影响谁”）
-    void this.renderLinkedBusinessFlows(node);
+    void this.renderLinkedBusinessFlows(node, knownRefs);
 
     if (!node.filePath || !this.activeRepoPath) {
+      this.sourceLocation = undefined;
       this.codeSnippetTitle.textContent = '源码片段';
       this.codeSnippetView.textContent = '';
       const placeholder = document.createElement('div');
@@ -1707,21 +1824,45 @@ export class AtlasController {
       return;
     }
 
-    this.codeSnippetTitle.textContent = `源码 · ${node.filePath}`;
+    const targetLine = node.callLine ?? node.startLine;
+    const methodRange = node.role === 'consumer' && node.startLine && node.endLine
+      ? { startLine: node.startLine, endLine: node.endLine } : undefined;
+    if (reuseSource && !methodRange && this.sourceLocation?.filePath === node.filePath && this.sourceLocation.line === targetLine) return;
+    await this.renderCodeSource(node.filePath, targetLine, node.previewLines, methodRange);
+  }
+
+  /** 只接受当前选中位置的回包，避免切换函数后旧源码覆盖新内容。 */
+  private async renderCodeSource(
+    filePath: string, line?: number, previewLines?: string[], methodRange?: { startLine: number; endLine: number },
+  ): Promise<void> {
+    const location = { filePath, line };
+    this.sourceLocation = location;
+    const isCurrent = () => this.sourceLocation === location;
+    this.codeSnippetTitle.textContent = `源码 · ${filePath}`;
     this.codeSnippetView.textContent = '';
     const loading = document.createElement('div');
     loading.className = 'snippet-placeholder';
     loading.textContent = '正在加载源码…';
+    // 图谱附带的短预览先显示，完整源码仍从磁盘读取并定位到目标行。
+    if (previewLines?.length) {
+      const preview = document.createElement('div');
+      preview.className = 'stack-preview-box';
+      renderInlinePreview(preview, previewLines);
+      this.codeSnippetView.appendChild(preview);
+    }
     this.codeSnippetView.appendChild(loading);
 
     try {
       const snippet = await this.bridge.callTool<CodeSnippetResult>('app_read_code_snippet', {
         repoPath: this.activeRepoPath,
-        filePath: node.filePath,
-        ...(node.startLine ? { targetLine: node.startLine } : {}),
-      });
-      renderHighlightedSnippet(this.codeSnippetView, snippet);
+        filePath,
+        ...(line ? { targetLine: line } : {}),
+      }, isCurrent);
+      if (!isCurrent()) return;
+      renderHighlightedSnippet(this.codeSnippetView, snippet, { methodRange });
     } catch (err) {
+      if (!isCurrent()) return;
+      this.sourceLocation = undefined;
       this.codeSnippetView.textContent = '';
       const errDiv = document.createElement('div');
       errDiv.className = 'snippet-placeholder';
@@ -1731,26 +1872,26 @@ export class AtlasController {
   }
 
   /** 反查当前选中代码节点关联的所有业务动作，并提供一键直达业务树 */
-  private async renderLinkedBusinessFlows(node: GraphNodeData): Promise<void> {
+  private async renderLinkedBusinessFlows(node: GraphNodeData, knownRefs?: LinkedBusinessFlowRef[]): Promise<void> {
     const seq = ++this.linkedBizSeq;
     if (!this.activeRepoPath || (!node.symbolUid && !node.filePath)) {
       this.codeLinkedBizBox.hidden = true;
       return;
     }
 
-    const res = await this.bridge
+    const refs = knownRefs ?? await this.bridge
       .callTool<{ refs: LinkedBusinessFlowRef[] }>('app_find_business_by_code', {
         repoPath: this.activeRepoPath,
         ...(node.symbolUid ? { symbolUid: node.symbolUid } : {}),
         ...(node.role !== 'route' && node.label ? { symbolName: node.label } : {}),
         ...(node.filePath ? { filePath: node.filePath } : {}),
-      })
-      .catch(() => ({ refs: [] }));
+      }, () => seq === this.linkedBizSeq)
+      .then(res => res.refs || [], () => []);
 
     if (seq !== this.linkedBizSeq) return;
 
     const merged = new Map<string, LinkedBusinessFlowRef>();
-    for (const ref of res.refs || []) {
+    for (const ref of refs) {
       merged.set(`${ref.flowId}::${ref.stepId}`, ref);
     }
     if (node.role === 'center' && this.currentCodeGraph?.summary?.linkedBusinessFlows) {
@@ -1877,6 +2018,7 @@ export class AtlasController {
     const repoName = this.currentRepoName();
     const { filtered, hasKeyword } = this.getFilteredBusinessFlows();
     const isEmptyRepo = this.businessFlows.length === 0 && !this.projectOverview;
+    this.bizNodeFinder.setSource(isEmptyRepo ? '' : repoName, this.businessFlows);
 
     this.bizGraphTitle.textContent = `${repoName} · 业务思维导图`;
     if (isEmptyRepo) {
@@ -2989,12 +3131,14 @@ export class AtlasController {
           if (this.activeJob.repoPath === this.activeRepoPath) {
             this.catalog = null;
             this.fileDirCache.clear();
+            this.fileDirLoading.clear();
             this.fileSymbolsCache.clear();
+            this.fileSymbolsLoading.clear();
             await this.loadCodeCatalogIfNeeded();
             if (this.currentMode === 'files') {
               void this.ensureFileDirLoaded('');
               for (const fp of this.expandedFiles) {
-                void this.ensureFileSymbolsLoaded(fp, false);
+                void this.ensureFileSymbolsLoaded(fp);
               }
             }
           }
@@ -3440,9 +3584,8 @@ export class AtlasController {
       this.symbolGraphViewMode = mode;
       this.btnSymbolTrace.setAttribute('aria-pressed', String(mode === 'trace'));
       this.btnSymbolNeighbors.setAttribute('aria-pressed', String(mode === 'neighborhood'));
-      if (this.currentCodeGraph?.sourceKind === 'symbol') {
-        const target = this.lastSymbolTarget ?? { uid: this.currentCodeGraph.sourceRef };
-        void this.openSymbolGraph(target);
+      if (this.graphSelection?.kind === 'symbol') {
+        void this.loadCodeGraph(this.graphSelection);
       }
     };
     this.btnSymbolTrace.addEventListener('click', () => switchSymbolScope('trace'));
@@ -3509,20 +3652,15 @@ export class AtlasController {
     this.chkIncludeTests.addEventListener('change', () => {
       // 切换「含测试」时清掉单文件符号缓存并刷新当前展开中的文件条目
       this.fileSymbolsCache.clear();
+      this.fileSymbolsLoading.clear();
       if (this.currentMode === 'files') {
         for (const filePath of this.expandedFiles) {
-          void this.ensureFileSymbolsLoaded(filePath, false);
+          void this.ensureFileSymbolsLoaded(filePath);
         }
         this.renderCodeList();
       }
-      if (!this.currentCodeGraph) return;
-      if (this.currentCodeGraph.sourceKind === 'process') {
-        void this.openProcessGraph(
-          this.currentCodeGraph.sourceRef,
-          this.activeProcessId || undefined,
-        );
-      } else if (this.currentCodeGraph.sourceKind === 'symbol') {
-        void this.openSymbolGraph(this.lastSymbolTarget ?? { uid: this.currentCodeGraph.sourceRef });
+      if (this.graphSelection && this.graphSelection.kind !== 'route') {
+        void this.loadCodeGraph(this.graphSelection);
       }
     });
 
@@ -4022,8 +4160,8 @@ export class AtlasController {
           this.catalog = null;
           this.fileSymbolsCache.clear();
           this.rebuildCatalogFileIndex();
-          this.lastSymbolTarget = null;
-          this.currentCodeGraph = null;
+          this.fileSymbolsLoading.clear();
+          this.resetGraphSelection();
           this.symbolScopeToggle.hidden = true;
           this.codeCanvas.render(null);
           this.stackView.render(null);

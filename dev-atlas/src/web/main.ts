@@ -279,10 +279,10 @@ async function bootstrap(): Promise<void> {
     atlas.setSidebarCollapsed(collapsed, activeTab);
   }
 
-  function switchWorkspaceTab(
+  async function switchWorkspaceTab(
     tab: DevAtlasTab,
     atlasOptions?: { mode?: CodeBrowseMode; target?: string },
-  ): void {
+  ): Promise<void> {
     activeTab = tab;
     document.querySelectorAll<HTMLButtonElement>('#workspace-mode-group .mode-tab').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tab === tab);
@@ -299,7 +299,7 @@ async function bootstrap(): Promise<void> {
     atlas.hideContextMenu();
 
     if (tab === 'code' || tab === 'business') {
-      void atlas.activateForTab(tab, atlasOptions);
+      await atlas.activateForTab(tab, atlasOptions);
     } else if (currentFile) {
       editor.focus();
     }
@@ -1077,9 +1077,7 @@ async function bootstrap(): Promise<void> {
     onSwitchRoot: async (nextRoot) => {
       await switchRoot(nextRoot);
     },
-    onSwitchTab: (tab) => {
-      switchWorkspaceTab(tab);
-    },
+    onSwitchTab: switchWorkspaceTab,
     onProjectsUpdated: () => {
       renderRecentPopover();
     },

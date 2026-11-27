@@ -23,6 +23,8 @@ export type WorkspaceLookup = (
   repoPath: string,
 ) => Promise<{ name: string; members?: ResolvedGroupMember[] } | null>;
 
+type CodeRefQuery = { symbolUid?: string; symbolName?: string; filePath?: string };
+
 /** 单个仓库对应的业务路线持久化文件结构 */
 interface RepoFlowsDocument {
   repoPath: string;
@@ -579,60 +581,38 @@ export class FlowStore {
    * 按代码锚点反向查询“修改该函数会影响哪些业务动作”：
    * 支持按 `symbolUid` 精确命中，或按 `filePath + symbolName` 匹配（未传函数名时按文件匹配）。
    */
-  async findFlowsByCodeRef(
-    repoPath: string,
-    query: { symbolUid?: string; symbolName?: string; filePath?: string },
-  ): Promise<LinkedBusinessFlowRef[]> {
-    const targetUid = query.symbolUid?.trim() || '';
-    const targetName = query.symbolName?.trim().toLowerCase() || '';
-    const targetFile = normalizeRelFile(query.filePath);
-    if (!targetUid && !targetName && !targetFile) return [];
+  findFlowsByCodeRef(repoPath: string, query: CodeRefQuery): Promise<LinkedBusinessFlowRef[]> {
+    return this.findFlowsByCodeRefs(repoPath, [query]);
+  }
 
+  /** 一张图内的节点共读一份业务文档，按节点顺序保留每个命中步骤的首次出现。 */
+  async findFlowsByCodeRefs(repoPath: string, queries: CodeRefQuery[]): Promise<LinkedBusinessFlowRef[]> {
+    if (!queries.length) return [];
     const doc = await this.readDoc(repoPath);
     const hits: LinkedBusinessFlowRef[] = [];
     const seen = new Set<string>();
+    for (const query of queries) {
+      const uid = query.symbolUid?.trim();
+      const name = query.symbolName?.trim().toLowerCase();
+      const file = normalizeRelFile(query.filePath);
+      if (!uid && !name && !file) continue;
 
-    for (const flow of doc.flows) {
-      const domainPath =
-        Array.isArray(flow.domainPath) && flow.domainPath.length > 0
-          ? flow.domainPath
-          : ['未分组业务'];
-
-      for (const step of flow.steps) {
-        let matched = false;
-        for (const ref of step.codeRefs || []) {
-          if (targetUid && ref.symbolUid && ref.symbolUid === targetUid) {
-            matched = true;
-            break;
-          }
-          const refFile = normalizeRelFile(ref.filePath);
-          const refName = (ref.symbolName || '').trim().toLowerCase();
-          if (targetFile && targetName) {
-            if (isSameSourceFile(refFile, targetFile) && refName === targetName) {
-              matched = true;
-              break;
-            }
-          } else if (targetName && !targetFile) {
-            if (refName === targetName) {
-              matched = true;
-              break;
-            }
-          } else if (targetFile && !targetName) {
-            if (isSameSourceFile(refFile, targetFile)) {
-              matched = true;
-              break;
-            }
-          }
-        }
-
-        if (matched) {
+      for (const flow of doc.flows) {
+        for (const step of flow.steps) {
           const key = `${flow.id}::${step.id}`;
           if (seen.has(key)) continue;
+          const matched = (step.codeRefs || []).some(ref => {
+            if (uid && ref.symbolUid === uid) return true;
+            if (!file && !name) return false;
+            if (name && (ref.symbolName || '').trim().toLowerCase() !== name) return false;
+            return !file || isSameSourceFile(normalizeRelFile(ref.filePath), file);
+          });
+          if (!matched) continue;
           seen.add(key);
           hits.push({
             flowId: flow.id,
             title: flow.title,
-            domainPath,
+            domainPath: Array.isArray(flow.domainPath) && flow.domainPath.length ? flow.domainPath : ['未分组业务'],
             stepId: step.id,
             stepTitle: step.title,
             ...(flow.triggerKind ? { triggerKind: flow.triggerKind } : {}),
@@ -640,7 +620,6 @@ export class FlowStore {
         }
       }
     }
-
     return hits;
   }
 

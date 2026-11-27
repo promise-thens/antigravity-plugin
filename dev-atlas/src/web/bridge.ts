@@ -16,7 +16,7 @@ const MAX_IN_FLIGHT = 3;
  * 3. 封装 updateModelContext、sendMessage、openLink 与 toggle-aux-pane 文件跳转。
  */
 export class AppBridge {
-  readonly app = new App({ name: 'Dev Atlas', version: '1.5.0' }, {});
+  readonly app = new App({ name: 'Dev Atlas', version: '1.5.3' }, {});
   private inFlight = 0;
   private waitQueue: Array<() => void> = [];
   private onToolOpenCallback?: (workspace: OpenWorkspaceResult) => void;
@@ -98,9 +98,15 @@ export class AppBridge {
   }
 
   /** 带并发限流地调用同源 MCP Server 工具 */
-  async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  async callTool<T>(
+    name: string,
+    args: Record<string, unknown> = {},
+    stillNeeded?: () => boolean,
+  ): Promise<T> {
     await this.acquireSlot();
     try {
+      // 拿到空位时再检查选择，跳过排队期间已被用户切走的路线与源码请求。
+      if (stillNeeded && !stillNeeded()) throw new DOMException('已切换选择', 'AbortError');
       const result = await this.app.callServerTool({ name, arguments: args });
       if (result.isError) {
         const errText =

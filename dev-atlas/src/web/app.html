@@ -308,6 +308,13 @@
             <div class="canvas-body">
               <div id="code-canvas-stage" class="canvas-stage"></div>
               <div id="code-stack-stage" class="stack-stage" hidden></div>
+              <!-- 查询期间在画布中心显示当前目标，纵向图、横向图与步骤视图共用。 -->
+              <div id="code-graph-loading" class="canvas-empty" role="status" hidden>
+                <div class="canvas-loading-card">
+                  <span class="canvas-spinner" aria-hidden="true"></span>
+                  <span id="code-loading-target"></span>
+                </div>
+              </div>
               <div id="code-canvas-empty" class="canvas-empty" hidden>
                 <div class="canvas-empty-card">
                   <h3 id="code-empty-title">当前项目尚未建立代码索引</h3>
@@ -387,6 +394,17 @@
 
             <div class="canvas-body">
               <div id="biz-mindmap-stage" class="canvas-stage"></div>
+              <div id="biz-node-finder" class="biz-node-finder atlas-search-wrap" hidden>
+                <input id="biz-node-query" type="search" role="combobox" placeholder="查找节点…" aria-label="查找项目中的节点" aria-autocomplete="list" aria-expanded="false" aria-controls="biz-node-options" autocomplete="off" />
+                <div id="biz-node-popup" class="biz-node-popup" hidden>
+                  <div class="biz-node-status">
+                    <span id="biz-node-count" role="status"></span>
+                    <button id="biz-node-prev" class="btn-xs" type="button" tabindex="-1">上一页</button>
+                    <button id="biz-node-next" class="btn-xs" type="button" tabindex="-1">下一页</button>
+                  </div>
+                  <div id="biz-node-options" role="listbox" aria-label="匹配节点"></div>
+                </div>
+              </div>
               <div id="biz-canvas-empty" class="canvas-empty" hidden>
                 <div class="canvas-empty-card">
                   <h3>还没有梳理过项目业务</h3>

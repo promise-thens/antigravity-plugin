@@ -7,7 +7,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 
-const INSTALL_DIR = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'dev-atlas');
+// 允许在临时目录验证本次打出的安装包，避免误测本机已安装的旧版。
+const INSTALL_DIR = process.env.DEV_ATLAS_VERIFY_DIR || path.join(os.homedir(), '.gemini', 'config', 'plugins', 'dev-atlas');
 const INSTALL_BIN = path.join(INSTALL_DIR, 'bin', 'start-server.sh');
 const TRACK_HOOK_BIN = path.join(INSTALL_DIR, 'bin', 'track-workspace.sh');
 
@@ -335,10 +336,11 @@ async function main() {
     [
       '<template><div>Order</div></template>',
       '<script>',
-      'import { createOrderApi } from "@/api/orderApi";',
+      'import { createOrderApi } from "../api/orderApi.js";',
       'export default {',
       '  methods: {',
       '    handleSubmit() {',
+      '      // createOrderApi() 的示例文字不应成为源码定位目标。',
       '      return createOrderApi({ sku: "SKU-1" });',
       '    }',
       '  }',
@@ -519,8 +521,8 @@ async function main() {
     const appTools = tools.filter((t) => t.name.startsWith('app_'));
     assert.equal(
       appTools.length,
-      35,
-      '12 个文件工作台工具 + 20 个图谱与业务树工具 + 3 个组合工作区工具共计 35 个 app_* 内部工具',
+      36,
+      '12 个文件工作台工具 + 21 个图谱与业务树工具 + 3 个组合工作区工具共计 36 个 app_* 内部工具',
     );
     for (const t of appTools) {
       assert.deepEqual(t._meta?.ui?.visibility, ['app'], `${t.name} 必须设置 visibility: ["app"]`);
@@ -665,10 +667,18 @@ async function main() {
     }
 
     // 7. 验证前端 API 映射、vendor 降噪、执行流 & 源码高亮摘要
+    // 在同一份索引和源码上对照完整目录，避免后续删除索引影响对照结果。
+    async function verifySidebarRoutes(repoPath, full) {
+      const sidebar = await client.callTool({
+        name: 'app_get_code_catalog', arguments: { repoPath, routesOnly: true },
+      });
+      assert.deepEqual(sidebar.structuredContent, { repoPath: full.repoPath, routes: full.routes });
+    }
     const catalogRes = await client.callTool({
       name: 'app_get_code_catalog',
       arguments: { repoPath: realWorkspaceA },
     });
+    await verifySidebarRoutes(realWorkspaceA, catalogRes.structuredContent);
     assert.equal(
       typeof catalogRes.structuredContent.totalProcesses,
       'number',
@@ -800,6 +810,9 @@ async function main() {
     );
     const apiNode = feRouteGraph.structuredContent.nodes.find((n) => n.label === 'createOrderApi');
     assert.ok(Array.isArray(apiNode?.previewLines) && apiNode.previewLines.length >= 1);
+    // 验证选中具体 Vue 方法时能同时定位方法范围与真实调用行。
+    const caller = feRouteGraph.structuredContent.nodes.find(n => n.label === 'handleSubmit');
+    assert.deepEqual([caller?.startLine, caller?.endLine, caller?.callLine], [6, 9, 8]);
 
     if (catalogRes.structuredContent.processes.length > 0) {
       const firstProc = catalogRes.structuredContent.processes[0];
@@ -926,6 +939,19 @@ async function main() {
       checkNode && checkNode.layer >= submitCenter.layer + 2,
       '多步执行流必须跨文件向下追到第 2 跳 checkInventory (src/inventory.ts)',
     );
+
+    // 面板分段加载必须保留相同的调用边与风险结果，独立影响面查询使用相同的深度。
+    const symbolArgs = { repoPath: realWorkspaceA, uid: entry.uid, name: 'submitOrder', includeTests: false };
+    const [earlyGraph, lateImpact] = await Promise.all([
+      client.callTool({ name: 'app_get_symbol_graph', arguments: { ...symbolArgs, deferImpact: true } }),
+      client.callTool({ name: 'app_get_symbol_impact', arguments: symbolArgs }),
+    ]);
+    assert.ok(!earlyGraph.isError, earlyGraph.content[0]?.text);
+    assert.ok(!lateImpact.isError, lateImpact.content[0]?.text);
+    assert.deepEqual(earlyGraph.structuredContent.edges, submitTraceGraph.structuredContent.edges);
+    assert.equal(earlyGraph.structuredContent.summary.risk, undefined);
+    assert.equal(lateImpact.structuredContent.risk, submitTraceGraph.structuredContent.summary.risk);
+    assert.equal(lateImpact.structuredContent.impactedCount, submitTraceGraph.structuredContent.summary.impactedCount);
 
     const submitNeighborGraph = await client.callTool({
       name: 'app_get_symbol_graph',
@@ -1612,6 +1638,7 @@ async function main() {
       name: 'app_get_code_catalog',
       arguments: { repoPath: groupRef },
     });
+    await verifySidebarRoutes(groupRef, groupCatalog.structuredContent);
     const pairedSplitFe = groupCatalog.structuredContent.routes.find(
       (r) => r.route === 'POST /api/orders/${id}/cancel' && r.handler.startsWith('web-fe/'),
     );
@@ -1668,6 +1695,14 @@ async function main() {
       ) && inspectGroupSym.structuredContent.snippets.length >= 1,
       'atlas_inspect_route 必须能凭 wsg: UID 读取组合内成员的调用图与源码片段',
     );
+
+    // 分段查询需把带成员前缀的 UID 送回对应成员的图谱。
+    const groupImpact = await client.callTool({
+      name: 'app_get_symbol_impact',
+      arguments: { repoPath: groupRef, uid: feSymHit.uid, name: feSymHit.name },
+    });
+    assert.equal(groupImpact.structuredContent.risk, inspectGroupSym.structuredContent.graph.summary.risk);
+    assert.equal(groupImpact.structuredContent.impactedCount, inspectGroupSym.structuredContent.graph.summary.impactedCount);
 
     const groupFileSyms = await client.callTool({
       name: 'app_get_file_symbols',

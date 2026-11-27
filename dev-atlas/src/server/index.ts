@@ -353,6 +353,7 @@ const MutateFsSchema = z.object({
 // 代码与业务路线图谱入参
 const RepoPathOptionalSchema = z.object({ repoPath: z.string().optional() });
 const RepoPathRequiredSchema = z.object({ repoPath: z.string().min(1) });
+const CatalogSchema = RepoPathRequiredSchema.extend({ routesOnly: z.boolean().optional() });
 const ScanProjectSchema = z.object({
   repoPath: z.string().min(1),
   force: z.boolean().optional().default(false),
@@ -399,7 +400,15 @@ const GetFileSymbolsSchema = z.object({
   filePath: z.string().min(1),
   includeTests: z.boolean().optional().default(true),
 });
+const SymbolImpactSchema = z.object({
+  repoPath: z.string().min(1),
+  uid: z.string().min(1),
+  name: z.string().min(1),
+  includeTests: z.boolean().optional().default(false),
+  maxDepth: z.number().int().min(1).max(8).optional(),
+});
 const SymbolGraphSchema = z.object({
+  deferImpact: z.boolean().optional(),
   repoPath: z.string().min(1),
   uid: z.string().optional(),
   name: z.string().optional(),
@@ -1054,7 +1063,10 @@ const TOOLS = [
     description: '获取项目的执行流、接口路由与模块聚类目录（仅 UI 内部调用）',
     inputSchema: {
       type: 'object',
-      properties: { repoPath: { type: 'string' } },
+      properties: {
+        repoPath: { type: 'string' },
+        routesOnly: { type: 'boolean', description: '仅取左栏需要的接口目录' },
+      },
       required: ['repoPath'],
       additionalProperties: false,
     },
@@ -1125,6 +1137,7 @@ const TOOLS = [
         name: { type: 'string' },
         filePath: { type: 'string' },
         includeTests: { type: 'boolean' },
+        deferImpact: { type: 'boolean', description: '先返回图谱，稍后单独查询影响面' },
         maxDepth: { type: 'number' },
         viewMode: {
           type: 'string',
@@ -1133,6 +1146,21 @@ const TOOLS = [
         },
       },
       required: ['repoPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_get_symbol_impact',
+    title: '读取当前符号的上游影响面',
+    description: '画布就绪后单独获取中心节点的风险和受影响节点数',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string' }, uid: { type: 'string' }, name: { type: 'string' },
+        includeTests: { type: 'boolean' }, maxDepth: { type: 'integer', minimum: 1, maximum: 8 },
+      },
+      required: ['repoPath', 'uid', 'name'],
       additionalProperties: false,
     },
     _meta: APP_ONLY_META,
@@ -1425,7 +1453,7 @@ async function main() {
   const engine = new EngineService(flowStore, store);
 
   const server = new Server(
-    { name: 'dev-atlas', version: '1.5.0' },
+    { name: 'dev-atlas', version: '1.5.3' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -1928,8 +1956,10 @@ async function main() {
         }
 
         case 'app_get_code_catalog': {
-          const args = RepoPathRequiredSchema.parse(rawArgs);
-          const catalog = await engine.getCodeCatalog(args.repoPath);
+          const args = CatalogSchema.parse(rawArgs);
+          const catalog = args.routesOnly
+            ? await engine.getRouteCatalog(args.repoPath)
+            : await engine.getCodeCatalog(args.repoPath);
           return appJsonResult(catalog as unknown as Record<string, unknown>);
         }
 
@@ -1973,9 +2003,16 @@ async function main() {
           const graph = await engine.getSymbolGraph(
             args.repoPath,
             { uid: args.uid, name: args.name, filePath: args.filePath },
-            { includeTests: args.includeTests, maxDepth: args.maxDepth, viewMode: args.viewMode },
+            { includeTests: args.includeTests, maxDepth: args.maxDepth, viewMode: args.viewMode, deferImpact: args.deferImpact },
           );
           return appJsonResult(graph as unknown as Record<string, unknown>);
+        }
+
+        case 'app_get_symbol_impact': {
+          const args = SymbolImpactSchema.parse(rawArgs);
+          return appJsonResult(await engine.getSymbolImpact(
+            args.repoPath, args.uid, args.name, args.includeTests, args.maxDepth,
+          ));
         }
 
         case 'app_read_code_snippet': {

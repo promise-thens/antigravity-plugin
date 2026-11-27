@@ -284,6 +284,8 @@ export interface GraphNodeData {
   filePath?: string;
   startLine?: number;
   endLine?: number;
+  /** 当前调用方方法内的 API 调用行，源码预览优先聚焦此处。 */
+  callLine?: number;
   symbolUid?: string;
   isTestFile?: boolean;
   stepIndex?: number;
@@ -300,6 +302,12 @@ export interface GraphEdgeData {
   confidence?: number;
 }
 
+/** 可在图谱首屏渲染后单独补齐的上游风险统计。 */
+export type SymbolImpact = {
+  risk?: string;
+  impactedCount?: number;
+};
+
 export interface GraphPayload {
   title: string;
   subtitle?: string;
@@ -307,13 +315,11 @@ export interface GraphPayload {
   sourceRef: string;
   nodes: GraphNodeData[];
   edges: GraphEdgeData[];
-  summary?: {
+  summary?: SymbolImpact & {
     /** 符号调用图当前展示模式（实时多步执行流 / 1 跳上下游影响） */
     viewMode?: SymbolGraphViewMode;
     /** 实时追踪是否触达深度或节点数量上限 */
     traceTruncated?: boolean;
-    risk?: string;
-    impactedCount?: number;
     linkedFlows?: string[];
     middleware?: string[];
     ambiguousCandidates?: SymbolHit[];

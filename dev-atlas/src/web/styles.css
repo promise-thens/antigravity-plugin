@@ -1587,14 +1587,14 @@ kbd {
   margin: 1px 0;
 }
 
-/* 对顶层目录节点开启布局与渲染隔离，缓解上千条执行流或大目录树展开重排卡顿 */
-.atlas-tree-scroll > .atlas-tree-node {
+/* 折叠行可跳过离屏渲染，展开目录必须保留实际高度，避免滚动位置被夹到顶部。 */
+.atlas-tree-scroll > .atlas-tree-node:not([open]) {
   content-visibility: auto;
   contain-intrinsic-size: auto 28px;
 }
 
 @supports not (content-visibility: auto) {
-  .atlas-tree-scroll > .atlas-tree-node {
+  .atlas-tree-scroll > .atlas-tree-node:not([open]) {
     contain: layout style paint;
   }
 }
@@ -1873,6 +1873,64 @@ kbd {
   height: 100%;
 }
 
+/* 查询框固定在画布角落，只让结果列表滚动，保留导图的平移与缩放位置。 */
+.biz-node-finder {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 1;
+  width: min(156px, calc(100% - 20px));
+}
+
+.biz-node-finder input {
+  width: 100%;
+  background: var(--bg-chrome);
+  box-shadow: var(--card-shadow);
+}
+
+.biz-node-popup {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  width: max-content;
+  max-width: min(340px, calc(100cqw - 20px));
+  min-width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-chrome);
+  box-shadow: var(--card-shadow-lg);
+}
+
+#view-business .canvas-body { container-type: size; }
+
+.biz-node-status {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+
+#biz-node-count { flex: 1; }
+#biz-node-options {
+  position: relative;
+  max-height: min(300px, calc(100cqh - 92px));
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.biz-node-option {
+  padding: 6px 9px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.biz-node-option small { display: block; color: var(--fg-muted); }
+.biz-node-option:hover, .biz-node-option[aria-selected="true"] { background: var(--bg-active-row); }
+
 .stack-stage {
   overflow-y: auto;
   padding: 18px 24px 36px;
@@ -1885,6 +1943,35 @@ kbd {
   place-items: center;
   padding: 24px;
   background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+}
+
+.canvas-loading-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-chrome);
+  color: var(--fg-primary);
+  overflow-wrap: anywhere;
+}
+
+.canvas-spinner {
+  flex: 0 0 16px;
+  height: 16px;
+  border: 2px solid var(--border-subtle);
+  border-top-color: var(--fg-accent);
+  border-radius: 50%;
+  animation: atlas-loading .8s linear infinite;
+}
+
+@keyframes atlas-loading {
+  to { transform: rotate(1turn); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canvas-spinner { animation: none; }
 }
 
 .canvas-empty-card {
@@ -2282,9 +2369,18 @@ kbd {
   white-space: pre;
 }
 
+.code-line.is-method-line {
+  background: color-mix(in srgb, var(--fg-accent) 6%, transparent);
+}
+
 .code-line.is-highlight-line {
   background: var(--hl-line-bg);
   box-shadow: inset 3px 0 0 var(--fg-accent);
+}
+
+.is-highlight-line .code-gutter {
+  color: var(--fg-accent);
+  font-weight: 700;
 }
 
 .code-gutter {

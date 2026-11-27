@@ -1,5 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { parser as htmlParser } from '@lezer/html';
+import { parser as jsParser } from '@lezer/javascript';
 import type { RouteSummary } from '../shared/protocol.js';
 
 const MAX_API_ROUTES = 800;
@@ -405,16 +407,34 @@ async function collectSourceFiles(
       if (isMinifiedFileName(entry.name)) continue;
       if (!CODE_EXTS.has(path.extname(entry.name).toLowerCase())) continue;
       if (/\.(test|spec)\.[a-z0-9]+$/i.test(entry.name)) continue;
-      const fullPath = path.join(dir, entry.name);
-      const st = await fs.stat(fullPath).catch(() => null);
-      if (!st || st.size > MAX_API_FILE_BYTES) continue;
-      results.push(fullPath);
+      // 大小限制在真正读取时检查，目录枚举无需逐个访问文件元数据。
+      results.push(path.join(dir, entry.name));
     }
   }
 
   return results.sort((a, b) =>
     path.relative(rootDir, a).localeCompare(path.relative(rootDir, b)),
   );
+}
+
+/** 分批读取候选源码，保持原排序和命中上限；每批最多同时持有八个小文件。 */
+async function* readSourceBatches(files: string[]) {
+  const batchSize = 8;
+  for (let i = 0; i < files.length; i += batchSize) {
+    const batch = await Promise.all(files.slice(i, i + batchSize).map(async absFile => {
+      try {
+        const stat = await fs.stat(absFile);
+        if (!stat.isFile() || stat.size > MAX_API_FILE_BYTES) return null;
+        const content = await fs.readFile(absFile, 'utf8');
+        return { absFile, content };
+      } catch {
+        return null;
+      }
+    }));
+    for (const entry of batch) {
+      if (entry) yield entry;
+    }
+  }
 }
 
 /** 判断指定目录的 `src/` 下是否包含前端视图文件或约定 API 目录 */
@@ -560,8 +580,8 @@ function normalizePrefix(raw: string): string | null {
  * 探测前端配置中常见的接口前缀与开发代理前缀（vite.config / vue.config / .env / request 封装）：
  * 用于跨端配对时剥离如 `/api`、`/prod-api` 等代理转发前缀。
  */
-export async function detectFrontendProxyPrefixes(repoPath: string): Promise<string[]> {
-  const feRoots = await discoverFrontendRoots(repoPath);
+export async function detectFrontendProxyPrefixes(repoPath: string, roots?: string[]): Promise<string[]> {
+  const feRoots = roots ?? await discoverFrontendRoots(repoPath);
   const prefixes = new Set<string>();
 
   const configFiles = [
@@ -675,6 +695,53 @@ function lineNumberAt(content: string, offset: number): number {
     if (content.charCodeAt(i) === 10) line += 1;
   }
   return line;
+}
+
+/** 从当前文件定位索引中只有名称的调用方，返回方法范围和方法内首次调用目标 API 的行号。 */
+export function locateFrontendCaller(content: string, filePath: string, caller: string, apiName: string) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (!CODE_EXTS.has(ext)) return undefined;
+  // Vue 只解析顶层 script，保留原文件偏移，模板事件和注释里的同名文本不会参与匹配。
+  const scripts = ext === '.vue'
+    ? htmlParser.parse(content).topNode.getChildren('Element').flatMap(element => element.getChildren('ScriptText'))
+    : [{ from: 0, to: content.length }];
+  const parser = jsParser.configure({ dialect: ['.tsx', '.jsx', '.vue'].includes(ext) ? 'ts jsx' : 'ts' });
+  const matches: Array<{ startLine: number; endLine: number; callLine?: number }> = [];
+  for (const script of scripts) {
+    const code = content.slice(script.from, script.to);
+    const sourceLine = (offset: number) => lineNumberAt(content, script.from + offset);
+    parser.parse(code).iterate({ enter(ref) {
+      if (!['Property', 'MethodDeclaration', 'FunctionDeclaration', 'VariableDefinition'].includes(ref.name)) return;
+      const node = ref.node;
+      const name = ref.name === 'VariableDefinition' ? node
+        : node.getChild('PropertyDefinition') ?? node.getChild('VariableDefinition');
+      if (!name || code.slice(name.from, name.to) !== caller) return;
+
+      // 方法简写、function 声明及赋给属性或变量的箭头函数都以自己的函数体为搜索边界。
+      let body = node.getChild('Block') ?? node.getChild('ArrowFunction') ?? node.getChild('FunctionExpression');
+      if (ref.name === 'VariableDefinition') {
+        let next = node.nextSibling;
+        if (next?.name === 'TypeAnnotation') next = next.nextSibling;
+        const value = next?.name === 'Equals' ? next.nextSibling : null;
+        if (value && ['ArrowFunction', 'FunctionExpression'].includes(value.name)) body = value;
+      }
+      if (!body) return;
+      let callLine: number | undefined;
+      body.cursor().iterate(call => {
+        if (callLine !== undefined) return false;
+        if (call.name !== 'CallExpression') return;
+        let callee = call.node.firstChild;
+        if (callee?.name === 'InstantiationExpression') callee = callee.firstChild;
+        if (callee?.name === 'MemberExpression') callee = callee.getChild('PropertyName');
+        if (callee && code.slice(callee.from, callee.to) === apiName) callLine = sourceLine(callee.from);
+      });
+      matches.push({ startLine: sourceLine(name.from), endLine: sourceLine(body.to - 1), callLine });
+    } });
+  }
+  // 多个同名方法时只接受能唯一确认的调用点，避免选中另一个方法。
+  if (matches.length === 1) return matches[0];
+  const callers = matches.filter(match => match.callLine !== undefined);
+  return callers.length === 1 ? callers[0] : undefined;
 }
 
 /** 向上回溯最多 18 行，提取包含当前请求调用的外层导出或局部函数名（兼容 TS 类型标注与多行参数） */
@@ -1202,9 +1269,9 @@ function parseApiRoutesFromText(relPath: string, content: string): RouteSummary[
  * 2. 优先扫描 `src/api`、`src/services` 及模块内的 `*Api.ts`/`api/` 文件；
  * 3. 若某个前端根目录从优先文件中未提取到任何路由，则回退扫描其 `src/` 下全部源码文件。
  */
-export async function extractFrontendApiRoutes(repoPath: string): Promise<RouteSummary[]> {
+export async function extractFrontendApiRoutes(repoPath: string, roots?: string[]): Promise<RouteSummary[]> {
   const realRoot = await fs.realpath(path.resolve(repoPath)).catch(() => path.resolve(repoPath));
-  const feRoots = await discoverFrontendRoots(realRoot);
+  const feRoots = roots ?? await discoverFrontendRoots(realRoot);
   const excludeOtherRoots = new Set(feRoots.filter((r) => r !== realRoot));
 
   const routes: RouteSummary[] = [];
@@ -1243,16 +1310,14 @@ export async function extractFrontendApiRoutes(repoPath: string): Promise<RouteS
 
     let extractedForRoot = 0;
     const parseAndCollect = async (absFiles: string[]) => {
-      for (const absFile of absFiles) {
-        if (routes.length >= MAX_API_ROUTES) break;
-        const content = await fs.readFile(absFile, 'utf8').catch(() => '');
+      for await (const { absFile, content } of readSourceBatches(absFiles)) {
         if (!content) continue;
         const relPosix = path.relative(realRoot, absFile).split(path.sep).join('/');
         const parsed = parseApiRoutesFromText(relPosix, content);
         for (const item of parsed) {
           routes.push(item);
           extractedForRoot += 1;
-          if (routes.length >= MAX_API_ROUTES) break;
+          if (routes.length >= MAX_API_ROUTES) return;
         }
       }
     };
@@ -1335,13 +1400,10 @@ export async function findFrontendApiCallers(
   const callRe = new RegExp(`(?<!function\\s+)\\b${escapedFn}\\s*\\(`, 'm');
   const callers: Array<{ name: string; filePath: string; line: number }> = [];
 
-  for (const absFile of files) {
-    if (callers.length >= MAX_CALLER_RESULTS) break;
+  const candidates = files.filter(file => path.relative(realRoot, file).split(path.sep).join('/') !== apiRelPath);
+  for await (const { absFile, content } of readSourceBatches(candidates)) {
+    if (!content.includes(fnName)) continue;
     const relPosix = path.relative(realRoot, absFile).split(path.sep).join('/');
-    if (relPosix === apiRelPath) continue;
-
-    const content = await fs.readFile(absFile, 'utf8').catch(() => '');
-    if (!content || !content.includes(fnName)) continue;
 
     // 确认文件中显式导入了目标 API 模块或函数，且确实存在调用点
     if (!importHintRe.test(content)) continue;
@@ -1353,6 +1415,7 @@ export async function findFrontendApiCallers(
       filePath: relPosix,
       line: lineNumberAt(content, callMatch.index),
     });
+    if (callers.length >= MAX_CALLER_RESULTS) break;
   }
 
   return callers;

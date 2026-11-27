@@ -113,7 +113,7 @@ function appendHighlightedLine(target: HTMLElement, lineText: string): void {
 export function renderHighlightedSnippet(
   container: HTMLElement,
   snippet: CodeSnippetResult,
-  options: { scrollIntoView?: boolean } = {},
+  options: { scrollIntoView?: boolean; methodRange?: { startLine: number; endLine: number } } = {},
 ): void {
   container.textContent = '';
   const lines = dedentLines(snippet.content);
@@ -125,6 +125,9 @@ export function renderHighlightedSnippet(
     const isTarget = lineNo === snippet.highlightLine;
     const row = document.createElement('div');
     row.className = `code-line${isTarget ? ' is-highlight-line' : ''}`;
+    // 方法范围用浅色衬底，具体调用行保留更醒目的定位色和左侧标记。
+    const range = options.methodRange;
+    if (range && lineNo >= range.startLine && lineNo <= range.endLine) row.classList.add('is-method-line');
 
     const gutter = document.createElement('span');
     gutter.className = 'code-gutter';
@@ -142,7 +145,10 @@ export function renderHighlightedSnippet(
   container.appendChild(frag);
   if (highlightedEl && options.scrollIntoView !== false) {
     requestAnimationFrame(() => {
-      highlightedEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      // 只滚动源码框，避免跨 iframe 的 scrollIntoView 连带移动整个工作台。
+      if (!highlightedEl || !container.contains(highlightedEl)) return;
+      const offset = highlightedEl.getBoundingClientRect().top - container.getBoundingClientRect().top;
+      container.scrollTop += offset - (container.clientHeight - highlightedEl.offsetHeight) / 2;
     });
   }
 }

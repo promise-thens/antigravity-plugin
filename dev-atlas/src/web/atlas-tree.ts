@@ -120,7 +120,7 @@ export class AtlasTreeView {
   /** 渲染接口路由（后端路由 + 前端 API + 跨端配对标识）目录树 */
   renderRoutes(
     routes: RouteSummary[],
-    selectedRoute: string,
+    selectedRoute: () => string,
     expandAll: boolean,
     onSelect: (route: RouteSummary) => void,
   ): void {
@@ -141,11 +141,12 @@ export class AtlasTreeView {
     this.renderTreeRoot(
       compacted,
       expandAll,
-      (items) => items.some((r) => r.route === selectedRoute),
+      (items) => items.some((r) => r.route === selectedRoute()),
       (route) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `atlas-tree-leaf${route.route === selectedRoute ? ' is-selected' : ''}`;
+        btn.className = `atlas-tree-leaf${route.route === selectedRoute() ? ' is-selected' : ''}`;
+        btn.dataset.route = route.route;
         btn.title = `${route.route}${route.fnName ? ` · ${route.fnName}()` : ''} (${route.handler})`;
 
         // 仅采纳合法 HTTP/协议动词作为左侧方法徽章，避免无方法前缀的 URL 路径被直接渲染成徽章文字

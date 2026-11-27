@@ -11,7 +11,7 @@ Antigravity 自定义插件仓库。
 
 ## 安装到 Codex 桌面端
 
-已有 `dev-atlas-codex-1.5.0.zip`，从第 1 步开始。如果拿到的是仓库源码，先看[从源码生成安装包](#从源码生成安装包)。
+已有 `dev-atlas-codex-1.5.3.zip`，从第 1 步开始。如果拿到的是仓库源码，先看[从源码生成安装包](#从源码生成安装包)。
 
 ### 1. 检查环境
 
@@ -36,7 +36,7 @@ node install.mjs
 以 macOS 为例，如果把当前版本解压到了「下载」文件夹，也可以直接运行：
 
 ```sh
-cd "$HOME/Downloads/dev-atlas-codex-1.5.0"
+cd "$HOME/Downloads/dev-atlas-codex-1.5.3"
 node install.mjs
 ```
 

@@ -19,14 +19,17 @@ import type {
   RouteSummary,
   ScanJob,
   SymbolGraphViewMode,
+  SymbolImpact,
   SymbolHit,
   WorkspaceGroup,
 } from '../shared/protocol.js';
 import type { FlowStore } from './flow-store.js';
 import {
   detectFrontendProxyPrefixes,
+  discoverFrontendRoots,
   extractFrontendApiRoutes,
   findFrontendApiCallers,
+  locateFrontendCaller,
 } from './frontend-routes.js';
 import {
   detectBackendContextPrefixes,
@@ -120,6 +123,7 @@ async function attachNodePreviews(
   repoPath: string,
   nodes: GraphNodeData[],
   members?: ResolvedGroupMember[],
+  frontendApiName?: string,
 ): Promise<void> {
   const realRoot = members
     ? ''
@@ -178,6 +182,15 @@ async function attachNodePreviews(
     }
 
     if (!lines || lines.length === 0) continue;
+
+    // GitNexus 的 incoming 只有调用方身份，需从已安全读取的源码中补上方法和调用点坐标。
+    if (frontendApiName && node.role === 'consumer' && node.symbolUid && !node.startLine) {
+      const location = locateFrontendCaller(lines.join('\n'), node.filePath, node.label, frontendApiName);
+      if (location) {
+        Object.assign(node, location);
+        node.sublabel = formatShortPath(node.filePath, node.startLine);
+      }
+    }
 
     const startIdx = node.startLine && node.startLine > 0
       ? Math.min(lines.length - 1, node.startLine - 1)
@@ -290,6 +303,20 @@ function mergeRouteMetadata(target: RouteSummary, incoming: RouteSummary): void 
   }
 }
 
+// 完整目录与左栏共用相同的路由顺序和去重规则，优先展示后端定义。
+function mergeCatalogRoutes(pairedData: { backendRoutes: RouteSummary[]; frontendRoutes: RouteSummary[] }): RouteSummary[] {
+  const seenRoutes = new Set(pairedData.backendRoutes.map((r) => `${r.route}|${r.handler}`));
+  const routes: RouteSummary[] = [...pairedData.backendRoutes];
+  for (const fe of pairedData.frontendRoutes) {
+    const key = `${fe.route}|${fe.handler}`;
+    if (!seenRoutes.has(key)) {
+      seenRoutes.add(key);
+      routes.push(fe);
+    }
+  }
+  return routes;
+}
+
 export class EngineService {
   private readonly flowStore: FlowStore;
   private readonly stateStore?: StateStore;
@@ -361,7 +388,7 @@ export class EngineService {
       filePath: cand.filePath ? joinMemberRelPath(alias, cand.filePath) : '',
     }));
 
-    await attachNodePreviews(groupRef, nodes, members);
+    // 成员图已经带有源码预览，上面仅替换了文件与节点的展示路径。
     const linkedBusinessFlows = await this.collectLinkedBusinessFlows(groupRef, nodes);
     const nextRef =
       graph.sourceKind === 'symbol' &&
@@ -1137,13 +1164,15 @@ export class EngineService {
       return joinMemberRelPath(aliasPrefix, p);
     };
 
+    // 同一请求的接口提取和配置探测共用前端根目录，避免重复遍历大仓库。
+    const frontendRoots = discoverFrontendRoots(canonical);
     const [routeRes, feRoutesRaw, proxyPrefixes, backendPrefixes, springRes, expressRes] =
       await Promise.all([
         backend
           ? backend.callTool('route_map', { repo: canonical }).catch(() => ({ routes: [] }))
           : Promise.resolve({ routes: [] }),
-        extractFrontendApiRoutes(canonical).catch(() => []),
-        detectFrontendProxyPrefixes(canonical).catch(() => []),
+        frontendRoots.then(roots => extractFrontendApiRoutes(canonical, roots)).catch(() => []),
+        frontendRoots.then(roots => detectFrontendProxyPrefixes(canonical, roots)).catch(() => []),
         detectBackendContextPrefixes(canonical).catch(() => []),
         extractJavaSpringEntries(canonical).catch(() => ({ routes: [], backgroundEntries: [] })),
         extractExpressEntries(canonical).catch(() => ({ routes: [], backgroundEntries: [] })),
@@ -1332,25 +1361,24 @@ export class EngineService {
     canonical: string,
     nodes: GraphNodeData[],
   ): Promise<LinkedBusinessFlowRef[]> {
-    const result: LinkedBusinessFlowRef[] = [];
-    const seen = new Set<string>();
-    for (const node of nodes) {
-      if (node.role === 'route' || (!node.filePath && !node.symbolUid)) continue;
-      const refs = await this.flowStore
-        .findFlowsByCodeRef(canonical, {
-          symbolUid: node.symbolUid,
-          symbolName: node.label,
-          filePath: node.filePath,
-        })
-        .catch(() => []);
-      for (const ref of refs) {
-        const key = `${ref.flowId}::${ref.stepId}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        result.push(ref);
-      }
+    const queries = nodes
+      .filter(node => node.role !== 'route' && (node.filePath || node.symbolUid))
+      .map(node => ({ symbolUid: node.symbolUid, symbolName: node.label, filePath: node.filePath }));
+    return this.flowStore.findFlowsByCodeRefs(canonical, queries).catch(() => []);
+  }
+
+  /** 左栏只展示接口目录，跳过全量执行流、入口文件与聚类查询。 */
+  async getRouteCatalog(repoPath: string): Promise<Pick<CodeCatalog, 'repoPath' | 'routes'>> {
+    const group = await this.resolveGroupContext(repoPath);
+    if (group) {
+      const backend = await this.getBackend().then(result => result.backend, () => undefined);
+      const paired = await this.collectPairedRoutesForGroup(group.members, backend);
+      return { repoPath: group.groupRef, routes: mergeCatalogRoutes(paired) };
     }
-    return result;
+    const { gn, backend } = await this.getBackend();
+    const canonical = gn.repoManager.canonicalizePath(repoPath);
+    const paired = await this.collectPairedRoutes(canonical, backend);
+    return { repoPath: canonical, routes: mergeCatalogRoutes(paired) };
   }
 
   /** 获取某已索引项目或组合项目的执行流、接口路由与功能模块目录 */
@@ -1431,16 +1459,7 @@ export class EngineService {
         return b.stepCount - a.stepCount;
       });
 
-    // 合并后端路由（Spring / Express / GitNexus）与前端 API 定义（后端路由优先）
-    const seenRoutes = new Set(pairedData.backendRoutes.map((r) => `${r.route}|${r.handler}`));
-    const routes: RouteSummary[] = [...pairedData.backendRoutes];
-    for (const fe of pairedData.frontendRoutes) {
-      const key = `${fe.route}|${fe.handler}`;
-      if (!seenRoutes.has(key)) {
-        seenRoutes.add(key);
-        routes.push(fe);
-      }
-    }
+    const routes = mergeCatalogRoutes(pairedData);
 
     const clusters = (clusterRes.clusters || []).map((c: any) => ({
       id: String(c.id || c.label || ''),
@@ -1576,15 +1595,7 @@ export class EngineService {
       return b.stepCount - a.stepCount;
     });
 
-    const seenRoutes = new Set(pairedData.backendRoutes.map((r) => `${r.route}|${r.handler}`));
-    const routes: RouteSummary[] = [...pairedData.backendRoutes];
-    for (const fe of pairedData.frontendRoutes) {
-      const key = `${fe.route}|${fe.handler}`;
-      if (!seenRoutes.has(key)) {
-        seenRoutes.add(key);
-        routes.push(fe);
-      }
-    }
+    const routes = mergeCatalogRoutes(pairedData);
 
     return {
       repoPath: groupRef,
@@ -1920,20 +1931,18 @@ export class EngineService {
     }
 
     if (!beTarget && feTarget) {
-      return this.buildFrontendApiRouteGraph(canonical, backend, feTarget.route);
+      // 配对阶段已找到精确的前端定义，直接使用，省去第二遍全项目接口提取。
+      return this.buildFrontendApiRouteGraph(canonical, backend, feTarget.route, undefined, feTarget);
     }
 
-    const routeRes = await backend
-      .callTool('route_map', {
-        repo: canonical,
-        route: routeName,
-      })
-      .catch(() => ({ routes: [] }));
-    const backendList: RouteSummary[] = Array.isArray(routeRes?.routes) ? routeRes.routes : [];
-    const target = beTarget ?? backendList.find((r) => r.route === routeName) ?? backendList[0];
-
+    let target = beTarget;
     if (!target) {
-      return this.buildFrontendApiRouteGraph(canonical, backend, routeName);
+      // 目录未命中时才需要向图谱补查，支持外部传入的部分路径。
+      const routeRes = await backend.callTool('route_map', { repo: canonical, route: routeName })
+        .catch(() => ({ routes: [] }));
+      const backendList: RouteSummary[] = Array.isArray(routeRes?.routes) ? routeRes.routes : [];
+      target = backendList.find(r => r.route === routeName) ?? backendList[0];
+      if (!target) return this.buildFrontendApiRouteGraph(canonical, backend, routeName);
     }
 
     const nodes: GraphNodeData[] = [];
@@ -2339,7 +2348,7 @@ export class EngineService {
         });
     }
 
-    await attachNodePreviews(canonical, nodes, groupMembers);
+    await attachNodePreviews(canonical, nodes, groupMembers, feTarget?.fnName);
     const linkedBusinessFlows = await this.collectLinkedBusinessFlows(canonical, nodes);
     const linkedFlowsList = Array.from(linkedFlows);
 
@@ -2537,7 +2546,7 @@ export class EngineService {
       });
     });
 
-    await attachNodePreviews(canonical, nodes, groupMembers);
+    await attachNodePreviews(canonical, nodes, groupMembers, target.fnName);
     const linkedBusinessFlows = await this.collectLinkedBusinessFlows(canonical, nodes);
 
     return {
@@ -2801,6 +2810,33 @@ export class EngineService {
     });
   }
 
+  /** 影响面可在画布出现后单独查询，组合工作区按中心节点 UID 定位到真实成员。 */
+  async getSymbolImpact(
+    repoPath: string,
+    uid: string,
+    name: string,
+    includeTests: boolean,
+    maxDepth = 2,
+  ): Promise<SymbolImpact> {
+    const group = await this.resolveGroupContext(repoPath);
+    if (group) {
+      const scoped = parseMemberScopedId(uid);
+      const member = group.members.find(m => m.exists && m.alias === scoped?.alias);
+      if (!scoped || !member) throw new Error('无法定位影响面所属的成员文件夹');
+      return this.getSymbolImpact(member.realPath, scoped.rawId, name, includeTests, maxDepth);
+    }
+    const { gn, backend } = await this.getBackend();
+    const result = await backend.callTool('impact', {
+      repo: gn.repoManager.canonicalizePath(repoPath),
+      target: name, target_uid: uid, direction: 'upstream',
+      includeTests, maxDepth: Math.max(1, Math.min(4, maxDepth)),
+    });
+    return {
+      ...(result?.risk ? { risk: String(result.risk) } : {}),
+      ...(typeof result?.impactedCount === 'number' ? { impactedCount: result.impactedCount } : {}),
+    };
+  }
+
   /**
    * 生成符号调用图：
    * - `trace`（默认）：基于图谱真实 CALLS 边按需向下实时追踪多步执行流（摆脱 Top-200 抽样限制），并附带直接上游调用方；
@@ -2810,7 +2846,7 @@ export class EngineService {
   async getSymbolGraph(
     repoPath: string,
     target: { uid?: string; name?: string; filePath?: string },
-    options?: { includeTests?: boolean; maxDepth?: number; viewMode?: SymbolGraphViewMode },
+    options?: { includeTests?: boolean; maxDepth?: number; viewMode?: SymbolGraphViewMode; deferImpact?: boolean },
   ): Promise<GraphPayload> {
     const groupCtx = await this.resolveGroupContext(repoPath);
     if (groupCtx) {
@@ -2860,17 +2896,10 @@ export class EngineService {
       throw new Error(`未查询到符号上下文：${target.name || target.uid}`);
     }
 
-    const impactDepth = Math.max(1, Math.min(4, options?.maxDepth ?? 2));
-    const impactRes = await backend
-      .callTool('impact', {
-        repo: canonical,
-        target: sym.name,
-        target_uid: sym.uid,
-        direction: 'upstream',
-        maxDepth: impactDepth,
-        includeTests,
-      })
-      .catch(() => null);
+    // 面板先取图的主体；其它调用方继续获得完整影响面，独立查询与追踪并行。
+    const impactPromise = options?.deferImpact ? {} : this.getSymbolImpact(
+      canonical, String(sym.uid), String(sym.name), includeTests, options?.maxDepth,
+    ).catch(() => ({}));
 
     // 解析 context.incoming / outgoing（可能是按关系分类的对象，也可能是数组）
     const flattenRefs = (bag: unknown): Array<{ relType: string; item: any }> => {
@@ -2928,14 +2957,15 @@ export class EngineService {
       ? ctx.processes.map((p: any) => String(p.name || p.id)).filter(Boolean)
       : [];
 
-    await attachNodePreviews(canonical, nodes);
-    const linkedBusinessFlows = await this.flowStore
-      .findFlowsByCodeRef(canonical, {
+    const [impact, linkedBusinessFlows] = await Promise.all([
+      impactPromise,
+      this.flowStore.findFlowsByCodeRef(canonical, {
         symbolUid: String(sym.uid || ''),
         symbolName: String(sym.name || ''),
         filePath: sym.filePath ? String(sym.filePath) : undefined,
-      })
-      .catch(() => []);
+      }).catch(() => []),
+      attachNodePreviews(canonical, nodes),
+    ]);
 
     return {
       title: String(sym.name),
@@ -2947,9 +2977,7 @@ export class EngineService {
       summary: {
         viewMode,
         ...(viewMode === 'trace' && traceTruncated ? { traceTruncated: true } : {}),
-        risk: impactRes?.risk ? String(impactRes.risk) : undefined,
-        impactedCount:
-          typeof impactRes?.impactedCount === 'number' ? impactRes.impactedCount : undefined,
+        ...impact,
         linkedFlows,
         ...(linkedBusinessFlows.length > 0 ? { linkedBusinessFlows } : {}),
       },
@@ -2961,7 +2989,7 @@ export class EngineService {
     groupRef: string,
     members: ResolvedGroupMember[],
     target: { uid?: string; name?: string; filePath?: string },
-    options?: { includeTests?: boolean; maxDepth?: number; viewMode?: SymbolGraphViewMode },
+    options?: { includeTests?: boolean; maxDepth?: number; viewMode?: SymbolGraphViewMode; deferImpact?: boolean },
   ): Promise<GraphPayload> {
     // 1. 若 UID 携带 wsg:<alias>:: 前缀，直接定位到对应成员
     const parsedUid = parseMemberScopedId(target.uid);
@@ -3181,12 +3209,18 @@ export class EngineService {
         return `$${key}`;
       });
 
+      // 同类前沿可直接查对应节点表；未知或混合类型继续使用多态查询。
+      const kind = frontier[0].split(':', 1)[0];
+      const sourceLabel = ['Function', 'Method', 'Class', 'Interface'].includes(kind) &&
+        frontier.every(id => id.startsWith(kind + ':')) ? ':' + kind : '';
+      const sourceFilter = frontier.length === 1 ? 'n.id = $f0' : `n.id IN [${frontierPlaceholders.join(', ')}]`;
+
       const rows = await backend
         .executeCypher(
           canonical,
           `
-            MATCH (n)-[r:CodeRelation]->(m)
-            WHERE n.id IN [${frontierPlaceholders.join(', ')}] AND r.type IN ${edgeTypeLiteral}
+            MATCH (n${sourceLabel})-[r:CodeRelation]->(m)
+            WHERE ${sourceFilter} AND r.type IN ${edgeTypeLiteral}
             RETURN n.id AS sourceId, m.id AS id, m.name AS name, labels(m)[0] AS kind,
                    m.filePath AS filePath, m.startLine AS startLine,
                    r.type AS edgeType, r.confidence AS confidence, r.reason AS reason
