@@ -7,6 +7,7 @@ import type {
   WorkspaceGroup,
   WorkspaceGroupFolder,
 } from '../shared/protocol.js';
+import { withFileLock, writeJsonAtomic } from './shared-storage.js';
 import {
   buildGroupRef,
   expandUserPath,
@@ -16,10 +17,12 @@ import {
 
 const MAX_RECENT_ROOTS = 15;
 
-const DEFAULT_STATE: PersistedState = {
+/** 宿主私有偏好与最近项目历史默认值 */
+type HostStateFields = Pick<PersistedState, 'lastRoot' | 'recentRoots' | 'mdViewMode' | 'showIgnored'>;
+
+const DEFAULT_HOST_STATE: HostStateFields = {
   lastRoot: '',
   recentRoots: [],
-  workspaceGroups: [],
   mdViewMode: 'split',
   showIgnored: false,
 };
@@ -34,20 +37,26 @@ export interface ActiveWorkspaceSnapshot {
 }
 
 /**
- * 持久化状态管理器：将常用项目路径与编辑器偏好保存到 ${PLUGIN_DATA}/state.json。
- * 因为 MCP App 的 iframe 每次关闭都会清空浏览器存储，状态必须落在服务端磁盘上；
- * 同时屏蔽插件自身安装目录（excludedRoot），防止其误写入默认项目历史。
+ * 持久化状态管理器（宿主私有偏好 + 跨宿主共享组合项目双层存储）：
+ * 1. 宿主私有状态（`lastRoot`、`recentRoots`、`mdViewMode`、`showIgnored` 与 `active-workspace.json`）保存在各自宿主的 `${dataDir}/state.json`，避免不同客户端的工作区历史相互串台；
+ * 2. 多文件夹组合项目保存在跨宿主共享目录 `${sharedDir}/groups.json`（带跨进程排他文件锁），确保 Antigravity / Codex / Claude 看到同一套组合项目；
+ * 3. 屏蔽插件自身安装目录（excludedRoot），防止其误写入默认项目历史。
  */
 export class StateStore {
   private readonly dataDir: string;
+  private readonly sharedDir: string;
   private readonly statePath: string;
+  private readonly groupsPath: string;
   private readonly activeWorkspacePath: string;
   private readonly excludedRoots: string[];
   private writeQueue: Promise<void> = Promise.resolve();
+  private groupWriteQueue: Promise<void> = Promise.resolve();
 
-  constructor(dataDir: string, excludedRoots: string[] = []) {
+  constructor(dataDir: string, excludedRoots: string[] = [], sharedDir: string = dataDir) {
     this.dataDir = dataDir;
+    this.sharedDir = sharedDir;
     this.statePath = path.join(dataDir, 'state.json');
+    this.groupsPath = path.join(sharedDir, 'groups.json');
     this.activeWorkspacePath = path.join(dataDir, 'active-workspace.json');
     this.excludedRoots = excludedRoots
       .filter(Boolean)
@@ -63,72 +72,121 @@ export class StateStore {
     );
   }
 
-  /** 读取当前持久化状态；若文件不存在或损坏则返回默认值，并自动剔除插件目录与无效组合项 */
-  async load(): Promise<PersistedState> {
+  /** 清洗并过滤多文件夹组合项目列表，自动剔除插件自身目录与无效成员 */
+  private sanitizeGroups(rawGroups: unknown): WorkspaceGroup[] {
+    if (!Array.isArray(rawGroups)) return [];
+    return rawGroups
+      .filter(
+        (g): g is WorkspaceGroup =>
+          Boolean(g) &&
+          typeof g.id === 'string' &&
+          g.id.trim().length > 0 &&
+          typeof g.name === 'string' &&
+          g.name.trim().length > 0 &&
+          Array.isArray(g.folders) &&
+          g.folders.length > 0,
+      )
+      .map((g) => ({
+        id: g.id.trim(),
+        name: g.name.trim(),
+        folders: g.folders.filter(
+          (f): f is WorkspaceGroupFolder =>
+            Boolean(f) &&
+            typeof f.path === 'string' &&
+            f.path.trim().length > 0 &&
+            typeof f.alias === 'string' &&
+            f.alias.trim().length > 0 &&
+            !this.isExcludedRoot(f.path),
+        ),
+        createdAt: typeof g.createdAt === 'string' ? g.createdAt : '',
+        updatedAt: typeof g.updatedAt === 'string' ? g.updatedAt : '',
+      }))
+      .filter((g) => g.folders.length > 0);
+  }
+
+  /** 当共享 groups.json 尚不存在时，兜底从宿主旧版 state.json 读取组合项目 */
+  private async loadLegacyGroupsFromState(): Promise<WorkspaceGroup[]> {
     try {
       const raw = await fs.readFile(this.statePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<PersistedState>;
-      const mdViewMode: MdViewMode =
-        parsed.mdViewMode === 'edit' ||
-        parsed.mdViewMode === 'split' ||
-        parsed.mdViewMode === 'preview'
-          ? parsed.mdViewMode
-          : DEFAULT_STATE.mdViewMode;
-
-      const workspaceGroups: WorkspaceGroup[] = Array.isArray(parsed.workspaceGroups)
-        ? parsed.workspaceGroups
-            .filter(
-              (g): g is WorkspaceGroup =>
-                Boolean(g) &&
-                typeof g.id === 'string' &&
-                g.id.trim().length > 0 &&
-                typeof g.name === 'string' &&
-                g.name.trim().length > 0 &&
-                Array.isArray(g.folders) &&
-                g.folders.length > 0,
-            )
-            .map((g) => ({
-              id: g.id.trim(),
-              name: g.name.trim(),
-              folders: g.folders.filter(
-                (f): f is WorkspaceGroupFolder =>
-                  Boolean(f) &&
-                  typeof f.path === 'string' &&
-                  f.path.trim().length > 0 &&
-                  typeof f.alias === 'string' &&
-                  f.alias.trim().length > 0 &&
-                  !this.isExcludedRoot(f.path),
-              ),
-              createdAt: typeof g.createdAt === 'string' ? g.createdAt : '',
-              updatedAt: typeof g.updatedAt === 'string' ? g.updatedAt : '',
-            }))
-            .filter((g) => g.folders.length > 0)
-        : [];
-
-      const validGroupRefs = new Set(workspaceGroups.map((g) => buildGroupRef(g.id)));
-      const isValidRootEntry = (item: unknown): item is string =>
-        typeof item === 'string' &&
-        item.length > 0 &&
-        !this.isExcludedRoot(item) &&
-        (!isGroupRef(item) || validGroupRefs.has(item));
-
-      const recentRoots = Array.isArray(parsed.recentRoots)
-        ? parsed.recentRoots.filter(isValidRootEntry)
-        : [];
-
-      const rawLast = typeof parsed.lastRoot === 'string' ? parsed.lastRoot : '';
-      const lastRoot = isValidRootEntry(rawLast) ? rawLast : (recentRoots[0] ?? '');
-
-      return {
-        lastRoot,
-        recentRoots: recentRoots.slice(0, MAX_RECENT_ROOTS),
-        workspaceGroups,
-        mdViewMode,
-        showIgnored: Boolean(parsed.showIgnored),
-      };
+      return this.sanitizeGroups(parsed.workspaceGroups);
     } catch {
-      return { ...DEFAULT_STATE, recentRoots: [], workspaceGroups: [] };
+      return [];
     }
+  }
+
+  /** 读取跨宿主共享的组合项目；groups.json 存在时严格以它为准（包括空数组），仅文件不存在时回退旧 state.json */
+  private async loadSharedGroups(): Promise<WorkspaceGroup[]> {
+    try {
+      const raw = await fs.readFile(this.groupsPath, 'utf8');
+      const parsed = JSON.parse(raw) as { workspaceGroups?: unknown } | WorkspaceGroup[];
+      const list = Array.isArray(parsed) ? parsed : parsed?.workspaceGroups;
+      return this.sanitizeGroups(list);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        return this.loadLegacyGroupsFromState();
+      }
+      return [];
+    }
+  }
+
+  /** 串行队列 + 跨进程文件锁保护的共享组合项目写事务包装 */
+  private runLockedGroupWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.groupWriteQueue.then(() =>
+      withFileLock(`${this.groupsPath}.lock`, task, '组合项目数据文件锁等待超时，请稍后重试'),
+    );
+    this.groupWriteQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /** 读取当前持久化状态（合并宿主私有偏好与共享组合项目），自动剔除插件目录与失效组合引用 */
+  async load(): Promise<PersistedState> {
+    const [workspaceGroups, stateRaw] = await Promise.all([
+      this.loadSharedGroups(),
+      fs.readFile(this.statePath, 'utf8').catch(() => ''),
+    ]);
+
+    let parsed: Partial<PersistedState> = {};
+    if (stateRaw) {
+      try {
+        parsed = JSON.parse(stateRaw) as Partial<PersistedState>;
+      } catch {
+        parsed = {};
+      }
+    }
+
+    const mdViewMode: MdViewMode =
+      parsed.mdViewMode === 'edit' ||
+      parsed.mdViewMode === 'split' ||
+      parsed.mdViewMode === 'preview'
+        ? parsed.mdViewMode
+        : DEFAULT_HOST_STATE.mdViewMode;
+
+    const validGroupRefs = new Set(workspaceGroups.map((g) => buildGroupRef(g.id)));
+    const isValidRootEntry = (item: unknown): item is string =>
+      typeof item === 'string' &&
+      item.length > 0 &&
+      !this.isExcludedRoot(item) &&
+      (!isGroupRef(item) || validGroupRefs.has(item));
+
+    const recentRoots = Array.isArray(parsed.recentRoots)
+      ? parsed.recentRoots.filter(isValidRootEntry)
+      : [];
+
+    const rawLast = typeof parsed.lastRoot === 'string' ? parsed.lastRoot : '';
+    const lastRoot = isValidRootEntry(rawLast) ? rawLast : (recentRoots[0] ?? '');
+
+    return {
+      lastRoot,
+      recentRoots: recentRoots.slice(0, MAX_RECENT_ROOTS),
+      workspaceGroups,
+      mdViewMode,
+      showIgnored: Boolean(parsed.showIgnored),
+    };
   }
 
   /** 读取生命周期钩子写入的当前 Antigravity 活跃工作区快照 */
@@ -180,13 +238,30 @@ export class StateStore {
     }
   }
 
-  /** 使用串行写入队列 + 临时文件重命名原子落盘，防止并发调用把 JSON 写坏 */
-  private save(next: PersistedState): Promise<void> {
+  /** 使用串行写入队列 + 原子落盘保存宿主私有状态（绝不覆盖共享 groups.json） */
+  private saveHostState(next: HostStateFields): Promise<void> {
     const task = this.writeQueue.then(async () => {
+      // 兜底保护：若未经过迁移流程而 groups.json 尚未落盘，先将旧 state.json 里的组合项目同步过去防止丢失
+      const groupsExists = await fs
+        .access(this.groupsPath)
+        .then(() => true)
+        .catch(() => false);
+      if (!groupsExists) {
+        const legacyGroups = await this.loadLegacyGroupsFromState();
+        if (legacyGroups.length > 0) {
+          await this.runLockedGroupWrite(async () => {
+            const stillMissing = await fs
+              .access(this.groupsPath)
+              .then(() => false)
+              .catch(() => true);
+            if (stillMissing) {
+              await writeJsonAtomic(this.groupsPath, { workspaceGroups: legacyGroups });
+            }
+          });
+        }
+      }
       await fs.mkdir(this.dataDir, { recursive: true });
-      const tmpPath = `${this.statePath}.tmp.${process.pid}.${Date.now()}`;
-      await fs.writeFile(tmpPath, JSON.stringify(next, null, 2), 'utf8');
-      await fs.rename(tmpPath, this.statePath);
+      await writeJsonAtomic(this.statePath, next);
     });
     // 吞掉上一轮队列异常以免阻塞后续写入，但仍向当前调用方抛出错误
     this.writeQueue = task.catch(() => undefined);
@@ -200,13 +275,18 @@ export class StateStore {
       return state;
     }
     const filtered = state.recentRoots.filter((item) => item !== rootPath);
-    const next: PersistedState = {
+    const nextRecent = [rootPath, ...filtered].slice(0, MAX_RECENT_ROOTS);
+    await this.saveHostState({
+      lastRoot: rootPath,
+      recentRoots: nextRecent,
+      mdViewMode: state.mdViewMode,
+      showIgnored: state.showIgnored,
+    });
+    return {
       ...state,
       lastRoot: rootPath,
-      recentRoots: [rootPath, ...filtered].slice(0, MAX_RECENT_ROOTS),
+      recentRoots: nextRecent,
     };
-    await this.save(next);
-    return next;
   }
 
   /** 从常用历史中移除指定目录 */
@@ -214,57 +294,66 @@ export class StateStore {
     const state = await this.load();
     const nextRecent = state.recentRoots.filter((item) => item !== rootPath);
     const nextLast = state.lastRoot === rootPath ? (nextRecent[0] ?? '') : state.lastRoot;
-    const next: PersistedState = {
+    await this.saveHostState({
+      lastRoot: nextLast,
+      recentRoots: nextRecent,
+      mdViewMode: state.mdViewMode,
+      showIgnored: state.showIgnored,
+    });
+    return {
       ...state,
       lastRoot: nextLast,
       recentRoots: nextRecent,
     };
-    await this.save(next);
-    return next;
   }
 
   /** 更新编辑器界面偏好（Markdown 模式 / 是否显示忽略目录） */
   async updatePrefs(patch: { mdViewMode?: MdViewMode; showIgnored?: boolean }): Promise<PersistedState> {
     const state = await this.load();
-    const next: PersistedState = {
+    const mdViewMode = patch.mdViewMode ?? state.mdViewMode;
+    const showIgnored = patch.showIgnored ?? state.showIgnored;
+    await this.saveHostState({
+      lastRoot: state.lastRoot,
+      recentRoots: state.recentRoots,
+      mdViewMode,
+      showIgnored,
+    });
+    return {
       ...state,
-      mdViewMode: patch.mdViewMode ?? state.mdViewMode,
-      showIgnored: patch.showIgnored ?? state.showIgnored,
+      mdViewMode,
+      showIgnored,
     };
-    await this.save(next);
-    return next;
   }
 
-  /** 列出所有已保存的多文件夹组合项目 */
+  /** 列出所有已保存的多文件夹组合项目（读取跨宿主共享数据） */
   async listGroups(): Promise<WorkspaceGroup[]> {
-    const state = await this.load();
-    return state.workspaceGroups;
+    return this.loadSharedGroups();
   }
 
   /** 按 ID 获取单个组合项目 */
   async getGroup(id: string): Promise<WorkspaceGroup | null> {
     const cleanId = isGroupRef(id) ? extractGroupId(id) : id.trim();
     if (!cleanId) return null;
-    const state = await this.load();
-    return state.workspaceGroups.find((g) => g.id === cleanId) ?? null;
+    const groups = await this.loadSharedGroups();
+    return groups.find((g) => g.id === cleanId) ?? null;
   }
 
   /** 依次按 group:<id>、纯 ID、名称（不区分大小写）查找组合项目 */
   async findGroupByRefOrName(raw: string): Promise<WorkspaceGroup | null> {
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const state = await this.load();
+    const groups = await this.loadSharedGroups();
     if (isGroupRef(trimmed)) {
       const id = extractGroupId(trimmed);
-      return state.workspaceGroups.find((g) => g.id === id) ?? null;
+      return groups.find((g) => g.id === id) ?? null;
     }
-    const byId = state.workspaceGroups.find((g) => g.id === trimmed);
+    const byId = groups.find((g) => g.id === trimmed);
     if (byId) return byId;
     const lower = trimmed.toLowerCase();
-    return state.workspaceGroups.find((g) => g.name.toLowerCase() === lower) ?? null;
+    return groups.find((g) => g.name.toLowerCase() === lower) ?? null;
   }
 
-  /** 创建或更新组合项目：校验所有成员目录存在、去重并自动分配唯一安全别名 */
+  /** 创建或更新组合项目：校验所有成员目录存在、去重分配别名后写入跨宿主共享 groups.json */
   async saveGroup(input: {
     id?: string;
     name: string;
@@ -318,48 +407,60 @@ export class StateStore {
       throw new Error('没有有效的成员文件夹可用于保存组合');
     }
 
-    const state = await this.load();
-    const now = new Date().toISOString();
-    const targetId = input.id ? (isGroupRef(input.id) ? extractGroupId(input.id) : input.id.trim()) : '';
-    const existing = targetId ? state.workspaceGroups.find((g) => g.id === targetId) : undefined;
+    return this.runLockedGroupWrite(async () => {
+      const currentGroups = await this.loadSharedGroups();
+      const now = new Date().toISOString();
+      const targetId = input.id ? (isGroupRef(input.id) ? extractGroupId(input.id) : input.id.trim()) : '';
+      const existing = targetId ? currentGroups.find((g) => g.id === targetId) : undefined;
 
-    const saved: WorkspaceGroup = {
-      id: existing?.id ?? (targetId || randomUUID().slice(0, 8)),
-      name,
-      folders: normalizedFolders,
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-    };
+      const saved: WorkspaceGroup = {
+        id: existing?.id ?? (targetId || randomUUID().slice(0, 8)),
+        name,
+        folders: normalizedFolders,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      };
 
-    const nextGroups = existing
-      ? state.workspaceGroups.map((g) => (g.id === saved.id ? saved : g))
-      : [saved, ...state.workspaceGroups];
+      const nextGroups = existing
+        ? currentGroups.map((g) => (g.id === saved.id ? saved : g))
+        : [saved, ...currentGroups];
 
-    await this.save({
-      ...state,
-      workspaceGroups: nextGroups,
+      await writeJsonAtomic(this.groupsPath, { workspaceGroups: nextGroups });
+      return saved;
     });
-    return saved;
   }
 
-  /** 删除指定组合项目，并清理 recentRoots / lastRoot 中的虚拟引用（不删除成员磁盘索引） */
+  /** 删除指定组合项目，并清理当前宿主 recentRoots / lastRoot 中的虚拟引用（不删除成员磁盘索引） */
   async deleteGroup(id: string): Promise<{ deleted: boolean; state: PersistedState }> {
     const cleanId = isGroupRef(id) ? extractGroupId(id) : id.trim();
     const groupRef = buildGroupRef(cleanId);
-    const state = await this.load();
-    const nextGroups = state.workspaceGroups.filter((g) => g.id !== cleanId);
-    const deleted = nextGroups.length !== state.workspaceGroups.length;
-    const nextRecent = state.recentRoots.filter((r) => r !== groupRef);
-    const nextLast = state.lastRoot === groupRef ? (nextRecent[0] ?? '') : state.lastRoot;
-    const nextState: PersistedState = {
-      ...state,
-      lastRoot: nextLast,
-      recentRoots: nextRecent,
-      workspaceGroups: nextGroups,
-    };
-    if (deleted || nextRecent.length !== state.recentRoots.length || nextLast !== state.lastRoot) {
-      await this.save(nextState);
+
+    const deleted = await this.runLockedGroupWrite(async () => {
+      const currentGroups = await this.loadSharedGroups();
+      const nextGroups = currentGroups.filter((g) => g.id !== cleanId);
+      const changed = nextGroups.length !== currentGroups.length;
+      const groupsExists = await fs
+        .access(this.groupsPath)
+        .then(() => true)
+        .catch(() => false);
+      // 即使删光成空数组也落盘 groups.json，确保后续读取不会回退到旧版 state.json
+      if (changed || !groupsExists) {
+        await writeJsonAtomic(this.groupsPath, { workspaceGroups: nextGroups });
+      }
+      return changed;
+    });
+
+    const hostState = await this.load();
+    const nextRecent = hostState.recentRoots.filter((r) => r !== groupRef);
+    const nextLast = hostState.lastRoot === groupRef ? (nextRecent[0] ?? '') : hostState.lastRoot;
+    if (nextRecent.length !== hostState.recentRoots.length || nextLast !== hostState.lastRoot) {
+      await this.saveHostState({
+        lastRoot: nextLast,
+        recentRoots: nextRecent,
+        mdViewMode: hostState.mdViewMode,
+        showIgnored: hostState.showIgnored,
+      });
     }
-    return { deleted, state: nextState };
+    return { deleted, state: await this.load() };
   }
 }

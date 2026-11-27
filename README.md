@@ -7,7 +7,7 @@ Antigravity 自定义插件仓库。
 - [`dev-atlas`](./dev-atlas)（详细说明见 [`dev-atlas/plugin/README.md`](./dev-atlas/plugin/README.md)）：由原 Lite Editor 与 Code Atlas 合体而来的一体化工作台，支持：
   - **文件编辑**：目录树管理、文件名/全文搜索、CodeMirror 6 语法高亮、Markdown 源码/双栏/实时预览（任务复选框双向同步）、外部修改 SHA-256 冲突对比，以及选中片段一键附带给当前对话；
   - **代码路线**：内嵌 GitNexus 本地知识图谱引擎（纯索引模式 `--index-only`，不向业务仓库写入多余配置文件），提供 IDE 嵌套目录树、执行流 / 前后端接口路由 / 符号图谱浏览，以及 n8n / FigJam 立体卡片与步骤源码双视图；
-  - **业务路线**：支持 AI 反推并沉淀业务流程、导出 Markdown + Mermaid，并与内置编辑器双向跳转精修源码。
+  - **业务路线**：支持 AI 反推并沉淀业务流程、导出 Markdown + Mermaid，并与内置编辑器双向跳转精修源码。所有业务路线、项目概览与多文件夹组合项目统一保存在跨宿主共享目录 `~/.dev-atlas/`，在 Antigravity、Codex、Claude 等客户端间自动互通。
 
 ## 安装到 Codex 桌面端
 

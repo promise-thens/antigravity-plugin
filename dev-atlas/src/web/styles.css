@@ -3473,6 +3473,37 @@ dialog:modal {
   fill: var(--fg-warning);
 }
 
+.mm-badge-outline .mm-badge-bg {
+  fill: rgba(37, 99, 235, 0.12);
+  stroke: rgba(37, 99, 235, 0.38);
+}
+
+.mm-badge-outline .mm-badge-text {
+  fill: var(--fg-accent);
+}
+
+.mm-node.is-outline .mm-card {
+  stroke-dasharray: 5 3;
+  stroke: color-mix(in srgb, var(--fg-accent) 42%, var(--node-card-stroke));
+}
+
+.mm-kind-flow.is-outline .mm-flow-stripe {
+  opacity: 0.45;
+}
+
+.mm-domain-prog-track {
+  fill: var(--border-subtle);
+}
+
+.mm-domain-prog-fill {
+  fill: var(--fg-accent);
+  transition: width 0.25s ease;
+}
+
+.mm-domain-prog-fill.is-complete {
+  fill: var(--fg-success);
+}
+
 .mm-node.is-stale .mm-card {
   stroke: rgba(217, 119, 6, 0.65);
   stroke-width: 1.5;
@@ -3945,6 +3976,166 @@ dialog:modal {
 
 .toolbar-btn.is-warn-btn:hover {
   background: rgba(217, 119, 6, 0.18);
+}
+
+.toolbar-btn.is-accent-btn {
+  color: var(--fg-accent);
+  border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--border-subtle));
+  background: color-mix(in srgb, var(--fg-accent) 10%, transparent);
+}
+
+.toolbar-btn.is-accent-btn:hover {
+  background: color-mix(in srgb, var(--fg-accent) 18%, transparent);
+}
+
+/* 原生 <progress> 业务覆盖率进度条（独立声明 WebKit 与 Gecko 伪元素避免浏览器整条忽略） */
+.biz-coverage-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.biz-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  border-radius: 999px;
+  inline-size: 132px;
+  block-size: 6px;
+  flex-shrink: 0;
+  background: var(--bg-subtle);
+  --biz-progress-fill: var(--fg-accent);
+}
+
+.biz-progress.is-complete {
+  --biz-progress-fill: var(--fg-success);
+}
+
+.biz-progress.is-wide {
+  inline-size: 100%;
+  block-size: 7px;
+}
+
+.biz-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.biz-progress::-webkit-progress-value {
+  background: var(--biz-progress-fill, var(--fg-accent));
+  border-radius: 999px;
+  transition: inline-size 0.25s ease;
+}
+
+.biz-progress::-moz-progress-bar {
+  background: var(--biz-progress-fill, var(--fg-accent));
+  border-radius: 999px;
+  transition: inline-size 0.25s ease;
+}
+
+.biz-coverage-text {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+
+.biz-tree-progress {
+  margin-left: auto;
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--fg-accent);
+  background: color-mix(in srgb, var(--fg-accent) 11%, transparent);
+}
+
+.biz-tree-progress.is-complete {
+  color: var(--fg-success);
+  background: color-mix(in srgb, var(--fg-success) 13%, transparent);
+}
+
+.biz-tree-outline-tag {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--fg-accent);
+  background: color-mix(in srgb, var(--fg-accent) 11%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--fg-accent) 40%, transparent);
+}
+
+.atlas-tree-leaf.is-outline {
+  opacity: 0.88;
+}
+
+.biz-outline-banner {
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed color-mix(in srgb, var(--fg-accent) 45%, transparent);
+  border-left: 3px solid var(--fg-accent);
+  background: color-mix(in srgb, var(--fg-accent) 8%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.biz-domain-progress-card {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.biz-domain-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+
+.biz-domain-row {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.biz-domain-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.biz-domain-row-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.biz-domain-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--fg-secondary);
 }
 
 .biz-stale-banner {

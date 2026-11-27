@@ -283,6 +283,23 @@ export class AtlasTreeView {
       return false;
     };
 
+    const countGroupStats = (node: BizGroupNode): { detailed: number; total: number } => {
+      let detailed = 0;
+      let total = 0;
+      for (const f of node.flows) {
+        total += 1;
+        if (!(f.detailLevel === 'outline' || (!f.detailLevel && f.steps.length === 0))) {
+          detailed += 1;
+        }
+      }
+      for (const child of node.children.values()) {
+        const sub = countGroupStats(child);
+        detailed += sub.detailed;
+        total += sub.total;
+      }
+      return { detailed, total };
+    };
+
     const renderGroup = (group: BizGroupNode, depth: number): HTMLElement => {
       const details = document.createElement('details');
       details.className = 'atlas-tree-node';
@@ -328,6 +345,19 @@ export class AtlasTreeView {
 
       summary.append(chevron, icon, nameEl);
 
+      // 在业务目录树模块行右侧展示已深挖比例
+      const groupStats = countGroupStats(group);
+      if (groupStats.total > 0) {
+        const progEl = document.createElement('span');
+        const complete = groupStats.detailed === groupStats.total;
+        progEl.className = `biz-tree-progress${complete ? ' is-complete' : ' is-pending'}`;
+        progEl.title = complete
+          ? `本模块 ${groupStats.total} 项功能已全部深挖`
+          : `已深挖 ${groupStats.detailed} / ${groupStats.total} 项，仍有 ${groupStats.total - groupStats.detailed} 项待深挖`;
+        progEl.textContent = `${groupStats.detailed}/${groupStats.total}`;
+        summary.appendChild(progEl);
+      }
+
       const body = document.createElement('div');
       body.className = 'atlas-tree-children';
 
@@ -347,7 +377,9 @@ export class AtlasTreeView {
           const btn = document.createElement('button');
           btn.type = 'button';
           const isLeafSelected = activeFlowId === flow.id;
-          btn.className = `atlas-tree-leaf${isLeafSelected ? ' is-selected' : ''}${flow.stale ? ' is-stale' : ''}`;
+          const isOutline =
+            flow.detailLevel === 'outline' || (!flow.detailLevel && flow.steps.length === 0);
+          btn.className = `atlas-tree-leaf${isLeafSelected ? ' is-selected' : ''}${flow.stale ? ' is-stale' : ''}${isOutline ? ' is-outline' : ''}`;
           btn.dataset.nodeId = `flow:${flow.id}`;
           btn.title =
             flow.stale && flow.staleReason
@@ -358,6 +390,13 @@ export class AtlasTreeView {
           titleSpan.className = 'atlas-leaf-title';
           titleSpan.textContent = flow.title;
           btn.appendChild(titleSpan);
+
+          if (isOutline) {
+            const outlineTag = document.createElement('span');
+            outlineTag.className = 'biz-tree-outline-tag';
+            outlineTag.textContent = '待深挖';
+            btn.appendChild(outlineTag);
+          }
 
           if (flow.stale) {
             const staleTag = document.createElement('span');

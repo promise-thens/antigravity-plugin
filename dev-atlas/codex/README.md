@@ -29,7 +29,7 @@ cd "$HOME/Downloads/dev-atlas-codex-1.5.3"
 node install.mjs
 ```
 
-首次安装需要联网下载与本机系统和 CPU 匹配的 GitNexus 依赖。看到 **「Dev Atlas 已安装」** 就表示安装成功。安装器默认把本地插件市场、图谱引擎和业务路线数据存放在 `~/.codex/dev-atlas/`。如果设置了 `CODEX_HOME`，则存放在该目录下的 `dev-atlas/`。安装成功后可以删除解压目录。升级时，解压新版本并运行其中的安装器。
+首次安装需要联网下载与本机系统和 CPU 匹配的 GitNexus 依赖。看到 **「Dev Atlas 已安装」** 就表示安装成功。安装器会把本地插件市场、图谱引擎与 Codex 私有历史状态存放在 `~/.codex/dev-atlas/`（若设置了 `CODEX_HOME` 则位于 `$CODEX_HOME/dev-atlas/`）；而**业务路线、项目概览与多文件夹组合项目统一存放在跨宿主共享目录 `~/.dev-atlas/`**，与 Antigravity、Claude 等客户端自动互通（首次启动或升级会自动无损迁移旧目录数据）。安装成功后可以删除解压目录。升级时，解压新版本并运行其中的安装器。
 
 ## 3. 打开工作台
 

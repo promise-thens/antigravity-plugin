@@ -1,26 +1,35 @@
 ---
 name: business-flow-analyst
 description: >-
-  当用户在 Dev Atlas 中点击「AI 梳理项目业务」或「AI 反推业务」，或在对话中要求分析项目全貌、反推前后端业务逻辑树与源码调用链路并保存到 Dev Atlas 时使用。
+  当用户在 Dev Atlas 中点击「AI 梳理项目业务」「断点续挖」「继续深挖」或右键模块「AI 补全/深挖本模块」，或在对话中要求分析项目全貌、反推前后端业务逻辑树与源码调用链路并保存到 Dev Atlas 时使用。
 ---
 
 # Dev Atlas 全栈业务逻辑树反推指南
 
-**铁律：严禁凭函数名或行业常识臆测业务逻辑。** 必须先通过代码知识图谱与源码片段拿到真实代码证据，再提炼成“前端看得懂后端取数与计算、后端看得懂前端字段运算与页面联动、后续 AI 也可直接复用”的业务逻辑树与调用链路。
+**铁律一（反臆测）**：严禁凭函数名或行业常识脑补业务逻辑。必须先通过代码知识图谱与真实源码拿到代码证据，再提炼成“前端看得懂后端取数与计算、后端看得懂前端字段运算与页面联动、后续 AI 也可直接复用”的业务逻辑树与调用链路。
+
+**铁律二（反偷工减料 / 100% 全量闭环）**：严禁以“核心功能”“代表性流程”为借口在大系统中只梳理 8~12 条草草交差，也**禁止半途留一堆未深挖骨架让用户手工点「继续深挖」**！
+1. **禁止一边全仓读源码一边写明细导致上下文爆掉，也禁止靠“摘要源码”省 token**（摘要会丢失 `if` 边界、计算公式与字段契约差异）。正确解法是**缩短原始源码在上下文中的寿命**：通过「总—分—总」三阶段协议，先建 100% 骨架，再按模块切换干净上下文原汁原味读源码、批量落盘后丢弃该模块源码上下文。
+2. **功能拆分粒度铁律**：
+   - 每个独立前端页面 / 独立 Tab 页 / 独立写操作（新增、修改、删除、审核、状态流转、导出） / 复杂交互或测算面板（如页面初始化加载 vs 调参实时测算重算） / 后台定时任务（`@Scheduled`、`@XxlJob`、`Quartz`、`cron`）与消息消费者，**必须各自独立建卡**；
+   - 严禁把一个模块下十几个接口压缩成 1 条笼统大卡片（例如不得用“设备管理增删改查”一条概括 12 个功能）；
+   - 仅允许排除纯公共基础设施端点（如 `/health`、`/actuator`、Token 刷新、通用下拉字典），但必须在最终对账表中显式列出排除原因，禁止静默丢弃。
+
+---
 
 ## 前后端双向透明原则（严禁空洞流水账）
 
-反推业务时不仅要接通“哪几个文件互相调用”，更要让**前后端研发互相读懂对方在干什么**：
+反推具体业务步骤时，必须让**前后端研发互相读懂对方在干什么**：
 
 1. **给前端看后端（取数与计算必须见骨见肉）**：
-   - 严禁只写“后端按字典筛选读取最新温压并返回平均值”这种空话！
+   - 严禁只写“后端按字典筛选读取最新温压并返回平均值”这种空话；
    - 必须通过 `dataSources` 写清：**查了哪张表/实体/Mapper/字典编码**、**用了哪些关键字段**、**过滤/排序/时间窗/去重口径是什么**；
    - 必须通过 `formula` 写清**精确到字段名的计算公式、聚合方式、单位换算与空值兜底**，并通过 `outputs` 写出返回给前端的关键字段。
 2. **给后端看前端（字段消费与页面联动，严禁渲染框架废话）**：
-   - **严禁写 `ctx.fillRect`、`requestAnimationFrame`、CSS 样式、Vue `watch` 监听等技术渲染细节**！
+   - **严禁写 `ctx.fillRect`、`requestAnimationFrame`、CSS 样式、Vue `watch` 监听等技术渲染细节**；
    - 必须通过 `inputs` 写清消费的后端字段与用户交互输入（如 `flowRate`、`wellPressure`）；
-   - 必须通过 `formula` 写清**用什么字段减去/除以/换算什么字段**得出页面要呈现的指标（例如“用 `tankTotalHeight - liquidHeight` 算出气柱高度，再用 `liquidVolume / crossArea` 算出液位高度”）；
-   - 必须通过 `uiEffect` 写清这些算出来的字段如何驱动页面、Canvas 或图表表现（如“流量调大重算后，罐体液面上升并按安全距离阈值切换警戒颜色”）。
+   - 必须通过 `formula` 写清**用什么字段减去/除以/换算什么字段**得出页面指标（例如“用 `tankTotalHeight - liquidHeight` 算出气柱高度，再用 `liquidVolume / crossArea` 算出液位高度”）；
+   - 必须通过 `uiEffect` 写清计算结果如何驱动页面、Canvas 或图表呈现（如“流量调大重算后，罐体液面上升并按安全距离阈值切换警戒颜色”）。
 3. **前端重交互与可视化专项要求**：
    - 遇到 Canvas / ECharts / SVG / 实时测算模拟页面时，**禁止只梳理“加载初始数据”就收工**！必须读懂页面核心测算方法，把“初始化加载”和“用户调参重算并更新展示”完整拆解出来。
 4. **前后端字段契约核对**：
@@ -28,68 +37,117 @@ description: >-
 5. **步骤命名去技术味**：
    - 禁止出现“请求业务接口”“汇总输入”“更新页面参数”等空壳步骤标题，标题必须带具体业务动作与对象（如「按井场字典读取最新测点并求温压均值」「调节流量重算液位高度与安全距离」）。
 
-## 模式一：全项目业务梳理（帮新接手研发快速熟悉项目）
+---
 
-当用户需要梳理整个项目“是干嘛的、解决什么问题、有哪些前后端业务”时，按以下顺序执行：
+## 模式一：全项目全量业务梳理（「总—分—总」全自动 100% 闭环协议）
 
-1. **全仓侦察**：
-   - 若项目是由多个独立文件夹组成的（如前端与后端分开存放），先调用 `atlas_list_workspaces` 确认对应的组合标识 `group:<id>`，再将该 `group:<id>` 作为 `repoPath` 传入后续所有 `atlas_*` 工具；保存 `codeRefs.filePath` 时请保留工具返回的 `<成员别名>/<内部路径>` 前缀，确保跨仓跳转与文件指纹标脏精准命中。
-   - 调用 `atlas_project_overview`（传入 `repoPath`，省略则自动识别当前工作区或组合项目），拿到自动识别出的前端/后端子目录、前后端已配对接口、单端接口、后台定时任务/事件入口（`@Scheduled`、`@XxlJob`、`Quartz`、`cron.schedule`、MQ 消费者等）以及现有业务树骨架。
-   - 若项目已有 README 或核心入口文件，结合阅读确认业务背景与领域术语。
-2. **沉淀项目业务概览（先回答“这项目是干嘛的”）**：
-   - 调用 `atlas_save_project_overview`，写清：
-     - `summary`：一句话定位；
-     - `problemSolved`：核心解决什么业务问题；
-     - `actors`：主要参与角色（如买家、运营、定时任务、外部回调）；
-     - `modules`：前后端各子目录的名称、路径、角色（`frontend`/`backend`/`shared`）、技术栈与职责分工。
-3. **构建业务逻辑树（先树干，后补全动作卡片）**：
-   - 按「业务域 / 业务对象」规划稳定的 `domainPath`（如 `["运行监测", "智能中枢"]`），避免同一模块起多个同义目录名；
-   - 既要梳理前端界面按钮/重交互计算发起的动作（`triggerKind: "ui_action"`），也要从 `backgroundEntries` 补齐无前端按钮的后台暗线（`triggerKind: "cron" | "event" | "webhook"`）；
-   - 对每条核心动作按下方「模式二」追通前后端调用链与字段计算口径，并调用 `atlas_save_business_flow` 保存。
-4. **交付展示**：
-   - 完成后调用 `open_dev_atlas(tab="business")` 直接定位「业务路线」视图，用简明中文总结项目定位、业务树分组及标注为待确认的风险点。
+当用户要求梳理整个项目（或点击 Dev Atlas「✨ AI 梳理业务」）时，目标是**全自动 100% 完成所有模块深挖（`outline === 0`）**，严禁只挖 1~2 个模块就提前交差。严格按以下三阶段执行：
 
-## 模式二：单条业务动作反推（追通前后端 + 禁止脑补）
+### 阶段 1（总）：全局测绘 + 100% 骨架入树 + 全局共识卡
+1. **全仓账本侦察**：
+   - 若是多文件夹组合项目（如前端与后端分开存放），先调用 `atlas_list_workspaces` 确认组合标识 `group:<id>`，后续全部 `atlas_*` 工具均传入该 `group:<id>`，且 `filePath` 保留 `<成员别名>/<内部路径>` 前缀。
+   - 调用 `atlas_project_overview(repoPath, includeRouteDetails=false)`，拿到全量未截断的 `inventoryStats`、`moduleBuckets` 与 `frontendPages`。
+2. **交叉补盲与概览落盘**：
+   - 结合阅读项目 README、前端路由/菜单配置、公共约定/鉴权入口文件，对照 `frontendPages` 补齐没有独立后端接口的纯前端可视化/测算/静态配置页面；
+   - 调用 `atlas_save_project_overview` 写清 `summary`、`problemSolved`、`actors` 与 `modules`。
+3. **100% 功能骨架入树**：
+   - 按「业务域 / 业务对象」规划稳定统一的 `domainPath`（如 `["运行监测", "智能中枢"]`），避免同模块出现多个近义目录名；
+   - 按模块调用 `atlas_project_overview(repoPath, moduleFilter="<模块关键词>")` 获取完整接口与调用方位置后，分批调用 `atlas_save_business_outlines`（每批 20~40 条，覆盖全部 `moduleBuckets`、`frontendPages` 与 `backgroundEntries`），把全仓功能 100% 登记为 `outline` 骨架（内置幂等去重与已深挖保护）。
+   - 骨架登记完毕后，再调一次 `atlas_project_overview(repoPath, includeRouteDetails=false)` 复核覆盖率，确认无漏项业务模块。
+4. **提炼「全局共识卡」（<= 300 字）**：
+   - 主控提炼一张精简的全局共识卡片，后续派发给每个模块（子代理或单模块循环），确保全仓口径统一、不断链：
+     - **统一领域命名规则 & 核心业务术语表**（同一实体在各端共用统一中文名）；
+     - **核心共性约定**（全局鉴权/租户隔离、统一返回包装/错误码、前端网关代理前缀）；
+     - **已知跨模块事件/MQ/定时调度线索**。
+
+### 阶段 2（分）：按模块干净上下文自动深挖（默认并发上限 3，遇限流或单线程自动降级串行）
+1. **领取模块工作包**：
+   - 主控先调用 `atlas_get_module_workpack(repoPath)` 获取 `pendingDomains`（待挖模块队列）。若某个大模块下 `totalMatchingInDomain > 25`，可结合返回的 `subDomains` 或传入 `maxFlows` 拆成小批。
+2. **双模调度策略**：
+   - **支持子代理 / 工作流编排的宿主**（Antigravity 的 `invoke_subagent` / `run_workflow`，或支持原生 subagent 的 Codex）：
+     - 为每个待挖模块派发**干净上下文子代理**，**每批并发上限严格控制为 3 个模块**；
+     - 仅向子代理传递：`repoPath`、目标 `domain`（或二级子域）、以及不超过 300 字的**「全局共识卡」**；
+     - **自动降级**：若触发 API 限流、配额不足或任一子代理报错，立即降级为**逐模块串行派发**并从失败/未完成模块续跑（骨架仍在盘上，零丢弃）。
+   - **单线程宿主（无子代理能力）**：
+     - 启用**无状态单模块循环**：每次调用 `atlas_get_module_workpack(repoPath)` 自动领取 1 个待挖模块，读源码并立即调用 `atlas_save_business_flows` 落盘，随后再调 `atlas_get_module_workpack(repoPath)` 领下一个，直到 `stats.outline === 0`（单轮始终只在上下文里保留当前 1 个模块的源码，哪怕中途发生上下文压缩也不会丢进度或降精度）。
+3. **单模块深挖执行铁律（子代理 / 单模块回合遵守）**：
+   - 调用 `atlas_get_module_workpack(repoPath, domain="<目标模块>")`，拿到该模块待深挖 `flows`（含原 `id`）及按引用频次排序的 `clusteredFiles`；
+   - **按文件聚类读源码（绝不靠抽象摘要，也绝不按接口反复重读同一文件）**：优先通读 `clusteredFiles` 中的共享 Controller / Service / Mapper / Vue 核心源码（1 次读透多条共享逻辑），再对复杂或跨端接口按需调用 `atlas_inspect_route` 补齐精确调用链；
+   - 逐条按「模式二」规格整理步骤与字段口径（`dataSources`、`inputs`、`outputs`、`formula`、`rules`、`uiEffect`、`codeRefs`、`confidence`、`evidenceNote`），**务必保留 `flows[i].id` 与原 `domainPath`**；
+   - 调用 **`atlas_save_business_flows`** 一次性批量保存本批已深挖路线（服务端内置跨进程文件锁，返回极简回执，不回显 steps）；若 `hasMoreInDomain` 为 `true`，子代理自行再领本模块下一批直到本域挖完；
+   - **极简 3 行战报**：子代理返回给主控时**禁止贴大段源码或整份 JSON**，只回报：① 本模块完成升级条数与核心业务总结；② 发现的跨模块调用 / MQ / 事件边（生产方 → 消费方）；③ 遗留的 `unconfirmed` 源码缺口。
+
+### 阶段 3（总）：跨模块缝合与 100% 终审验收
+1. **全局 0 残留核验**：
+   - 主控调用 `atlas_list_business_flows(repoPath, compact=true)`（轻量模式，不返回冗长 steps），确认 `stats.outline === 0`。若仍有残余骨架，立即再跑 `atlas_get_module_workpack` 自动补齐直至 `outline === 0`。
+2. **跨模块缝合与去重对账**：
+   - 仅基于阶段 2 回收的战报摘要 + 轻量 `compact` 清单做全局审计：
+     - 把“A 模块触发事件/接口 → B 模块异步消费或状态变更”的跨模块关联补齐衔接说明（必要时局部调用 `atlas_save_business_flow` 或 `atlas_save_business_flows` 修订受影响路线）；
+     - 核对是否存在跨模块重复建卡或术语不一致并按原 `id` 归并。
+3. **展示与强制模块覆盖对账表**：
+   - 调用 `open_dev_atlas(rootPath=..., tab="business")` 打开「业务路线」视图；
+   - 回复结尾必须输出完整【模块覆盖对账表】（全自动完成后「待深挖 (`outline`)」正常应全部为 `0`）与【跨模块联动及待确认风险汇总】：
+
+| 业务模块 | 识别入口/功能总数 | 已入树（骨架+深挖） | 已深挖源码 (`detailed`) | 待深挖 (`outline`) | 排除的基础设施接口及原因 |
+| --- | --- | --- | --- | --- | --- |
+| ... | ... | ... | ... | 0 | 如 `/health` 心跳检查等 |
+
+---
+
+## 模式二：单条业务动作深挖（追通前后端 + 禁止脑补）
 
 1. **读取精确调用骨架**：
    - 调用 `atlas_inspect_route`（传入 `repoPath`、`sourceKind` 和 `target`，保持 `includeSnippets: true`）。
-   - 若是跨端接口，重点对照前端页面/按钮触发点与数据计算逻辑、API 封装、后端 Controller/Handler 校验、Mapper/SQL 表字段与查询条件（`WHERE`/`ORDER BY`/字典编码）、以及异步事件/消息发布。
+   - 若是跨端接口，重点对照前端页面/按钮触发点与计算逻辑、API 封装、后端 Controller/Handler 校验、Mapper/SQL 表字段与查询条件（`WHERE`/`ORDER BY`/字典编码）、以及异步事件/消息发布。
    - 如需追查事件消费者、Mapper XML 或上下游调用，结合 `atlas_search_symbols` 和 `atlas_inspect_route(sourceKind="symbol")` 继续追踪，必要时直接读取对应 `.vue`、ServiceImpl 或 Mapper XML 源码确认字段与公式。
 2. **提炼动作卡片与结构化步骤**：
-   - 填好动作级元信息：`domainPath`（业务域路径）、`actor`（发起人）、`triggerKind`（`ui_action | api | cron | event | webhook | manual`）、`entryLabel`（人话入口，如 `"智能中枢 → 安全模拟面板（调整流量）"`）。
-   - 为每一步按需填清结构化细节（仅填有源码依据的项，不凑字数）：
-     - `lane`（如 `"前端交互"`、`"前端计算"`、`"接口层"`、`"后端取数"`、`"后端计算"`、`"持久化"`、`"异步后续影响"`）、`condition` 与 `isErrorPath`；
-     - `dataSources`：`[{ source: "表名/字典/接口", fields: ["字段1", "字段2"], filter: "筛选/排序/时间窗口径" }]`；
-     - `inputs` / `outputs`：这一步接收和产出的字段名列表；
-     - `formula`：精确到字段的四则运算、聚合或单位换算公式；
-     - `rules`：业务校验规则、阈值、空值兜底或前后端字段差异；
-     - `uiEffect`：字段如何驱动页面、Canvas 或图表呈现变化（不含渲染框架细节）；
-     - `collapsedNoise`：将日志（`logger`）、纯类型转换、日期/字符串格式化等噪音折叠进对应步骤。
-   - **必须保留代码锚点**：每一步的 `codeRefs` 精确填回真实观察到的 `symbolName`、`filePath`、`line`（及 `symbolUid`），确保用户在 Dev Atlas 中既能点业务跳源码，也能点共用函数反向看清受影响业务。
+   - 若该功能已有待深挖骨架，**务必携带原 `id`**，避免生成重复卡片；
+   - 填好动作级元信息：`domainPath`、`actor`、`triggerKind`、`entryLabel`、`entryRefs`；
+   - 每一步按需填清（仅填有源码依据的项）：`lane`、`condition`、`isErrorPath`、`dataSources`、`inputs`、`outputs`、`formula`、`rules`、`uiEffect`、`collapsedNoise`；
+   - **必须保留代码锚点**：每一步 `codeRefs` 精确填回真实观察到的 `symbolName`、`filePath`、`line`（及 `symbolUid`）。
 3. **证据可信度标注（反脑补铁律）**：
-   - 每一步尽量标明 `confidence`：
-     - `verified`：在读到的源码里直接看到了完整实现、SQL/字段或计算公式；
-     - `inferred`：依据相邻调用链合理推断；
-     - `unconfirmed`：存在证据缺口。
-   - **典型待确认场景必须标 `unconfirmed` 并写明 `evidenceNote`**：
-     - 前端隐藏了按钮，但后端接口未见对应权限或状态校验 → 写明「仅前端控制展示，后端校验待确认」；
-     - 后端发布了事件/MQ 消息，但未追到消费者源码 → 写明「已发现事件发布，下游消费者待确认」；
-     - 前后端字段契约不一致或存在未解析的动态表/视图 → 写明具体字段差异与待确认点；
-     - 外部调度与运维配置（如 XXL-JOB 调度周期 Cron、任务参数、网关转发规则）在源码中不可见 → 写明「需结合调度中心/现场配置确认」；
-     - 动态路由/反射调用导致源码链断裂 → 明确指出断在哪个环节。
+   - 每一步标明 `confidence`：`verified`（源码实锤）、`inferred`（合理推断）或 `unconfirmed`（待确认）；
+   - 遇到仅前端控制按钮展示但后端未见校验、发布 MQ/事件未追到消费者、前后端字段契约不一致、运维调度参数不可见或反射断链时，**必须标 `unconfirmed` 并写明 `evidenceNote`**。
 4. **持久化保存**：
-   - 调用 `atlas_save_business_flow` 保存，如有分支/异常路径显式传入 `edges` 并标注 `kind: "branch" | "error" | "async"`。
+   - 单条保存调用 `atlas_save_business_flow`；模块内多条一起保存调用 `atlas_save_business_flows`（传入 steps 后自动标记为 `detailed`）。
+
+---
 
 ## 模式三：代码改动后的局部增量同步（严禁全仓重生成）
 
 当用户修改了部分源码或触发增量同步时，**严禁全仓重新梳理或覆盖未受影响的业务路线**：
 
 1. **精准定位受影响业务**：
-   - 调用 `atlas_list_business_flows` 读取已保存业务，重点查看 `stale: true` 的条目以及系统计算出的 `changedFiles`（变更文件）和 `changedStepIds`（受影响步骤 ID）。
+   - 优先调用 `atlas_list_business_flows(repoPath, compact=true)`（节省上下文）筛选 `stale: true` 的条目（包含 `changedFiles` 与 `changedStepIds`），仅在需要修改某条具体步骤时再按条件拉取明细。
 2. **仅核对变动部分并原地补丁更新**：
-   - 结合 `git diff`（或直接读取 `changedFiles` 对应源码），只重新核对受影响步骤的**取数表字段（`dataSources`）、`inputs`/`outputs`、`formula`、`rules`、`uiEffect` 与行号**；
-   - **必须携带原有 `id` 调用 `atlas_save_business_flow`**，完整保留原有 `domainPath`、未受影响的步骤内容与用户手工修改过的描述；
-   - 若本次代码改动仅涉及注释、日志、样式或无口径变化的小重构（且锚定源码文件未缺失），**严禁无意义改写步骤内容**，直接调用 `atlas_ack_business_flows(repoPath, flowIds)` 批量刷新文件指纹清除变更黄标，并在回复中逐条注明「已核对无业务口径变化，已刷新指纹」。
+   - 结合 `git diff` 或直接读取 `changedFiles` 对应源码，只重新核对受影响步骤的 `dataSources`、`inputs`/`outputs`、`formula`、`rules`、`uiEffect` 与行号；
+   - **必须携带原有 `id`** 调用 `atlas_save_business_flow`，完整保留原有 `domainPath`、未受影响的步骤内容与用户手工修改过的描述；
+   - 若改动仅涉及注释、日志、样式或无业务口径变化的小重构（且锚定源码文件未缺失），**严禁无意义改写步骤内容**，直接调用 `atlas_ack_business_flows(repoPath, flowIds)` 批量刷新指纹清除黄标，并在回复中逐条注明「已核对无业务口径变化，已刷新指纹」。
+
+---
+
+## 模式四：单模块补全与全量深挖（响应右键「AI 补全/深挖本模块」）
+
+当用户要求补全或深挖某个指定业务模块时：
+
+1. **先盘点本模块漏项**：
+   - 同时调用 `atlas_project_overview(repoPath, moduleFilter="<模块关键词>")` 和 `atlas_get_module_workpack(repoPath, domain="<业务域路径>", detailLevel="all")`。
+   - 核对是否存在未登记进本模块的路由、前端页面交互或后台任务；若有遗漏，先调用 `atlas_save_business_outlines` 补全登记（已深挖条目会自动跳过保护）。
+2. **100% 挖透模块内所有待深挖项**：
+   - 重新拉取 `atlas_get_module_workpack(repoPath, domain="<业务域路径>")`，按 `clusteredFiles` 聚类读通前后端源码并结合 `atlas_inspect_route` 补齐细节，携带原 `id` 批量调用 `atlas_save_business_flows` 升级为 `detailed`（若模块超过 25 条则分批续领直到 `hasMoreInDomain: false`）。
+3. **汇报模块完成率**：
+   - 调用 `open_dev_atlas(rootPath=..., tab="business")`，汇报本模块新增补全了多少项、已深挖多少条、当前模块完成率（如 `14/14，100%`）以及遗留待确认风险点。
+
+---
+
+## 模式五：意外中断后的「断点续挖」
+
+当用户触发「🔁 断点续挖」或要求补齐剩余未完成 `outline` 骨架时：
+
+1. 直接复用「模式一」的**阶段 2 + 阶段 3**（不重复重建已深挖路线，仅按需核对一次 `atlas_project_overview(includeRouteDetails=false)` 漏项）：
+2. 通过 `atlas_get_module_workpack(repoPath)` 领取全部 `pendingDomains`，在支持子代理的宿主以**并发上限 3**（遇限流或单线程宿主自动降级串行）逐模块深挖并通过 `atlas_save_business_flows` 批量升级，直至 `atlas_list_business_flows(repoPath, compact=true)` 确认 `stats.outline === 0` 并完成跨模块验收。
+
+---
 
 ## AI 改完业务代码后的顺手同步约定
 

@@ -11,7 +11,7 @@ export type StepLaneKind = 'fe' | 'api' | 'be' | 'db' | 'async' | 'error';
 /** 导图卡片右上角紧凑语义角标 */
 export interface MindMapBadge {
   label: string;
-  kind: 'formula' | 'data' | 'ui' | 'warn' | 'stale';
+  kind: 'formula' | 'data' | 'ui' | 'warn' | 'stale' | 'outline';
 }
 
 /** 业务思维导图节点数据模型 */
@@ -24,6 +24,10 @@ export interface MindMapNode {
   hasChildren: boolean;
   childCount: number;
   isError?: boolean;
+  /** 当前业务功能或模块是否仍包含未深挖源码的骨架节点 */
+  isOutline?: boolean;
+  /** 模块节点的深挖进度统计 */
+  progress?: { detailed: number; total: number };
   /** 当前模块、业务功能或步骤是否命中关联源码文件变更 */
   isStale?: boolean;
   laneKind?: StepLaneKind;
@@ -110,7 +114,7 @@ function getNodeSize(node: MindMapNode): { w: number; h: number } {
     case 'root':
       return { w: 224, h: node.subtitle ? 66 : 48 };
     case 'domain':
-      return { w: 158, h: 40 };
+      return { w: 176, h: 48 };
     case 'flow':
       return { w: 228, h: 52 };
     case 'step':
@@ -173,10 +177,11 @@ export function buildBusinessMindMapTree(
   const buildFlowNode = (flow: BusinessFlow, domainPath: string[]): MindMapNode => {
     const flowNodeId = `flow:${flow.id}`;
     const expanded = expandedIds.has(flowNodeId);
+    const isOutline = flow.detailLevel === 'outline' || (!flow.detailLevel && flow.steps.length === 0);
     const unconfirmedCount = flow.steps.filter((s) => s.confidence === 'unconfirmed').length;
     const trigLabel = flow.triggerKind ? TRIGGER_LABELS[flow.triggerKind] : '业务流程';
-    const subParts = [trigLabel, `${flow.steps.length} 步`];
-    if (unconfirmedCount > 0) subParts.push(`${unconfirmedCount} 待确认`);
+    const subParts = isOutline ? [trigLabel, '待深挖'] : [trigLabel, `${flow.steps.length} 步`];
+    if (!isOutline && unconfirmedCount > 0) subParts.push(`${unconfirmedCount} 待确认`);
     if (flow.stale) subParts.push('源码已变');
     const flowSub = subParts.join(' · ');
     const changedStepSet = new Set(flow.changedStepIds || []);
@@ -220,7 +225,9 @@ export function buildBusinessMindMapTree(
         })
       : [];
 
-    const flowBadges: MindMapBadge[] = flow.stale ? [{ label: '改', kind: 'stale' }] : [];
+    const flowBadges: MindMapBadge[] = [];
+    if (isOutline) flowBadges.push({ label: '待挖', kind: 'outline' });
+    if (flow.stale) flowBadges.push({ label: '改', kind: 'stale' });
 
     return {
       id: flowNodeId,
@@ -230,6 +237,7 @@ export function buildBusinessMindMapTree(
       expanded,
       hasChildren: flow.steps.length > 0,
       childCount: flow.steps.length,
+      ...(isOutline ? { isOutline: true } : {}),
       ...(flow.stale ? { isStale: true } : {}),
       ...(flowBadges.length > 0 ? { badges: flowBadges } : {}),
       ...(flow.triggerKind ? { triggerKind: flow.triggerKind } : {}),
@@ -250,13 +258,39 @@ export function buildBusinessMindMapTree(
     const allChildren = [...subDomains, ...flowNodes];
     const isStale = allChildren.some((child) => Boolean(child.isStale));
 
+    // 汇总当前业务模块及子模块的深挖完成率
+    let detailed = 0;
+    let total = 0;
+    for (const sub of subDomains) {
+      if (sub.progress) {
+        detailed += sub.progress.detailed;
+        total += sub.progress.total;
+      }
+    }
+    for (const f of bucket.flows) {
+      total += 1;
+      if (!(f.detailLevel === 'outline' || (!f.detailLevel && f.steps.length === 0))) {
+        detailed += 1;
+      }
+    }
+    const hasOutline = total > 0 && detailed < total;
+    const domainSub =
+      total > 0
+        ? detailed === total
+          ? `${detailed}/${total} 已深挖`
+          : `已深挖 ${detailed}/${total}`
+        : undefined;
+
     return {
       id: nodeId,
       kind: 'domain',
       title: bucket.name,
+      ...(domainSub ? { subtitle: domainSub } : {}),
       expanded,
       hasChildren: allChildren.length > 0,
       childCount: allChildren.length,
+      progress: { detailed, total },
+      ...(hasOutline ? { isOutline: true } : {}),
       ...(isStale ? { isStale: true } : {}),
       children: expanded ? allChildren : [],
       domainPath: bucket.domainPath,
@@ -591,6 +625,7 @@ export class BusinessMindMap {
       node.kind === 'step' && node.laneKind ? `mm-lane-${node.laneKind}` : '',
       node.kind === 'flow' && node.triggerKind ? `mm-trigger-${node.triggerKind}` : '',
       node.isError ? 'is-error' : '',
+      node.isOutline ? 'is-outline' : '',
       node.isStale ? 'is-stale' : '',
     ]
       .filter(Boolean)
@@ -652,13 +687,20 @@ export class BusinessMindMap {
       );
     }
 
-    // 业务功能与步骤卡片右上角紧凑语义角标（公式 fx / 取数 DB / 页面 UI / 待确认 ! / 源码变更 改）
+    // 业务功能与步骤卡片右上角紧凑语义角标（公式 fx / 取数 DB / 页面 UI / 待确认 ! / 源码变更 改 / 待挖）
     let badgesTotalW = 0;
     if ((node.kind === 'step' || node.kind === 'flow') && node.badges && node.badges.length > 0) {
       let cursorRight = w - 10;
       for (let i = node.badges.length - 1; i >= 0; i -= 1) {
         const badge = node.badges[i];
-        const bw = badge.label.length >= 2 ? 22 : 16;
+        const hasNonAscii = /[^\x00-\x7f]/.test(badge.label);
+        const bw = hasNonAscii
+          ? badge.label.length >= 2
+            ? 28
+            : 18
+          : badge.label.length >= 2
+            ? 22
+            : 16;
         const bh = 16;
         const bx = cursorRight - bw;
         const by = 8;
@@ -695,14 +737,21 @@ export class BusinessMindMap {
 
     const titleText = svgEl('text', {
       x: node.kind === 'domain' ? w / 2 : 14,
-      y: node.subtitle ? Math.round(h * 0.42) : Math.round(h / 2 + 4.5),
+      y:
+        node.kind === 'domain'
+          ? node.subtitle
+            ? 19
+            : 26
+          : node.subtitle
+            ? Math.round(h * 0.42)
+            : Math.round(h / 2 + 4.5),
       class: 'mm-node-title',
       ...(node.kind === 'domain' ? { 'text-anchor': 'middle' } : {}),
     });
 
     const maxUnits =
       node.kind === 'domain'
-        ? 10.5
+        ? 12
         : node.kind === 'root'
           ? 14
           : node.kind === 'flow'
@@ -713,13 +762,48 @@ export class BusinessMindMap {
 
     if (node.subtitle) {
       const subText = svgEl('text', {
-        x: 14,
-        y: Math.round(h * 0.74),
+        x: node.kind === 'domain' ? w / 2 : 14,
+        y: node.kind === 'domain' ? 33 : Math.round(h * 0.74),
         class: 'mm-node-sub',
+        ...(node.kind === 'domain' ? { 'text-anchor': 'middle' } : {}),
       });
-      const subMaxUnits = node.kind === 'root' ? 17 : node.kind === 'flow' ? 23 : 26;
+      const subMaxUnits =
+        node.kind === 'root' ? 17 : node.kind === 'domain' ? 16 : node.kind === 'flow' ? 23 : 26;
       subText.textContent = clampDisplayText(node.subtitle, subMaxUnits);
       g.appendChild(subText);
+    }
+
+    // 在模块胶囊底部绘制紧凑深挖覆盖率进度条
+    if (node.kind === 'domain' && node.progress && node.progress.total > 0) {
+      const trackX = 16;
+      const trackW = w - 32;
+      const trackY = h - 7;
+      g.appendChild(
+        svgEl('rect', {
+          x: trackX,
+          y: trackY,
+          width: trackW,
+          height: 3,
+          rx: 1.5,
+          ry: 1.5,
+          class: 'mm-domain-prog-track',
+        }),
+      );
+      const ratio = Math.max(0, Math.min(1, node.progress.detailed / node.progress.total));
+      const fillW = Math.round(trackW * ratio);
+      if (fillW > 0) {
+        g.appendChild(
+          svgEl('rect', {
+            x: trackX,
+            y: trackY,
+            width: fillW,
+            height: 3,
+            rx: 1.5,
+            ry: 1.5,
+            class: `mm-domain-prog-fill${ratio >= 1 ? ' is-complete' : ''}`,
+          }),
+        );
+      }
     }
 
     // 只要存在子节点就在卡片右侧挂一个极简 +/- 展开小圆钮

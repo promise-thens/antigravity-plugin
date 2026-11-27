@@ -27,7 +27,8 @@ function indexNodes(project: string, flows: BusinessFlow[]): NodeHit[] {
     }
     const id = 'flow:' + flow.id;
     const parent = path.join(' › ');
-    nodes.push({ id, title: flow.title, context: '业务 · ' + parent, ancestors });
+    const isOutline = flow.detailLevel === 'outline' || (!flow.detailLevel && flow.steps.length === 0);
+    nodes.push({ id, title: flow.title, context: `${isOutline ? '待深挖' : '业务'} · ${parent}`, ancestors });
     const stepAncestors = [...ancestors, id];
     flow.steps.forEach((step, i) => {
       nodes.push({

@@ -380,10 +380,15 @@
               <div class="canvas-heading">
                 <h2 id="biz-graph-title" class="canvas-title">业务思维导图</h2>
                 <p id="biz-graph-sub" class="canvas-sub">点击节点展开执行步骤，右侧阅读业务与源码</p>
+                <div id="biz-coverage-strip" class="biz-coverage-strip" hidden>
+                  <progress id="biz-coverage-bar" class="biz-progress" value="0" max="1" aria-label="业务深挖进度"></progress>
+                  <span id="biz-coverage-text" class="biz-coverage-text"></span>
+                </div>
               </div>
 
               <div class="canvas-toolbar">
-                <button id="btn-ai-discover-project" class="toolbar-btn primary" type="button" title="让 AI 扫描前后端目录与接口，自动整理项目定位和业务思维导图">✨ AI 梳理业务</button>
+                <button id="btn-ai-discover-project" class="toolbar-btn primary" type="button" title="让 AI 按「全局骨架 → 模块并发深挖 → 跨模块验收」全自动 100% 梳理业务思维导图">✨ AI 梳理业务</button>
+                <button id="btn-biz-deepen-next" class="toolbar-btn is-accent-btn" type="button" hidden title="检测到上次梳理意外中断并残留未完成骨架，点击派发 AI 自动断点续挖至 100%">🔁 断点续挖</button>
                 <button id="btn-biz-sync-stale" class="toolbar-btn is-warn-btn" type="button" hidden title="仅针对源码已变更的业务路线派发 AI 局部增量同步">🔄 同步变更</button>
                 <button id="btn-biz-toggle-steps" class="toolbar-btn" type="button" title="一键展开或收起全部业务的执行步骤">展开步骤</button>
                 <button id="btn-biz-fit" class="btn-xs" type="button" title="居中适应画布">居中</button>
@@ -408,7 +413,7 @@
               <div id="biz-canvas-empty" class="canvas-empty" hidden>
                 <div class="canvas-empty-card">
                   <h3>还没有梳理过项目业务</h3>
-                  <p>点下方按钮让 AI 自动扫通前后端代码并生成业务思维导图，或手动新建第一条业务。</p>
+                  <p>点下方按钮让 AI 自动扫通前后端代码并 100% 深挖生成业务思维导图，或手动新建第一条业务。</p>
                   <div class="canvas-empty-actions">
                     <button id="btn-empty-ai-discover" class="btn-primary" type="button">✨ AI 梳理项目业务</button>
                     <button id="btn-empty-new-flow" class="btn-ghost" type="button">+ 手动新建业务</button>
@@ -708,6 +713,8 @@
     hidden
   >
     <div id="atlas-ctx-title" class="context-menu-head"></div>
+    <button id="atlas-ctx-deepen" type="button" data-action="deepen-business" role="menuitem" hidden></button>
+    <hr id="atlas-ctx-sep-deepen" hidden />
     <button type="button" data-action="attach" role="menuitem">
       <span>📎 附带到下条对话</span>
     </button>

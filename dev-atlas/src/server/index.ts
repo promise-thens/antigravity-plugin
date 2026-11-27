@@ -19,7 +19,13 @@ import type {
   WorkspaceGroup,
 } from '../shared/protocol.js';
 import { EngineService } from './engine-service.js';
-import { FlowStore } from './flow-store.js';
+import {
+  FlowStore,
+  filterFlowsByQuery,
+  isOutlineFlow,
+  summarizeFlowStats,
+  toCompactFlow,
+} from './flow-store.js';
 import {
   copyEntryPath,
   copyEntryPathForGroup,
@@ -41,6 +47,11 @@ import {
   writeFileForGroup,
 } from './fs-service.js';
 import { readCodeSnippet, readCodeSnippetInGroup } from './snippet-service.js';
+import {
+  DEFAULT_SHARED_DIR,
+  migrateLegacySharedData,
+  resolveSharedDir,
+} from './shared-storage.js';
 import { StateStore } from './state-store.js';
 import {
   buildGroupRef,
@@ -59,7 +70,7 @@ const realStdoutWrite = process.stdout.write.bind(process.stdout);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-/** 解析 CLI 参数中的 `--data-dir=...` 或环境变量，回退至 dev-atlas 默认数据目录 */
+/** 解析 CLI 参数中的 `--data-dir=...` 或环境变量，未传参的宿主默认回退至跨宿主目录 ~/.dev-atlas */
 function resolveDataDir(argv: string[]): string {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -73,7 +84,7 @@ function resolveDataDir(argv: string[]): string {
   if (process.env.PLUGIN_DATA?.trim()) {
     return process.env.PLUGIN_DATA.trim();
   }
-  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin-data', 'dev-atlas');
+  return DEFAULT_SHARED_DIR;
 }
 
 /** 确定前端单文件 HTML 路径，支持 DEV_ATLAS_HTML 环境变量热加载 */
@@ -352,6 +363,11 @@ const MutateFsSchema = z.object({
 
 // 代码与业务路线图谱入参
 const RepoPathOptionalSchema = z.object({ repoPath: z.string().optional() });
+const ProjectOverviewSchema = z.object({
+  repoPath: z.string().optional(),
+  moduleFilter: z.string().optional(),
+  includeRouteDetails: z.boolean().optional(),
+});
 const RepoPathRequiredSchema = z.object({ repoPath: z.string().min(1) });
 const CatalogSchema = RepoPathRequiredSchema.extend({ routesOnly: z.boolean().optional() });
 const ScanProjectSchema = z.object({
@@ -458,6 +474,9 @@ const BusinessStepSchema = z.object({
 const ListBusinessFlowsSchema = z.object({
   repoPath: z.string().optional(),
   query: z.string().optional(),
+  domain: z.string().optional(),
+  detailLevel: z.enum(['outline', 'detailed']).optional(),
+  compact: z.boolean().optional().default(false),
 });
 /** 批量确认业务路线无变更并仅刷新源码指纹的入参校验 */
 const AckBusinessFlowsSchema = z.object({
@@ -470,7 +489,7 @@ const BusinessEdgeSchema = z.object({
   label: z.string().optional(),
   kind: z.enum(['normal', 'branch', 'error', 'async']).optional(),
 });
-const SaveBusinessFlowSchema = z.object({
+const SaveBusinessFlowBaseSchema = z.object({
   id: z.string().optional(),
   repoPath: z.string().optional(),
   title: z.string().min(1),
@@ -482,8 +501,60 @@ const SaveBusinessFlowSchema = z.object({
   entryLabel: z.string().optional(),
   sourceKind: z.enum(['process', 'route', 'symbol', 'manual']).default('manual'),
   sourceRef: z.string().min(1),
-  steps: z.array(BusinessStepSchema).min(1),
+  detailLevel: z.enum(['outline', 'detailed']).optional(),
+  entryRefs: z.array(BusinessCodeRefSchema).optional(),
+  steps: z.array(BusinessStepSchema).default([]),
   edges: z.array(BusinessEdgeSchema).optional(),
+});
+/** 深挖状态（默认或显式 detailed）至少包含 1 个源码步骤，防止空骨架冒充已深挖 */
+const validateDetailedFlowSteps = (
+  val: { detailLevel?: 'outline' | 'detailed'; steps: unknown[] },
+  ctx: z.RefinementCtx,
+) => {
+  if (val.detailLevel !== 'outline' && val.steps.length === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.too_small,
+      minimum: 1,
+      type: 'array',
+      inclusive: true,
+      path: ['steps'],
+      message: '深挖（detailed）业务路线至少需要 1 个步骤；批量登记骨架请使用 atlas_save_business_outlines',
+    });
+  }
+};
+const SaveBusinessFlowSchema = SaveBusinessFlowBaseSchema.superRefine(validateDetailedFlowSteps);
+const SaveBusinessFlowBatchItemSchema = SaveBusinessFlowBaseSchema.omit({
+  repoPath: true,
+}).superRefine(validateDetailedFlowSteps);
+const SaveBusinessFlowsBatchSchema = z.object({
+  repoPath: z.string().optional(),
+  flows: z.array(SaveBusinessFlowBatchItemSchema).min(1).max(40),
+});
+const GetModuleWorkpackSchema = z.object({
+  repoPath: z.string().optional(),
+  domain: z.string().optional(),
+  detailLevel: z.enum(['outline', 'all']).optional().default('outline'),
+  maxFlows: z.number().int().min(1).max(50).optional().default(25),
+});
+const AppSaveBusinessFlowSchema = SaveBusinessFlowBaseSchema.extend({
+  repoPath: z.string().min(1),
+}).superRefine(validateDetailedFlowSteps);
+const SaveBusinessOutlineItemSchema = z.object({
+  id: z.string().optional(),
+  title: z.string().min(1),
+  description: z.string().min(1),
+  tags: z.array(z.string()).optional(),
+  domainPath: z.array(z.string().min(1)).min(1),
+  actor: z.string().optional(),
+  triggerKind: z.enum(['ui_action', 'api', 'cron', 'event', 'webhook', 'manual']).optional(),
+  entryLabel: z.string().optional(),
+  sourceKind: z.enum(['process', 'route', 'symbol', 'manual']).default('route'),
+  sourceRef: z.string().min(1),
+  entryRefs: z.array(BusinessCodeRefSchema).optional(),
+});
+const SaveBusinessOutlinesSchema = z.object({
+  repoPath: z.string().optional(),
+  flows: z.array(SaveBusinessOutlineItemSchema).min(1).max(100),
 });
 const ProjectModuleNoteSchema = z.object({
   name: z.string().min(1),
@@ -528,6 +599,140 @@ const searchSymbolsInput = {
   },
   required: ['query'],
   additionalProperties: false,
+};
+
+// 业务路线单条与批量保存工具共用的核心字段 JSON Schema，避免重复定义 steps/codeRefs 等嵌套结构
+const BUSINESS_FLOW_ITEM_PROPERTIES = {
+  id: {
+    type: 'string',
+    description:
+      '可选：将待深挖骨架升级为已深挖或局部增量更新时务必传入原 id（保留原有业务域并自动刷新锚定文件 SHA-256 指纹）',
+  },
+  title: { type: 'string', description: '业务动作标题，如「用户取消订单」' },
+  description: { type: 'string', description: '一句话业务说明' },
+  tags: { type: 'array', items: { type: 'string' }, description: '可选业务标签' },
+  domainPath: {
+    type: 'array',
+    items: { type: 'string' },
+    description: '业务树归属路径，如 ["交易", "订单"]',
+  },
+  actor: { type: 'string', description: '发起角色或触发方，如 "买家" / "定时任务"' },
+  triggerKind: {
+    type: 'string',
+    enum: ['ui_action', 'api', 'cron', 'event', 'webhook', 'manual'],
+    description: '触发类型（界面操作 / 接口 / 定时任务 / 事件 / 回调 / 手工）',
+  },
+  entryLabel: { type: 'string', description: '人话入口描述，如 "订单详情页 → 取消订单按钮"' },
+  sourceKind: { type: 'string', enum: ['process', 'route', 'symbol', 'manual'] },
+  sourceRef: { type: 'string', description: '关联的底层代码入口标识' },
+  detailLevel: {
+    type: 'string',
+    enum: ['outline', 'detailed'],
+    description: '可选：默认 detailed；批量登记待深挖骨架请使用 atlas_save_business_outlines',
+  },
+  entryRefs: {
+    type: 'array',
+    description: '可选：业务入口代码定位（可直接跳源码及参与变更标脏）',
+    items: {
+      type: 'object',
+      properties: {
+        symbolUid: { type: 'string' },
+        symbolName: { type: 'string' },
+        filePath: { type: 'string' },
+        line: { type: 'number' },
+        role: { type: 'string' },
+      },
+      required: ['symbolName', 'filePath'],
+    },
+  },
+  steps: {
+    type: 'array',
+    items: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        title: { type: 'string' },
+        summary: { type: 'string' },
+        lane: { type: 'string' },
+        condition: { type: 'string' },
+        isErrorPath: { type: 'boolean' },
+        collapsedNoise: { type: 'array', items: { type: 'string' } },
+        dataSources: {
+          type: 'array',
+          description: '取数来源清单：写清数据表/字典/时序库名称、关键字段名及筛选/排序/时间窗口径',
+          items: {
+            type: 'object',
+            properties: {
+              source: { type: 'string', description: '表名、字典编码或外部数据源名称' },
+              fields: { type: 'array', items: { type: 'string' }, description: '涉及的关键字段名' },
+              filter: { type: 'string', description: '查询条件、排序规则、时间窗口或去重口径' },
+            },
+            required: ['source'],
+          },
+        },
+        inputs: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '这一步接收的输入字段或用户交互参数（精确到字段名与含义）',
+        },
+        outputs: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '这一步产出的返回字段或计算结果（精确到字段名与含义）',
+        },
+        formula: {
+          type: 'string',
+          description: '核心计算/换算公式（精确到字段四则运算或汇总逻辑，如液位高度、温压均值怎么算）',
+        },
+        rules: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '关键业务规则、单位换算、阈值判定、空值兜底或前后端字段契约差异',
+        },
+        uiEffect: {
+          type: 'string',
+          description: '页面/Canvas/图表呈现与交互联动效果（只写字段如何驱动展示变化，不写渲染框架 API 细节）',
+        },
+        confidence: {
+          type: 'string',
+          enum: ['verified', 'inferred', 'unconfirmed'],
+          description: '规则证据状态：verified=源码实锤, inferred=合理推断, unconfirmed=待确认',
+        },
+        evidenceNote: {
+          type: 'string',
+          description: '证据说明或待确认缺口（如“仅前端隐藏按钮，后端未见校验”）',
+        },
+        codeRefs: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              symbolUid: { type: 'string' },
+              symbolName: { type: 'string' },
+              filePath: { type: 'string' },
+              line: { type: 'number' },
+              role: { type: 'string' },
+            },
+            required: ['symbolName', 'filePath'],
+          },
+        },
+      },
+      required: ['id', 'title', 'summary', 'codeRefs'],
+    },
+  },
+  edges: {
+    type: 'array',
+    items: {
+      type: 'object',
+      properties: {
+        from: { type: 'string' },
+        to: { type: 'string' },
+        label: { type: 'string' },
+        kind: { type: 'string', enum: ['normal', 'branch', 'error', 'async'] },
+      },
+      required: ['from', 'to'],
+    },
+  },
 };
 
 /** 工具定义清单：仅开放入口与业务路线协同工具给模型，其余高频内部操作设为 visibility: ["app"] */
@@ -613,11 +818,19 @@ const TOOLS = [
     name: 'atlas_project_overview',
     title: '全仓业务与跨端接口侦察',
     description:
-      '自动探测项目子目录（含多模块微服务与前端子项目）、前后端已配对/未配对接口清单、后台定时任务/事件消费入口（含 @Scheduled、XXL-JOB、Quartz、MQ 消费者等）以及已有业务逻辑树，用于帮助新接手研发快速掌握全貌。',
+      '自动探测项目子目录（含多模块微服务与前端子项目）、全量未截断模块功能账本（moduleBuckets/inventoryStats）、前端页面目录（frontendPages）、前后端已配对/未配对接口清单、后台定时任务/事件消费入口以及已有业务逻辑树；支持 includeRouteDetails=false 先拿全仓总账，再用 moduleFilter 按模块拉取完整明细。',
     inputSchema: {
       type: 'object',
       properties: {
         repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
+        moduleFilter: {
+          type: 'string',
+          description: '可选：按模块名或路径片段筛选接口与后台任务明细（放宽至 200 条并全量补全调用方）',
+        },
+        includeRouteDetails: {
+          type: 'boolean',
+          description: '可选：是否返回接口明细数组（默认 true；全仓盘点阶段可传 false 仅取全量 moduleBuckets 账本）',
+        },
       },
       additionalProperties: false,
     },
@@ -659,92 +872,112 @@ const TOOLS = [
     name: 'atlas_save_business_flow',
     title: '保存业务路线到 Dev Atlas',
     description:
-      '将反推或整理好的业务动作（归属业务域路径、发起人、触发方式、前后端步骤、证据可信度与源码锚点）持久化保存，供 Dev Atlas「业务路线」业务逻辑树展示与双向反查。',
+      '将深挖完成的业务动作（归属业务域路径、发起人、触发方式、前后端步骤、证据可信度与源码锚点）持久化保存，供 Dev Atlas「业务路线」展示与双向反查。将「待深挖骨架（outline）」升级为「已深挖（detailed）」或局部增量同步时，务必传入原有 id。',
     inputSchema: {
       type: 'object',
       properties: {
-        id: {
-          type: 'string',
-          description:
-            '可选：局部增量更新已有业务路线时务必传入原 id（保留原有业务域并自动刷新锚定文件 SHA-256 指纹）',
-        },
         repoPath: { type: 'string', description: '可选：所属项目根目录，省略则自动识别当前项目' },
-        title: { type: 'string', description: '业务动作标题，如「用户取消订单」' },
-        description: { type: 'string', description: '一句话业务说明' },
-        tags: { type: 'array', items: { type: 'string' }, description: '可选业务标签' },
-        domainPath: {
+        ...BUSINESS_FLOW_ITEM_PROPERTIES,
+      },
+      required: ['title', 'description', 'sourceKind', 'sourceRef'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'atlas_save_business_flows',
+    title: '批量保存已深挖的业务路线',
+    description:
+      '面向模块级深挖与并发子代理，在跨进程文件锁保护下一次性批量保存多条带完整源码步骤的业务路线并原地升级骨架，仅返回极简进度回执（不回显整份 steps JSON），避免刷爆上下文。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：所属项目根目录，省略则自动识别当前项目' },
+        flows: {
           type: 'array',
-          items: { type: 'string' },
-          description: '业务树归属路径，如 ["交易", "订单"]',
+          minItems: 1,
+          maxItems: 40,
+          description: '待批量保存的完整业务路线清单（每批最多 40 条）',
+          items: {
+            type: 'object',
+            properties: BUSINESS_FLOW_ITEM_PROPERTIES,
+            required: ['title', 'description', 'sourceKind', 'sourceRef'],
+            additionalProperties: false,
+          },
         },
-        actor: { type: 'string', description: '发起角色或触发方，如 "买家" / "定时任务"' },
-        triggerKind: {
+      },
+      required: ['flows'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'atlas_get_module_workpack',
+    title: '获取单模块待深挖工作包',
+    description:
+      '为干净上下文子代理或无状态串行续挖提供单个业务模块的极简任务包（含待深挖骨架 ID、按共享频次聚类排序的核心文件列表 clusteredFiles、同域已深挖标题与全仓剩余模块队列 pendingDomains）；省略 domain 时自动领取待挖最多的下一个模块。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
+        domain: {
           type: 'string',
-          enum: ['ui_action', 'api', 'cron', 'event', 'webhook', 'manual'],
-          description: '触发类型（界面操作 / 接口 / 定时任务 / 事件 / 回调 / 手工）',
+          description: '可选：目标业务域前缀（如 "交易" 或 "交易/订单"）；省略时自动领取待挖最多模块',
         },
-        entryLabel: { type: 'string', description: '人话入口描述，如 "订单详情页 → 取消订单按钮"' },
-        sourceKind: { type: 'string', enum: ['process', 'route', 'symbol', 'manual'] },
-        sourceRef: { type: 'string', description: '关联的底层代码入口标识' },
-        steps: {
+        detailLevel: {
+          type: 'string',
+          enum: ['outline', 'all'],
+          description: '可选：outline（默认，仅取待深挖骨架）或 all（含已深挖条目的全量模块复查）',
+        },
+        maxFlows: {
+          type: 'number',
+          description: '可选：单批最多返回条数（1~50，默认 25；超大模块可分批领取）',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'atlas_save_business_outlines',
+    title: '批量登记业务目录骨架',
+    description:
+      '全仓业务梳理阶段 1 专用：一次性批量把全部业务模块的功能清单登记为「待深挖骨架（detailLevel: "outline"）」，确保大系统 100% 挂上导图不遗漏。内置幂等去重并严格跳过已深挖（detailed）路线，绝不覆盖已有详细步骤。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：所属项目根目录，省略则自动识别当前项目' },
+        flows: {
           type: 'array',
+          minItems: 1,
+          maxItems: 100,
+          description: '待登记的功能骨架列表（每批最多 100 条）',
           items: {
             type: 'object',
             properties: {
-              id: { type: 'string' },
-              title: { type: 'string' },
-              summary: { type: 'string' },
-              lane: { type: 'string' },
-              condition: { type: 'string' },
-              isErrorPath: { type: 'boolean' },
-              collapsedNoise: { type: 'array', items: { type: 'string' } },
-              dataSources: {
+              id: { type: 'string', description: '可选：更新已有骨架时传入原 id' },
+              title: { type: 'string', description: '业务动作标题，如「新增设备台账」' },
+              description: { type: 'string', description: '一句话业务用途说明' },
+              domainPath: {
                 type: 'array',
-                description: '取数来源清单：写清数据表/字典/时序库名称、关键字段名及筛选/排序/时间窗口径',
-                items: {
-                  type: 'object',
-                  properties: {
-                    source: { type: 'string', description: '表名、字典编码或外部数据源名称' },
-                    fields: { type: 'array', items: { type: 'string' }, description: '涉及的关键字段名' },
-                    filter: { type: 'string', description: '查询条件、排序规则、时间窗口或去重口径' },
-                  },
-                  required: ['source'],
-                },
-              },
-              inputs: {
-                type: 'array',
+                minItems: 1,
                 items: { type: 'string' },
-                description: '这一步接收的输入字段或用户交互参数（精确到字段名与含义）',
+                description: '所属业务域路径，如 ["设备管理", "台账"]',
               },
-              outputs: {
+              actor: { type: 'string', description: '发起角色或触发方' },
+              triggerKind: {
+                type: 'string',
+                enum: ['ui_action', 'api', 'cron', 'event', 'webhook', 'manual'],
+              },
+              entryLabel: { type: 'string', description: '人话页面/任务入口描述' },
+              sourceKind: {
+                type: 'string',
+                enum: ['process', 'route', 'symbol', 'manual'],
+                description: '默认 route',
+              },
+              sourceRef: { type: 'string', description: '底层路由、定时任务名或页面组件标识' },
+              tags: { type: 'array', items: { type: 'string' } },
+              entryRefs: {
                 type: 'array',
-                items: { type: 'string' },
-                description: '这一步产出的返回字段或计算结果（精确到字段名与含义）',
-              },
-              formula: {
-                type: 'string',
-                description: '核心计算/换算公式（精确到字段四则运算或汇总逻辑，如液位高度、温压均值怎么算）',
-              },
-              rules: {
-                type: 'array',
-                items: { type: 'string' },
-                description: '关键业务规则、单位换算、阈值判定、空值兜底或前后端字段契约差异',
-              },
-              uiEffect: {
-                type: 'string',
-                description: '页面/Canvas/图表呈现与交互联动效果（只写字段如何驱动展示变化，不写渲染框架 API 细节）',
-              },
-              confidence: {
-                type: 'string',
-                enum: ['verified', 'inferred', 'unconfirmed'],
-                description: '规则证据状态：verified=源码实锤, inferred=合理推断, unconfirmed=待确认',
-              },
-              evidenceNote: {
-                type: 'string',
-                description: '证据说明或待确认缺口（如“仅前端隐藏按钮，后端未见校验”）',
-              },
-              codeRefs: {
-                type: 'array',
+                description: '可选：入口页面/接口源码定位',
                 items: {
                   type: 'object',
                   properties: {
@@ -758,24 +991,12 @@ const TOOLS = [
                 },
               },
             },
-            required: ['id', 'title', 'summary', 'codeRefs'],
-          },
-        },
-        edges: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              from: { type: 'string' },
-              to: { type: 'string' },
-              label: { type: 'string' },
-              kind: { type: 'string', enum: ['normal', 'branch', 'error', 'async'] },
-            },
-            required: ['from', 'to'],
+            required: ['title', 'description', 'domainPath', 'sourceRef'],
+            additionalProperties: false,
           },
         },
       },
-      required: ['title', 'description', 'sourceKind', 'sourceRef', 'steps'],
+      required: ['flows'],
       additionalProperties: false,
     },
   },
@@ -783,7 +1004,7 @@ const TOOLS = [
     name: 'atlas_list_business_flows',
     title: '列出已保存的业务路线',
     description:
-      '读取指定项目在 Dev Atlas 中已沉淀的项目概览与完整业务路线（含取数表字段、计算公式、页面联动口径、源码锚点以及文件级精准标脏信息 stale/changedFiles/changedStepIds）。后续在理解业务、排查口径不一致或局部增量同步变更代码时，可先调用本工具并可选传入 query 检索。',
+      '读取指定项目在 Dev Atlas 中已沉淀的项目概览、全仓统计与业务路线（含取数表字段、计算公式、页面联动口径、源码锚点以及文件级精准标脏信息 stale/changedFiles/changedStepIds）。支持按 query、domain 或 detailLevel（outline/detailed）过滤，并支持 compact=true 仅返回轻量摘要以节省上下文。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -791,6 +1012,19 @@ const TOOLS = [
         query: {
           type: 'string',
           description: '可选：按业务名称、模块、表名、字段名或公式关键词过滤已保存的业务路线',
+        },
+        domain: {
+          type: 'string',
+          description: '可选：按业务域前缀过滤（如 "交易/订单"）',
+        },
+        detailLevel: {
+          type: 'string',
+          enum: ['outline', 'detailed'],
+          description: '可选：仅列出待深挖骨架（outline）或已深挖路线（detailed）',
+        },
+        compact: {
+          type: 'boolean',
+          description: '可选：设为 true 时仅返回轻量摘要（省略 steps/edges/fileHashes），用于全仓盘点、进度核验与查找 stale 路线，大幅节省上下文',
         },
       },
       additionalProperties: false,
@@ -1216,6 +1450,8 @@ const TOOLS = [
         entryLabel: { type: 'string' },
         sourceKind: { type: 'string', enum: ['process', 'route', 'symbol', 'manual'] },
         sourceRef: { type: 'string' },
+        detailLevel: { type: 'string', enum: ['outline', 'detailed'] },
+        entryRefs: { type: 'array' },
         steps: { type: 'array' },
         edges: { type: 'array' },
       },
@@ -1433,7 +1669,9 @@ async function buildInspectPayload(
 }
 
 async function main() {
-  const dataDir = resolveDataDir(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const dataDir = resolveDataDir(argv);
+  const { sharedDir, isCustom: isCustomSharedDir } = resolveSharedDir(argv);
   const rawPluginRoot = path.resolve(__dirname, '..');
   const realPluginRoot = await fs.realpath(rawPluginRoot).catch(() => rawPluginRoot);
   const excludedRoots = [rawPluginRoot, realPluginRoot];
@@ -1441,9 +1679,25 @@ async function main() {
     excludedRoots.push(process.env.PLUGIN_ROOT.trim());
   }
 
-  const store = new StateStore(dataDir, excludedRoots);
+  // 启动时将历史宿主私有目录中的业务路线与组合项目一次性无损合并到跨宿主共享目录；
+  // 显式指定自定义 sharedDir 时（如隔离测试），仅扫描当前 dataDir，绝不触碰用户真实宿主目录。
+  const legacyDirs = [
+    dataDir,
+    ...(!isCustomSharedDir
+      ? [
+          path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'dev-atlas'),
+          path.join(os.homedir(), '.gemini', 'antigravity', 'plugin-data', 'dev-atlas'),
+          path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'dev-atlas', 'data'),
+        ]
+      : []),
+  ];
+  await migrateLegacySharedData(sharedDir, legacyDirs).catch((err) => {
+    console.error('[dev-atlas] 迁移历史共享数据失败（已忽略，不影响启动）：', err);
+  });
+
+  const store = new StateStore(dataDir, excludedRoots, sharedDir);
   // 注入组合工作区解析回调，供 FlowStore 对 group:<id> 按成员目录做文件级哈希校验与可读名称导出
-  const flowStore = new FlowStore(dataDir, async (repoPath) => {
+  const flowStore = new FlowStore(sharedDir, async (repoPath) => {
     if (!isGroupRef(repoPath)) return null;
     const grp = await store.getGroup(repoPath);
     if (!grp) return null;
@@ -1591,7 +1845,7 @@ async function main() {
         }
 
         case 'atlas_project_overview': {
-          const args = RepoPathOptionalSchema.parse(rawArgs);
+          const args = ProjectOverviewSchema.parse(rawArgs);
           const { rootPath } = await resolveOpenTarget(
             server,
             store,
@@ -1599,7 +1853,10 @@ async function main() {
             undefined,
             convId,
           );
-          const snapshot = await engine.getProjectOverviewSnapshot(rootPath);
+          const snapshot = await engine.getProjectOverviewSnapshot(rootPath, {
+            moduleFilter: args.moduleFilter,
+            includeRouteDetails: args.includeRouteDetails,
+          });
           return appJsonResult(
             snapshot as unknown as Record<string, unknown>,
             JSON.stringify(snapshot, null, 2),
@@ -1653,14 +1910,93 @@ async function main() {
             entryLabel: args.entryLabel,
             sourceKind: args.sourceKind,
             sourceRef: args.sourceRef,
+            detailLevel: args.detailLevel,
+            entryRefs: args.entryRefs,
             anchoredCommit,
             steps: args.steps,
             edges: args.edges,
           });
-          return appJsonResult(
-            { flow: saved },
-            `已保存业务路线「${saved.title}」（共 ${saved.steps.length} 个业务步骤，id: ${saved.id}），可在 Dev Atlas「业务路线」视图查看或导出。`,
+          const progress = await flowStore.getFlowProgress(canonical, saved.domainPath);
+          const statusLabel = isOutlineFlow(saved) ? '待深挖骨架' : '已深挖';
+          const parts = [
+            `已保存业务路线「${saved.title}」（共 ${saved.steps.length} 个业务步骤，状态：${statusLabel}，id: ${saved.id}）。`,
+            `当前项目进度：已深挖 ${progress.detailed} / 共 ${progress.total} 条（剩余 ${progress.outline} 条待深挖）。`,
+          ];
+          if (progress.remainingInDomain.length > 0) {
+            parts.push(
+              `本模块待深挖（前 ${progress.remainingInDomain.length} 条）：${progress.remainingInDomain
+                .map((item) => `${item.id}（${item.title}）`)
+                .join('、')}。`,
+            );
+          }
+          return appJsonResult({ flow: saved, progress }, parts.join(''));
+        }
+
+        case 'atlas_save_business_flows': {
+          const args = SaveBusinessFlowsBatchSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
           );
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
+          const anchoredCommit = await engine.getIndexedCommit(canonical);
+          const result = await flowStore.saveFlowsBatch(canonical, args.flows, anchoredCommit);
+          const upgradedCount = result.saved.filter((item) => item.upgradedFromOutline).length;
+          const remainingText =
+            result.remainingDomains.length > 0
+              ? `剩余待挖域：${result.remainingDomains
+                  .map((d) => `${d.domain}(${d.outlineCount})`)
+                  .join('、')}。`
+              : '全仓所有待深挖骨架已 100% 完成。';
+          const summary = [
+            `已批量保存 ${result.saved.length} 条业务路线（其中从骨架升级 ${upgradedCount} 条）。`,
+            `当前总进度：已深挖 ${result.stats.detailed} / 共 ${result.stats.total} 条（剩余 ${result.stats.outline} 条待深挖）。`,
+            remainingText,
+          ].join('');
+          return appJsonResult(result as unknown as Record<string, unknown>, summary);
+        }
+
+        case 'atlas_get_module_workpack': {
+          const args = GetModuleWorkpackSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
+          const workpack = await flowStore.getModuleWorkpack(canonical, {
+            domain: args.domain,
+            detailLevel: args.detailLevel,
+            maxFlows: args.maxFlows,
+          });
+          return appJsonResult(
+            workpack as unknown as Record<string, unknown>,
+            JSON.stringify(workpack, null, 2),
+          );
+        }
+
+        case 'atlas_save_business_outlines': {
+          const args = SaveBusinessOutlinesSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
+          const anchoredCommit = await engine.getIndexedCommit(canonical);
+          const result = await flowStore.saveOutlines(canonical, args.flows, anchoredCommit);
+          const summary = [
+            `已批量登记业务骨架：新增 ${result.created.length} 条、更新 ${result.updated.length} 条、跳过已深挖 ${result.skippedDetailed.length} 条。`,
+            `当前总进度：已深挖 ${result.stats.detailed} / 共 ${result.stats.total} 条（待深挖 ${result.stats.outline} 条）。`,
+          ].join('');
+          return appJsonResult(result as unknown as Record<string, unknown>, summary);
         }
 
         case 'atlas_list_business_flows': {
@@ -1674,13 +2010,19 @@ async function main() {
           );
           const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
           const currentCommit = await engine.getIndexedCommit(canonical);
-          const [overview, flows] = await Promise.all([
+          const [overview, allFlows] = await Promise.all([
             flowStore.getOverview(canonical),
-            flowStore.listFlows(canonical, currentCommit, args.query),
+            flowStore.listFlows(canonical, currentCommit),
           ]);
+          const stats = summarizeFlowStats(allFlows);
+          const matchedFlows = filterFlowsByQuery(allFlows, args.query, {
+            domain: args.domain,
+            detailLevel: args.detailLevel,
+          });
+          const flows = args.compact ? matchedFlows.map(toCompactFlow) : matchedFlows;
           return appJsonResult(
-            { repoPath: canonical, overview, flows },
-            JSON.stringify({ repoPath: canonical, overview, flows }, null, 2),
+            { repoPath: canonical, overview, flows, stats },
+            JSON.stringify({ repoPath: canonical, overview, flows, stats }, null, 2),
           );
         }
 
@@ -2040,11 +2382,16 @@ async function main() {
             flowStore.getOverview(canonical),
             flowStore.listFlows(canonical, currentCommit),
           ]);
-          return appJsonResult({ repoPath: canonical, overview, flows });
+          return appJsonResult({
+            repoPath: canonical,
+            overview,
+            flows,
+            stats: summarizeFlowStats(flows),
+          });
         }
 
         case 'app_save_business_flow': {
-          const args = SaveBusinessFlowSchema.extend({ repoPath: z.string().min(1) }).parse(rawArgs);
+          const args = AppSaveBusinessFlowSchema.parse(rawArgs);
           const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
           const anchoredCommit = await engine.getIndexedCommit(canonical);
           const saved = await flowStore.saveFlow({
@@ -2059,6 +2406,8 @@ async function main() {
             entryLabel: args.entryLabel,
             sourceKind: args.sourceKind,
             sourceRef: args.sourceRef,
+            detailLevel: args.detailLevel,
+            entryRefs: args.entryRefs,
             anchoredCommit,
             steps: args.steps,
             edges: args.edges,

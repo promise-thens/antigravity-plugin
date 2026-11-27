@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,11 +25,13 @@ const TRACK_HOOK_BIN = path.join(INSTALL_DIR, 'bin', 'track-workspace.sh');
 async function main() {
   const tempBase = await fs.mkdtemp(path.join(os.tmpdir(), 'dev-atlas-verify-'));
   const dataDir = path.join(tempBase, 'plugin-data');
+  const sharedDir = path.join(tempBase, 'shared-atlas');
   const gitnexusHome = path.join(tempBase, 'gitnexus-home');
   const workspaceA = path.join(tempBase, 'sample-order-app');
   const workspaceB = path.join(tempBase, 'other-workspace');
 
   await fs.mkdir(dataDir, { recursive: true });
+  await fs.mkdir(sharedDir, { recursive: true });
   await fs.mkdir(gitnexusHome, { recursive: true });
   await fs.mkdir(path.join(workspaceA, 'src', 'api'), { recursive: true });
   await fs.mkdir(path.join(workspaceA, 'src', 'views'), { recursive: true });
@@ -434,6 +437,7 @@ async function main() {
       ...process.env,
       GITNEXUS_HOME: gitnexusHome,
       PLUGIN_DATA: dataDir,
+      DEV_ATLAS_SHARED_DIR: sharedDir,
     },
   });
 
@@ -487,6 +491,10 @@ async function main() {
         html.includes('btn-pick-native-folders') &&
         html.includes('group-selected-folders') &&
         html.includes('atlas-context-menu') &&
+        html.includes('atlas-ctx-deepen') &&
+        html.includes('biz-coverage-bar') &&
+        html.includes('btn-biz-deepen-next') &&
+        html.includes('断点续挖') &&
         html.includes('data-action="research-default"') &&
         html.includes('data-research-angle="trace"') &&
         html.includes('研究此线'),
@@ -510,6 +518,9 @@ async function main() {
       'atlas_project_overview',
       'atlas_save_project_overview',
       'atlas_save_business_flow',
+      'atlas_save_business_flows',
+      'atlas_get_module_workpack',
+      'atlas_save_business_outlines',
       'atlas_list_business_flows',
       'atlas_ack_business_flows',
     ]) {
@@ -798,6 +809,45 @@ async function main() {
           (b) => b.name === 'LegacyReportHandler' && b.kind === 'cron' && b.framework === 'xxl-job',
         ),
       'atlas_project_overview 必须捕获 @Scheduled 及 XXL-JOB (@XxlJob / @JobHandler) 定时任务暗线',
+    );
+    assert.ok(
+      overviewSnap.structuredContent.inventoryStats &&
+        overviewSnap.structuredContent.inventoryStats.totalUniqueEntries >= 5 &&
+        Array.isArray(overviewSnap.structuredContent.moduleBuckets) &&
+        overviewSnap.structuredContent.moduleBuckets.some((b) => b.moduleKey === 'report') &&
+        overviewSnap.structuredContent.moduleBuckets.some((b) => b.moduleKey.startsWith('background/')) &&
+        overviewSnap.structuredContent.frontendPages?.some(
+          (g) => g.dir === 'src/views' && g.files.includes('OrderPage.vue'),
+        ),
+      'atlas_project_overview 必须返回全量 moduleBuckets、inventoryStats 与 frontendPages 页面目录',
+    );
+
+    const overviewSummaryOnly = await client.callTool({
+      name: 'atlas_project_overview',
+      arguments: { repoPath: realWorkspaceA, includeRouteDetails: false },
+    });
+    assert.equal(overviewSummaryOnly.structuredContent.pairedRoutes.length, 0);
+    assert.equal(overviewSummaryOnly.structuredContent.backgroundEntries.length, 0);
+    assert.equal(overviewSummaryOnly.structuredContent.inventoryStats.truncated, false);
+    assert.deepEqual(
+      overviewSummaryOnly.structuredContent.moduleBuckets,
+      overviewSnap.structuredContent.moduleBuckets,
+      'includeRouteDetails: false 时仍必须保留完整 moduleBuckets 账本',
+    );
+
+    const overviewModuleFiltered = await client.callTool({
+      name: 'atlas_project_overview',
+      arguments: { repoPath: realWorkspaceA, moduleFilter: 'report' },
+    });
+    assert.equal(overviewModuleFiltered.structuredContent.appliedModuleFilter, 'report');
+    assert.ok(
+      overviewModuleFiltered.structuredContent.pairedRoutes.length >= 1 &&
+        overviewModuleFiltered.structuredContent.pairedRoutes.every(
+          (p) =>
+            p.normalizedPath.includes('report') ||
+            p.backend?.filePath?.toLowerCase().includes('report'),
+        ),
+      'atlas_project_overview 传入 moduleFilter 时必须仅返回命中的模块明细',
     );
 
     const feRouteGraph = await client.callTool({
@@ -1424,6 +1474,212 @@ async function main() {
       '锚定文件缺失后重新查询仍应保持 stale: true 且列出缺失文件',
     );
 
+    // 验证两阶段骨架批量登记（atlas_save_business_outlines）、已深挖路线保护与原 id 升级闭环
+    const emptyDetailedReject = await client.callTool({
+      name: 'atlas_save_business_flow',
+      arguments: {
+        repoPath: realWorkspaceA,
+        title: '空步骤深挖拦截校验',
+        description: '验证默认 detailed 模式不允许空 steps',
+        sourceKind: 'route',
+        sourceRef: 'GET /invalid',
+        steps: [],
+      },
+    });
+    assert.equal(
+      emptyDetailedReject.isError,
+      true,
+      'atlas_save_business_flow 在默认 detailed 模式下必须拒绝空 steps',
+    );
+
+    const saveOutlinesRes = await client.callTool({
+      name: 'atlas_save_business_outlines',
+      arguments: {
+        repoPath: realWorkspaceA,
+        flows: [
+          {
+            title: '提交订单与库存预占',
+            description: '尝试用同名骨架覆盖已深挖路线，必须被跳过保护',
+            domainPath: ['交易', '订单'],
+            sourceKind: 'symbol',
+            sourceRef: 'submitOrder',
+          },
+          {
+            title: '超时未支付订单自动关闭',
+            description: '定时扫描超时未支付订单并释放预占库存',
+            domainPath: ['交易', '定时任务'],
+            actor: '定时任务',
+            triggerKind: 'cron',
+            entryLabel: 'OrderController.closeExpiredOrders',
+            sourceKind: 'symbol',
+            sourceRef: 'closeExpiredOrders',
+            entryRefs: [
+              {
+                symbolName: 'closeExpiredOrders',
+                filePath: 'java-serve/src/main/java/com/demo/OrderController.java',
+                line: 14,
+              },
+            ],
+          },
+          {
+            title: '支付退款申请',
+            description: '发起支付单退款并更新状态',
+            domainPath: ['支付', '退款'],
+            actor: '财务',
+            triggerKind: 'ui_action',
+            entryLabel: '退款弹窗 → 确认退款',
+            sourceKind: 'route',
+            sourceRef: 'POST /payments/{id}/refund',
+            entryRefs: [
+              {
+                symbolName: 'refundPayment',
+                filePath: 'node-serve/src/routes/payment.js',
+                line: 3,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(saveOutlinesRes.structuredContent.created.length, 2);
+    assert.equal(saveOutlinesRes.structuredContent.skippedDetailed.length, 1);
+    assert.equal(saveOutlinesRes.structuredContent.stats.total, 5);
+    assert.equal(saveOutlinesRes.structuredContent.stats.detailed, 3);
+    assert.equal(saveOutlinesRes.structuredContent.stats.outline, 2);
+
+    // 重复提交同一批骨架应走原地更新而不产生重复数据
+    const repeatOutlinesRes = await client.callTool({
+      name: 'atlas_save_business_outlines',
+      arguments: {
+        repoPath: realWorkspaceA,
+        flows: [
+          {
+            title: '支付退款申请',
+            description: '发起支付单退款并更新退款状态',
+            domainPath: ['支付', '退款'],
+            actor: '财务',
+            triggerKind: 'ui_action',
+            sourceKind: 'route',
+            sourceRef: 'POST /payments/{id}/refund',
+          },
+        ],
+      },
+    });
+    assert.equal(repeatOutlinesRes.structuredContent.created.length, 0);
+    assert.equal(repeatOutlinesRes.structuredContent.updated.length, 1);
+
+    // 验证 compact=true 轻量摘要列表与按域自动领取模块工作包（atlas_get_module_workpack）
+    const compactListRes = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA, compact: true },
+    });
+    assert.equal(compactListRes.structuredContent.flows.length, 5);
+    assert.deepEqual(compactListRes.structuredContent.stats, {
+      total: 5,
+      detailed: 3,
+      outline: 2,
+      stale: 1,
+    });
+    for (const compactItem of compactListRes.structuredContent.flows) {
+      assert.equal('steps' in compactItem, false, 'compact 模式严禁返回 steps 明细');
+      assert.equal('edges' in compactItem, false, 'compact 模式严禁返回 edges 明细');
+      assert.equal('fileHashes' in compactItem, false, 'compact 模式严禁返回 fileHashes');
+      assert.equal(typeof compactItem.stepCount, 'number');
+      assert.equal(typeof compactItem.detailLevel, 'string');
+      assert.equal(typeof compactItem.stale, 'boolean');
+    }
+
+    const autoWorkpackRes = await client.callTool({
+      name: 'atlas_get_module_workpack',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    assert.ok(autoWorkpackRes.structuredContent.selectedDomain, '省略 domain 时应自动选中一个待挖域');
+    assert.equal(autoWorkpackRes.structuredContent.pendingDomains.length, 2);
+    assert.ok(autoWorkpackRes.structuredContent.flows.length >= 1);
+    assert.ok(autoWorkpackRes.structuredContent.clusteredFiles.length >= 1);
+    assert.equal(
+      autoWorkpackRes.structuredContent.overview?.summary,
+      '订单交易与库存履约示例系统',
+      '模块工作包应附带精简项目业务概览',
+    );
+
+    const payWorkpackRes = await client.callTool({
+      name: 'atlas_get_module_workpack',
+      arguments: { repoPath: realWorkspaceA, domain: '支付' },
+    });
+    assert.equal(payWorkpackRes.structuredContent.selectedDomain, '支付');
+    assert.equal(payWorkpackRes.structuredContent.flows.length, 1);
+    assert.ok(
+      payWorkpackRes.structuredContent.clusteredFiles.some(
+        (c) => c.filePath === 'node-serve/src/routes/payment.js',
+      ),
+      '支付模块工作包应按源码文件聚类返回 payment.js',
+    );
+
+    const outlineFilteredList = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA, domain: '支付', detailLevel: 'outline' },
+    });
+    assert.equal(outlineFilteredList.structuredContent.flows.length, 1);
+    assert.equal(outlineFilteredList.structuredContent.flows[0].detailLevel, 'outline');
+    assert.deepEqual(outlineFilteredList.structuredContent.stats, {
+      total: 5,
+      detailed: 3,
+      outline: 2,
+      stale: 1,
+    });
+    const refundOutlineId = outlineFilteredList.structuredContent.flows[0].id;
+
+    // 携带骨架原 id 补齐源码步骤，自动升级为 detailed
+    const upgradeOutlineRes = await client.callTool({
+      name: 'atlas_save_business_flow',
+      arguments: {
+        id: refundOutlineId,
+        repoPath: realWorkspaceA,
+        title: '支付退款申请',
+        description: '发起支付单退款并更新状态',
+        domainPath: ['支付', '退款'],
+        actor: '财务',
+        triggerKind: 'ui_action',
+        sourceKind: 'route',
+        sourceRef: 'POST /payments/{id}/refund',
+        steps: [
+          {
+            id: 'rf1',
+            title: '执行退款路由处理',
+            summary: 'Express 退款端点校验支付单并返回退款确认状态',
+            lane: '接口层',
+            confidence: 'verified',
+            codeRefs: [
+              {
+                symbolName: 'refundPayment',
+                filePath: 'node-serve/src/routes/payment.js',
+                line: 3,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(upgradeOutlineRes.structuredContent.flow.id, refundOutlineId);
+    assert.equal(upgradeOutlineRes.structuredContent.flow.detailLevel, 'detailed');
+    assert.equal(upgradeOutlineRes.structuredContent.progress.detailed, 4);
+    assert.equal(upgradeOutlineRes.structuredContent.progress.outline, 1);
+    assert.ok(
+      upgradeOutlineRes.content[0]?.text.includes('已深挖 4 / 共 5 条'),
+      '升级保存返回文本必须汇报当前全仓深挖进度',
+    );
+
+    const treeWithOutlineMd = await client.callTool({
+      name: 'app_export_business_tree_md',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    assert.ok(
+      treeWithOutlineMd.structuredContent.markdown.includes('已深挖 4 条，待深挖 1 条') &&
+        treeWithOutlineMd.structuredContent.markdown.includes('[待深挖骨架]'),
+      '整仓导出的业务树文档必须体现已深挖/待深挖统计与待深挖骨架标记',
+    );
+
     const delIndexRes = await client.callTool({
       name: 'app_delete_project',
       arguments: { repoPath: realWorkspaceA, mode: 'index_only' },
@@ -1435,12 +1691,182 @@ async function main() {
       name: 'app_list_business_flows',
       arguments: { repoPath: realWorkspaceA },
     });
-    assert.equal(flowsLeft.structuredContent.flows.length, 3, '仅删索引必须保留所有业务路线');
+    assert.equal(flowsLeft.structuredContent.flows.length, 5, '仅删索引必须保留所有业务路线（含骨架）');
     assert.equal(
       flowsLeft.structuredContent.overview?.summary,
       '订单交易与库存履约示例系统',
       '仅删索引必须保留项目业务概览',
     );
+
+    // 验证批量深挖保存（atlas_save_business_flows）参数校验、骨架原地升级与跨进程文件锁并发安全性
+    const batchEmptyStepsReject = await client.callTool({
+      name: 'atlas_save_business_flows',
+      arguments: {
+        repoPath: realWorkspaceA,
+        flows: [
+          {
+            title: '空步骤批量校验拦截',
+            description: '验证批量接口同样拒绝空 steps 的 detailed 路线',
+            sourceKind: 'route',
+            sourceRef: 'GET /invalid-batch',
+            steps: [],
+          },
+        ],
+      },
+    });
+    assert.equal(batchEmptyStepsReject.isError, true, 'atlas_save_business_flows 必须拒绝空 steps');
+
+    const tradeWorkpackRes = await client.callTool({
+      name: 'atlas_get_module_workpack',
+      arguments: { repoPath: realWorkspaceA, domain: '交易' },
+    });
+    const cronOutline = tradeWorkpackRes.structuredContent.flows.find(
+      (f) => f.title === '超时未支付订单自动关闭',
+    );
+    assert.ok(cronOutline, '交易域工作包应包含残留待挖骨架「超时未支付订单自动关闭」');
+
+    const batchSaveRes = await client.callTool({
+      name: 'atlas_save_business_flows',
+      arguments: {
+        repoPath: realWorkspaceA,
+        flows: [
+          {
+            id: cronOutline.id,
+            title: '超时未支付订单自动关闭',
+            description: '每 5 分钟定时扫描超时未支付订单并释放库存',
+            domainPath: ['交易', '定时任务'],
+            actor: '定时任务',
+            triggerKind: 'cron',
+            sourceKind: 'symbol',
+            sourceRef: 'closeExpiredOrders',
+            steps: [
+              {
+                id: 'c1',
+                title: '定时关单扫描处理',
+                summary: 'OrderController.closeExpiredOrders 扫描超期未支付订单并关单',
+                lane: '定时任务',
+                confidence: 'verified',
+                codeRefs: [
+                  {
+                    symbolName: 'closeExpiredOrders',
+                    filePath: 'java-serve/src/main/java/com/demo/OrderController.java',
+                    line: 14,
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            title: '订单批量对账导出',
+            description: '新增一条批量保存路线并验证极简回执不含 steps',
+            domainPath: ['交易', '订单'],
+            actor: '财务',
+            triggerKind: 'ui_action',
+            sourceKind: 'route',
+            sourceRef: 'GET /orders/export',
+            steps: [
+              {
+                id: 'e1',
+                title: '查询并导出订单流水',
+                summary: '按订单状态过滤查询并导出结果',
+                lane: '后端服务',
+                confidence: 'inferred',
+                codeRefs: [
+                  {
+                    symbolName: 'OrderController',
+                    filePath: 'java-serve/src/main/java/com/demo/OrderController.java',
+                    line: 7,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(batchSaveRes.structuredContent.saved.length, 2);
+    assert.equal(batchSaveRes.structuredContent.saved[0].upgradedFromOutline, true);
+    assert.equal('steps' in batchSaveRes.structuredContent.saved[0], false, '批量保存回执不得回显 steps');
+    assert.equal(batchSaveRes.structuredContent.stats.outline, 0);
+    assert.equal(batchSaveRes.structuredContent.remainingDomains.length, 0);
+
+    // 启动第二个独立 MCP 进程连接同一 dataDir 与 sharedDir，验证双进程并发写锁零丢弃且无锁残留
+    const transport2 = new StdioClientTransport({
+      command: 'bash',
+      args: [INSTALL_BIN, `--data-dir=${dataDir}`],
+      cwd: INSTALL_DIR,
+      env: {
+        ...process.env,
+        GITNEXUS_HOME: gitnexusHome,
+        PLUGIN_DATA: dataDir,
+        DEV_ATLAS_SHARED_DIR: sharedDir,
+      },
+    });
+    const client2 = new Client({ name: 'dev-atlas-verifier-2', version: '1.0.0' });
+    const buildConcurrentFlow = (tag) => ({
+      title: `并发锁压测-${tag}`,
+      description: `验证跨进程并发保存不丢失 ${tag}`,
+      domainPath: ['并发测试'],
+      sourceKind: 'route',
+      sourceRef: `POST /concurrent/${tag}`,
+      steps: [
+        {
+          id: `s-${tag}`,
+          title: `处理 ${tag}`,
+          summary: `执行并发测试路线 ${tag}`,
+          confidence: 'verified',
+          codeRefs: [
+            {
+              symbolName: 'submitOrder',
+              filePath: 'src/order.ts',
+              line: 10,
+            },
+          ],
+        },
+      ],
+    });
+    try {
+      await client2.connect(transport2);
+      const concurrentCalls = [
+        ...['procA-1', 'procA-2', 'procA-3'].map((tag) =>
+          client.callTool({
+            name: 'atlas_save_business_flows',
+            arguments: { repoPath: realWorkspaceA, flows: [buildConcurrentFlow(tag)] },
+          }),
+        ),
+        ...['procB-1', 'procB-2', 'procB-3'].map((tag) =>
+          client2.callTool({
+            name: 'atlas_save_business_flows',
+            arguments: { repoPath: realWorkspaceA, flows: [buildConcurrentFlow(tag)] },
+          }),
+        ),
+      ];
+      await Promise.all(concurrentCalls);
+    } finally {
+      await client2.close().catch(() => undefined);
+    }
+
+    const afterConcurrentList = await client.callTool({
+      name: 'atlas_list_business_flows',
+      arguments: { repoPath: realWorkspaceA, compact: true },
+    });
+    for (const tag of ['procA-1', 'procA-2', 'procA-3', 'procB-1', 'procB-2', 'procB-3']) {
+      assert.ok(
+        afterConcurrentList.structuredContent.flows.some((f) => f.title === `并发锁压测-${tag}`),
+        `跨进程并发写锁必须完整保留路线「并发锁压测-${tag}」，绝不发生覆盖丢失`,
+      );
+    }
+    const flowDirEntries = await fs.readdir(path.join(sharedDir, 'flows'));
+    assert.equal(
+      flowDirEntries.some((entry) => entry.endsWith('.lock')),
+      false,
+      '并发写锁释放后严禁遗留 .lock 文件',
+    );
+    const groupsLockExists = await fs
+      .access(path.join(sharedDir, 'groups.json.lock'))
+      .then(() => true)
+      .catch(() => false);
+    assert.equal(groupsLockExists, false, '组合项目写锁释放后严禁遗留 groups.json.lock');
 
     const delAllRes = await client.callTool({
       name: 'app_delete_project',
@@ -1827,7 +2253,270 @@ async function main() {
       .catch(() => false);
     assert.ok(feStillExists && beStillExists, '解散组合项目绝不能删除成员文件夹自身的 .gitnexus 索引');
 
-    console.log('✅ Dev Atlas 全链路端到端验证通过（文件编辑/冲突检测/图谱扫描/路由映射/业务路线/两档删除/多文件夹组合全部正常）！');
+    // 10. 验证跨宿主共享存储（独立宿主 dataDir + 共享 sharedDir）与旧目录一次性无损迁移（删除后不复活）
+    const connectHostClient = async (name, hostDataDir, targetSharedDir) => {
+      await fs.mkdir(hostDataDir, { recursive: true });
+      await fs.mkdir(targetSharedDir, { recursive: true });
+      const t = new StdioClientTransport({
+        command: 'bash',
+        args: [INSTALL_BIN, `--data-dir=${hostDataDir}`],
+        cwd: INSTALL_DIR,
+        env: {
+          ...process.env,
+          GITNEXUS_HOME: gitnexusHome,
+          PLUGIN_DATA: hostDataDir,
+          DEV_ATLAS_SHARED_DIR: targetSharedDir,
+        },
+      });
+      const c = new Client({ name, version: '1.0.0' });
+      await c.connect(t);
+      return c;
+    };
+
+    // 10a. 模拟 Antigravity 与 Codex/Claude 各自拥有私有 dataDir，共用同一份 sharedDir
+    const hostADir = path.join(tempBase, 'host-antigravity-data');
+    const hostBDir = path.join(tempBase, 'host-codex-data');
+    const crossSharedDir = path.join(tempBase, 'cross-host-shared');
+    await fs.mkdir(hostADir, { recursive: true });
+    // 先往 Host A 写入私有 active-workspace.json，确认不串台给 Host B
+    execFileSync('bash', [TRACK_HOOK_BIN], {
+      input: JSON.stringify({
+        conversationId: 'conv-host-a-only',
+        workspacePaths: [realWorkspaceB],
+        cwd: realWorkspaceB,
+      }),
+      env: { ...process.env, PLUGIN_ROOT: INSTALL_DIR, PLUGIN_DATA: hostADir },
+      encoding: 'utf8',
+    });
+
+    const hostAClient = await connectHostClient('host-a', hostADir, crossSharedDir);
+    try {
+      await hostAClient.callTool({
+        name: 'atlas_save_project_overview',
+        arguments: {
+          repoPath: realWorkspaceA,
+          summary: '跨宿主共享项目概览',
+          problemSolved: '验证任意宿主都能读到同一份业务路线与概览',
+          actors: ['开发者'],
+          modules: [
+            { name: '订单模块', path: 'src', role: 'backend', summary: '处理下单逻辑' },
+          ],
+        },
+      });
+      await hostAClient.callTool({
+        name: 'atlas_save_business_flow',
+        arguments: {
+          repoPath: realWorkspaceA,
+          title: '跨宿主共享业务路线',
+          description: '在宿主 A 保存后，宿主 B 必须立即可见',
+          domainPath: ['共享域'],
+          sourceKind: 'route',
+          sourceRef: 'POST /shared/flow',
+          steps: [
+            {
+              id: 'shared-s1',
+              title: '提交订单',
+              summary: '调用 submitOrder',
+              confidence: 'verified',
+              codeRefs: [{ symbolName: 'submitOrder', filePath: 'src/order.ts', line: 10 }],
+            },
+          ],
+        },
+      });
+      await hostAClient.callTool({
+        name: 'app_save_workspace_group',
+        arguments: {
+          name: '跨宿主同步组合',
+          folders: [
+            { path: realSplitFe, alias: 'web-fe' },
+            { path: realSplitBe, alias: 'java-be' },
+          ],
+        },
+      });
+      await hostAClient.callTool({
+        name: 'app_update_prefs',
+        arguments: { mdViewMode: 'preview', showIgnored: true },
+      });
+    } finally {
+      await hostAClient.close().catch(() => undefined);
+    }
+
+    const hostBClient = await connectHostClient('host-b', hostBDir, crossSharedDir);
+    try {
+      const hostBFlows = await hostBClient.callTool({
+        name: 'atlas_list_business_flows',
+        arguments: { repoPath: realWorkspaceA },
+      });
+      assert.equal(
+        hostBFlows.structuredContent.overview?.summary,
+        '跨宿主共享项目概览',
+        '宿主 B 必须读取到宿主 A 保存的项目概览',
+      );
+      assert.ok(
+        hostBFlows.structuredContent.flows.some((f) => f.title === '跨宿主共享业务路线'),
+        '宿主 B 必须读取到宿主 A 保存的业务路线',
+      );
+
+      const hostBWorkspaces = await hostBClient.callTool({
+        name: 'atlas_list_workspaces',
+        arguments: {},
+      });
+      assert.ok(
+        hostBWorkspaces.structuredContent.workspaceGroups.some((g) => g.name === '跨宿主同步组合'),
+        '宿主 B 必须读取到宿主 A 创建的多文件夹组合项目',
+      );
+      assert.equal(
+        hostBWorkspaces.structuredContent.activeWorkspaces.includes(realWorkspaceB),
+        false,
+        '宿主 A 的 active-workspace.json 绝不能串台到宿主 B',
+      );
+
+      const hostBState = await hostBClient.callTool({ name: 'app_get_state', arguments: {} });
+      assert.equal(
+        hostBState.structuredContent.mdViewMode,
+        'split',
+        '宿主私有 UI 偏好必须各自隔离（宿主 B 应保持默认 split）',
+      );
+      assert.equal(hostBState.structuredContent.showIgnored, false);
+    } finally {
+      await hostBClient.close().catch(() => undefined);
+    }
+
+    // 10b. 验证旧宿主私有目录一次性迁移，且用户删除后重启不会从旧目录再次复活
+    const legacyHostDir = path.join(tempBase, 'legacy-host-data');
+    const legacySharedDir = path.join(tempBase, 'legacy-migrated-shared');
+    const legacyRepo = path.join(tempBase, 'legacy-repo');
+    await fs.mkdir(path.join(legacyHostDir, 'flows'), { recursive: true });
+    await fs.mkdir(legacyRepo, { recursive: true });
+    const realLegacyRepo = await fs.realpath(legacyRepo);
+    const legacyRepoKey = createHash('sha256').update(realLegacyRepo).digest('hex').slice(0, 16);
+
+    await fs.writeFile(
+      path.join(legacyHostDir, 'flows', `${legacyRepoKey}.json`),
+      JSON.stringify(
+        {
+          repoPath: realLegacyRepo,
+          repoName: 'legacy-repo',
+          updatedAt: '2026-11-26T10:00:00.000Z',
+          overview: {
+            summary: '历史遗留概览',
+            problemSolved: '测试旧目录自动迁入共享目录',
+            actors: ['老用户'],
+            modules: [],
+            updatedAt: '2026-11-26T10:00:00.000Z',
+          },
+          flows: [
+            {
+              id: 'legacy-flow-1',
+              repoPath: realLegacyRepo,
+              title: '历史业务路线',
+              description: '应自动迁移至共享目录',
+              tags: [],
+              domainPath: ['历史域'],
+              sourceKind: 'manual',
+              sourceRef: 'legacy-entry',
+              detailLevel: 'detailed',
+              steps: [
+                {
+                  id: 'ls-1',
+                  title: '历史步骤',
+                  summary: '旧目录迁移验证步骤',
+                  codeRefs: [],
+                },
+              ],
+              edges: [],
+              createdAt: '2026-11-26T10:00:00.000Z',
+              updatedAt: '2026-11-26T10:00:00.000Z',
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(legacyHostDir, 'state.json'),
+      JSON.stringify(
+        {
+          lastRoot: realLegacyRepo,
+          recentRoots: [realLegacyRepo],
+          workspaceGroups: [
+            {
+              id: 'legacy-group-1',
+              name: '历史遗留组合',
+              folders: [{ path: realSplitFe, alias: 'web-fe' }],
+              createdAt: '2026-11-26T10:00:00.000Z',
+              updatedAt: '2026-11-26T10:00:00.000Z',
+            },
+          ],
+          mdViewMode: 'edit',
+          showIgnored: false,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const migClient1 = await connectHostClient('mig-1', legacyHostDir, legacySharedDir);
+    try {
+      const migratedFlows = await migClient1.callTool({
+        name: 'atlas_list_business_flows',
+        arguments: { repoPath: realLegacyRepo },
+      });
+      assert.equal(migratedFlows.structuredContent.overview?.summary, '历史遗留概览');
+      assert.ok(migratedFlows.structuredContent.flows.some((f) => f.id === 'legacy-flow-1'));
+
+      const migratedWorkspaces = await migClient1.callTool({
+        name: 'atlas_list_workspaces',
+        arguments: {},
+      });
+      assert.ok(
+        migratedWorkspaces.structuredContent.workspaceGroups.some((g) => g.id === 'legacy-group-1'),
+        '旧 state.json 中的组合项目必须自动迁入共享目录',
+      );
+
+      // 删除迁入的业务路线与组合项目，确认旧目录后续不再复活
+      await migClient1.callTool({
+        name: 'app_delete_project',
+        arguments: { repoPath: realLegacyRepo, mode: 'all' },
+      });
+      await migClient1.callTool({
+        name: 'app_delete_workspace_group',
+        arguments: { groupId: 'legacy-group-1', deleteFlows: false },
+      });
+    } finally {
+      await migClient1.close().catch(() => undefined);
+    }
+
+    const migClient2 = await connectHostClient('mig-2', legacyHostDir, legacySharedDir);
+    try {
+      const afterRestartFlows = await migClient2.callTool({
+        name: 'atlas_list_business_flows',
+        arguments: { repoPath: realLegacyRepo },
+      });
+      assert.equal(
+        afterRestartFlows.structuredContent.flows.length,
+        0,
+        '已删除的迁入业务路线在重启后绝不能从旧目录再次复活',
+      );
+      assert.equal(afterRestartFlows.structuredContent.overview, null);
+
+      const afterRestartWorkspaces = await migClient2.callTool({
+        name: 'atlas_list_workspaces',
+        arguments: {},
+      });
+      assert.equal(
+        afterRestartWorkspaces.structuredContent.workspaceGroups.some((g) => g.id === 'legacy-group-1'),
+        false,
+        '已删除的迁入组合项目在重启后绝不能从旧 state.json 再次复活',
+      );
+    } finally {
+      await migClient2.close().catch(() => undefined);
+    }
+
+    console.log('✅ Dev Atlas 全链路端到端验证通过（文件编辑/冲突检测/图谱扫描/路由映射/业务路线/两档删除/多文件夹组合/跨宿主共享与迁移全部正常）！');
   } finally {
     await client.close().catch(() => undefined);
     await fs.rm(tempBase, { recursive: true, force: true });

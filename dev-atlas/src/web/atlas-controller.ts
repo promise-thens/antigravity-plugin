@@ -43,6 +43,25 @@ function normalizeRelPath(rawPath?: string): string {
   return (rawPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
 }
 
+/** 判断业务路线是否仍处于待深挖骨架状态 */
+function isFlowOutline(flow: BusinessFlow): boolean {
+  return flow.detailLevel === 'outline' || (!flow.detailLevel && flow.steps.length === 0);
+}
+
+/** 汇总业务路线列表的已深挖/待深挖进度与百分比 */
+function computeFlowProgress(flows: BusinessFlow[]): {
+  total: number;
+  detailed: number;
+  outline: number;
+  pct: number;
+} {
+  const total = flows.length;
+  const outline = flows.filter(isFlowOutline).length;
+  const detailed = total - outline;
+  const pct = total > 0 ? Math.round((detailed / total) * 100) : 0;
+  return { total, detailed, outline, pct };
+}
+
 type SymbolTarget = { uid?: string; name?: string; filePath?: string; previewLine?: number };
 type GraphSelection =
   | ({ kind: 'symbol' } & SymbolTarget)
@@ -276,9 +295,13 @@ export class AtlasController {
   private readonly btnNewBusinessFlow = el<HTMLButtonElement>('btn-new-business-flow');
   private readonly btnExportBizTree = el<HTMLButtonElement>('btn-export-biz-tree');
   private readonly btnAiDiscoverProject = el<HTMLButtonElement>('btn-ai-discover-project');
+  private readonly btnBizDeepenNext = el<HTMLButtonElement>('btn-biz-deepen-next');
   private readonly btnBizSyncStale = el<HTMLButtonElement>('btn-biz-sync-stale');
   private readonly btnBizToggleSteps = el<HTMLButtonElement>('btn-biz-toggle-steps');
   private readonly btnBizFit = el<HTMLButtonElement>('btn-biz-fit');
+  private readonly bizCoverageStrip = el<HTMLDivElement>('biz-coverage-strip');
+  private readonly bizCoverageBar = el<HTMLProgressElement>('biz-coverage-bar');
+  private readonly bizCoverageText = el<HTMLSpanElement>('biz-coverage-text');
   private readonly bizSearchInput = el<HTMLInputElement>('biz-search-input');
   private readonly bizList = el<HTMLDivElement>('biz-list');
   private readonly bizGraphTitle = el<HTMLElement>('biz-graph-title');
@@ -362,6 +385,8 @@ export class AtlasController {
   // 节点右键上下文菜单与左侧业务大纲容器引用
   private readonly atlasContextMenu = el<HTMLDivElement>('atlas-context-menu');
   private readonly atlasCtxTitle = el<HTMLDivElement>('atlas-ctx-title');
+  private readonly atlasCtxDeepen = el<HTMLButtonElement>('atlas-ctx-deepen');
+  private readonly atlasCtxSepDeepen = el<HTMLHRElement>('atlas-ctx-sep-deepen');
   private readonly atlasCtxResearchWrap = el<HTMLDivElement>('atlas-ctx-research-wrap');
   private readonly atlasCtxSepExtra = el<HTMLHRElement>('atlas-ctx-sep-extra');
   private readonly atlasCtxOpenSource = el<HTMLButtonElement>('atlas-ctx-open-source');
@@ -551,6 +576,7 @@ export class AtlasController {
     this.stackView.render(null);
     this.bizMindMap.render(null);
     this.syncToggleStepsButton();
+    this.syncBusinessCoverageUi();
     this.updateIndexStatusPill();
   }
 
@@ -2030,6 +2056,7 @@ export class AtlasController {
       this.renderBusinessReadPane();
       this.syncToggleStepsButton();
       this.syncStaleFlowsButton();
+      this.syncBusinessCoverageUi();
       return;
     }
 
@@ -2075,6 +2102,7 @@ export class AtlasController {
     this.renderBusinessReadPane();
     this.syncToggleStepsButton();
     this.syncStaleFlowsButton();
+    this.syncBusinessCoverageUi();
   }
 
   /** 在导图树中查找指定节点 */
@@ -2115,6 +2143,29 @@ export class AtlasController {
     this.btnBizSyncStale.hidden = staleCount === 0;
     if (staleCount > 0) {
       this.btnBizSyncStale.textContent = `🔄 同步变更 (${staleCount})`;
+    }
+  }
+
+  /** 同步顶栏全局深挖覆盖率进度条与意外中断时的「断点续挖」按钮（平时默认隐藏） */
+  private syncBusinessCoverageUi(): void {
+    const { total, detailed, outline, pct } = computeFlowProgress(this.businessFlows);
+    if (total === 0) {
+      this.bizCoverageStrip.hidden = true;
+      this.btnBizDeepenNext.hidden = true;
+      return;
+    }
+    this.bizCoverageStrip.hidden = false;
+    this.bizCoverageBar.max = total;
+    this.bizCoverageBar.value = detailed;
+    this.bizCoverageBar.classList.toggle('is-complete', outline === 0);
+    this.bizCoverageText.textContent =
+      outline === 0
+        ? `已完整深挖 (${total}/${total})`
+        : `已深挖 ${detailed} / ${total} (${pct}%) · 残留 ${outline} 项未完成`;
+    // 平时全自动 100% 跑完默认不展示；仅在意外中断仍残留 outline 骨架时自动浮现断点续挖
+    this.btnBizDeepenNext.hidden = outline === 0;
+    if (outline > 0) {
+      this.btnBizDeepenNext.textContent = `🔁 断点续挖 (${outline})`;
     }
   }
 
@@ -2374,6 +2425,12 @@ export class AtlasController {
       ...(entryLabel ? { entryLabel } : {}),
       sourceKind: flow.sourceKind,
       sourceRef: flow.sourceRef,
+      ...(overrides.steps && overrides.steps.length > 0
+        ? { detailLevel: 'detailed' as const }
+        : flow.detailLevel
+          ? { detailLevel: flow.detailLevel }
+          : {}),
+      ...(flow.entryRefs && flow.entryRefs.length > 0 ? { entryRefs: flow.entryRefs } : {}),
       steps: overrides.steps ?? flow.steps,
       edges: overrides.edges ?? flow.edges,
     };
@@ -2498,24 +2555,132 @@ export class AtlasController {
           card.appendChild(modSec);
         }
       }
+
+      // 展示全局深挖覆盖率与按顶层业务域分组的一键深挖入口
+      if (this.businessFlows.length > 0) {
+        const allProg = computeFlowProgress(this.businessFlows);
+        const covSec = document.createElement('div');
+        covSec.className = 'biz-read-section';
+        const covTitle = document.createElement('div');
+        covTitle.className = 'inspector-section-title';
+        covTitle.textContent = `全仓模块覆盖进度（${allProg.detailed}/${allProg.total}）`;
+        covSec.appendChild(covTitle);
+
+        const globalCard = document.createElement('div');
+        globalCard.className = 'biz-domain-progress-card';
+        const gHead = document.createElement('div');
+        gHead.className = 'biz-domain-progress-head';
+        const gText = document.createElement('span');
+        gText.textContent =
+          allProg.outline === 0
+            ? `已全部深挖 ${allProg.total} 项业务功能`
+            : `已深挖 ${allProg.detailed} 项，残留 ${allProg.outline} 项未完成（${allProg.pct}%）`;
+        gHead.appendChild(gText);
+        const gBar = document.createElement('progress');
+        gBar.className = `biz-progress is-wide${allProg.outline === 0 ? ' is-complete' : ''}`;
+        gBar.max = Math.max(1, allProg.total);
+        gBar.value = allProg.detailed;
+        gBar.setAttribute('aria-label', '全仓业务深挖覆盖率');
+        globalCard.append(gHead, gBar);
+        covSec.appendChild(globalCard);
+
+        const topBuckets = new Map<string, BusinessFlow[]>();
+        for (const f of this.businessFlows) {
+          const topName = f.domainPath?.[0]?.trim() || '未分组业务';
+          const arr = topBuckets.get(topName);
+          if (arr) arr.push(f);
+          else topBuckets.set(topName, [f]);
+        }
+        const sortedBuckets = Array.from(topBuckets.entries()).sort((a, b) => {
+          const pa = computeFlowProgress(a[1]);
+          const pb = computeFlowProgress(b[1]);
+          if (pb.outline !== pa.outline) return pb.outline - pa.outline;
+          return pb.total - pa.total;
+        });
+
+        for (const [domainName, domainItems] of sortedBuckets) {
+          const dProg = computeFlowProgress(domainItems);
+          const row = document.createElement('div');
+          row.className = 'biz-domain-row';
+          const top = document.createElement('div');
+          top.className = 'biz-domain-row-top';
+          const nameEl = document.createElement('span');
+          nameEl.className = 'biz-domain-row-title';
+          nameEl.textContent = domainName;
+          const metaEl = document.createElement('div');
+          metaEl.className = 'biz-domain-row-meta';
+          const countSpan = document.createElement('span');
+          countSpan.textContent = `${dProg.detailed}/${dProg.total}`;
+          const deepBtn = document.createElement('button');
+          deepBtn.type = 'button';
+          deepBtn.className = `btn-xs${dProg.outline > 0 ? ' btn-primary' : ''}`;
+          deepBtn.textContent = dProg.outline > 0 ? `🔁 续挖 (${dProg.outline})` : '补全复查';
+          deepBtn.addEventListener('click', () => void this.dispatchDeepenDomain([domainName]));
+          metaEl.append(countSpan, deepBtn);
+          top.append(nameEl, metaEl);
+
+          const bar = document.createElement('progress');
+          bar.className = `biz-progress is-wide${dProg.outline === 0 ? ' is-complete' : ''}`;
+          bar.max = Math.max(1, dProg.total);
+          bar.value = dProg.detailed;
+          bar.setAttribute('aria-label', `${domainName} 深挖进度`);
+          row.append(top, bar);
+          covSec.appendChild(row);
+        }
+        card.appendChild(covSec);
+      }
+
       this.bizReadPane.appendChild(card);
       return;
     }
 
-    // 2. 业务模块节点：展示该模块下的业务功能清单，点击直跳
+    // 2. 业务模块节点：展示本模块深挖进度、一键补全/深挖入口及功能清单
     if (node.kind === 'domain') {
       const card = document.createElement('div');
       card.className = 'biz-read-card';
       const domainPath = node.domainPath || [node.title];
       const domainFlows = this.flowsUnderDomain(domainPath);
+      const domainProg = computeFlowProgress(domainFlows);
 
+      const head = document.createElement('div');
+      head.className = 'biz-read-head';
+      const titleBox = document.createElement('div');
       const crumb = document.createElement('div');
       crumb.className = 'biz-read-crumb';
       crumb.textContent = `业务模块 · ${domainPath.join(' / ')}`;
       const title = document.createElement('h3');
       title.className = 'biz-read-title';
       title.textContent = `${node.title}（${domainFlows.length} 项业务）`;
-      card.append(crumb, title);
+      titleBox.append(crumb, title);
+
+      const deepenBtn = document.createElement('button');
+      deepenBtn.type = 'button';
+      deepenBtn.className = 'btn-xs btn-primary';
+      deepenBtn.textContent =
+        domainProg.outline > 0 ? `🔁 AI 断点续挖本模块 (${domainProg.outline})` : '✨ AI 补全/复查';
+      deepenBtn.addEventListener('click', () => void this.dispatchDeepenDomain(domainPath));
+      head.append(titleBox, deepenBtn);
+      card.appendChild(head);
+
+      const progCard = document.createElement('div');
+      progCard.className = 'biz-domain-progress-card';
+      const pHead = document.createElement('div');
+      pHead.className = 'biz-domain-progress-head';
+      const pText = document.createElement('span');
+      pText.textContent =
+        domainProg.outline === 0
+          ? `本模块 ${domainProg.total} 项功能已全部深挖`
+          : `已深挖 ${domainProg.detailed} / ${domainProg.total} 项（残留 ${domainProg.outline} 项未完成）`;
+      const pPct = document.createElement('strong');
+      pPct.textContent = `${domainProg.pct}%`;
+      pHead.append(pText, pPct);
+      const pBar = document.createElement('progress');
+      pBar.className = `biz-progress is-wide${domainProg.outline === 0 ? ' is-complete' : ''}`;
+      pBar.max = Math.max(1, domainProg.total);
+      pBar.value = domainProg.detailed;
+      pBar.setAttribute('aria-label', `${node.title} 深挖进度`);
+      progCard.append(pHead, pBar);
+      card.appendChild(progCard);
 
       const listSec = document.createElement('div');
       listSec.className = 'biz-read-section';
@@ -2530,6 +2695,26 @@ export class AtlasController {
         d.className = 'biz-step-summary-desc';
         d.textContent = f.description;
         itemBtn.append(t, d);
+
+        const miniTags = document.createElement('div');
+        miniTags.className = 'biz-mini-tags';
+        const tag = document.createElement('span');
+        if (isFlowOutline(f)) {
+          tag.className = 'biz-tree-outline-tag';
+          tag.textContent = '待深挖骨架';
+        } else {
+          tag.className = 'biz-mini-tag';
+          tag.textContent = `已深挖 · ${f.steps.length} 步`;
+        }
+        miniTags.appendChild(tag);
+        if (f.stale) {
+          const staleTag = document.createElement('span');
+          staleTag.className = 'biz-mini-tag is-warn';
+          staleTag.textContent = '源码已变';
+          miniTags.appendChild(staleTag);
+        }
+        itemBtn.appendChild(miniTags);
+
         itemBtn.addEventListener('click', () => {
           this.ensureDomainExpanded(f.domainPath || []);
           const flowNodeId = `flow:${f.id}`;
@@ -2630,6 +2815,10 @@ export class AtlasController {
 
       const badgeRow = document.createElement('div');
       badgeRow.className = 'biz-badge-row';
+      const flowIsOutline = isFlowOutline(flow);
+      if (flowIsOutline) {
+        badgeRow.appendChild(this.createBizBadge('待深挖骨架', 'is-info'));
+      }
       if (flow.triggerKind && BIZ_TRIGGER_LABELS[flow.triggerKind]) {
         badgeRow.appendChild(this.createBizBadge(BIZ_TRIGGER_LABELS[flow.triggerKind], 'is-info'));
       }
@@ -2654,6 +2843,25 @@ export class AtlasController {
         meta.className = 'biz-read-meta';
         meta.textContent = `触发入口：${flow.entryLabel}`;
         card.appendChild(meta);
+      }
+
+      if (flowIsOutline) {
+        const outlineBanner = document.createElement('div');
+        outlineBanner.className = 'biz-outline-banner';
+        const outlineMsg = document.createElement('div');
+        outlineMsg.className = 'biz-stale-msg';
+        outlineMsg.textContent =
+          '当前仅登记了功能骨架，尚未读取真实源码拆解步骤、数据表字段与计算口径。';
+        const outlineActions = document.createElement('div');
+        outlineActions.className = 'biz-stale-actions';
+        const deepBtn = document.createElement('button');
+        deepBtn.type = 'button';
+        deepBtn.className = 'btn-xs btn-primary';
+        deepBtn.textContent = '✨ AI 深挖此功能源码';
+        deepBtn.addEventListener('click', () => void this.dispatchDeepenFlow(flow));
+        outlineActions.appendChild(deepBtn);
+        outlineBanner.append(outlineMsg, outlineActions);
+        card.appendChild(outlineBanner);
       }
 
       if (flow.stale) {
@@ -2734,8 +2942,12 @@ export class AtlasController {
         card.appendChild(stepSec);
       }
 
-      // 汇总当前业务涉及的核心源码入口（去重）
+      // 汇总当前业务涉及的核心源码入口（包含骨架 entryRefs 与步骤 codeRefs 并去重）
       const uniqueRefs = new Map<string, BusinessCodeRef>();
+      for (const r of flow.entryRefs || []) {
+        const key = `${r.filePath}:${r.symbolName}:${r.line || 0}`;
+        if (!uniqueRefs.has(key)) uniqueRefs.set(key, r);
+      }
       for (const s of flow.steps) {
         for (const r of s.codeRefs || []) {
           const key = `${r.filePath}:${r.symbolName}:${r.line || 0}`;
@@ -3552,6 +3764,7 @@ export class AtlasController {
     this.btnViewStack.addEventListener('click', () => this.setCodeDisplayView('stack'));
 
     this.btnBizFit.addEventListener('click', () => this.bizMindMap.fitView());
+    this.btnBizDeepenNext.addEventListener('click', () => void this.dispatchDeepenNextBatch());
     this.btnBizSyncStale.addEventListener('click', () => {
       const staleFlows = this.businessFlows.filter((f) => f.stale);
       if (staleFlows.length > 0) {
@@ -3739,25 +3952,29 @@ export class AtlasController {
       const groupHint = this.activeGroup
         ? `（多文件夹组合「${this.activeGroup.name}」，成员：${this.activeGroup.folders.map((f) => `${f.alias} -> ${f.path}`).join('；')}）`
         : '';
+      // 派发「总—分—总」100% 全自动业务梳理指令：全仓骨架 -> 干净模块子代理聚类读源码批量落盘 -> 跨模块缝合终审
       const prompt = [
-        `请用 Dev Atlas 帮助新接手的开发与后续 AI 工具梳理项目 \`${this.activeRepoPath}\`${groupHint} 的完整业务全貌与前后端代码口径：`,
-        `1. 先调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}")\` 获取自动识别的前后端子目录、跨端已配对/未配对接口以及定时任务/事件入口；`,
-        `2. 结合主要入口源码与文档，调用 \`atlas_save_project_overview(repoPath="${this.activeRepoPath}", ...)\` 写清项目一句话定位、解决什么问题、主要角色与各子目录模块分工；`,
-        `3. 针对核心业务动作（含前端重交互/Canvas/实时测算页面与后端定时任务/事件暗线），追通真实源码并用 \`atlas_save_business_flow(repoPath="${this.activeRepoPath}", ...)\` 沉淀进业务思维导图；每一步按源码依据填清 \`dataSources\`、\`inputs\`、\`outputs\`、\`formula\`、\`rules\`、\`uiEffect\` 与带路径的 \`codeRefs\`；`,
-        `4. 禁止使用空壳步骤名，前后端字段契约差异或源码缺口标 \`unconfirmed\` 并写明 \`evidenceNote\`，最后打开 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 展示。`,
+        `请用 Dev Atlas 为项目 \`${this.activeRepoPath}\`${groupHint} 执行「总—分—总」100% 全自动业务逻辑树梳理（必须全量挖通至 \`outline === 0\`，严禁只挖 1~2 个模块停手或靠摘要臆测）：`,
+        '',
+        '【阶段 1（总）：全局测绘 + 100% 骨架落盘 + 全局共识卡】',
+        `1. 先调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}", includeRouteDetails=false)\` 获取未截断的 \`moduleBuckets\`、\`frontendPages\` 与 \`inventoryStats\`，结合前端路由/菜单与公共约定文件，调用 \`atlas_save_project_overview\` 保存项目定位、角色与模块分工；`,
+        '2. 规划统一稳定的 `domainPath`，分批调用 `atlas_save_business_outlines`（每批 20~40 条）将全仓接口、纯前端交互页面与 `backgroundEntries` 100% 登记为 `outline` 骨架，并复核覆盖率确保不漏业务模块；',
+        '3. 提炼不超过 300 字的「全局共识卡」（统一术语词表、核心实体/表命名、全局鉴权与网关前缀、已知跨模块事件线索），供各模块深挖共用；',
+        '',
+        '【阶段 2（分）：干净上下文按模块自动深挖（并发上限 3，遇限流或单线程降级串行）】',
+        `4. 调用 \`atlas_get_module_workpack(repoPath="${this.activeRepoPath}")\` 获取待挖域队列 \`pendingDomains\`；支持子代理编排的宿主每批最多并发 3 个干净上下文模块子代理（遇限流或单线程宿主自动降级为无状态逐模块串行循环）；`,
+        '5. 每个模块通过 `atlas_get_module_workpack` 取得待挖 `flows` 与 `clusteredFiles`，优先按 `clusteredFiles` 聚类一次通读共享源码并结合 `atlas_inspect_route` 实锤每一步的 `dataSources`、`inputs`、`outputs`、`formula`、`rules`、`uiEffect`、`codeRefs` 与 `confidence`，携带原 `id` 批量调用 `atlas_save_business_flows` 升级落盘，仅向主控回传 3 行精炼战报（完成数、跨模块边、`unconfirmed` 缺口）；',
+        '',
+        '【阶段 3（总）：跨模块缝合与 100% 终审验收】',
+        `6. 调用 \`atlas_list_business_flows(repoPath="${this.activeRepoPath}", compact=true)\` 核验 \`stats.outline === 0\`（有残余则补跑），结合各模块跨模块边与缺口清单完成去重缝合；`,
+        `7. 最后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 展示，并输出完整【模块覆盖对账表】（\`outline\` 全部清零）与【跨模块联动及待确认风险汇总】。`,
       ].join('\n');
 
-      if (this.bridge.canSendMessage()) {
-        const sent = await this.bridge.sendMessage(prompt);
-        if (sent) {
-          this.callbacks.showToast('已派发 AI 全仓梳理任务，完成后将更新思维导图', 'success');
-          return;
-        }
-      }
-
-      this.modalExportTitle.textContent = '复制下方指令发给对话即可梳理全仓业务思维导图';
-      this.modalExportText.value = prompt;
-      this.modalExport.showModal();
+      await this.sendAiPromptOrCopy(
+        prompt,
+        '已派发 AI 全仓 100% 全自动业务梳理任务',
+        '复制下方指令发给对话即可 100% 自动梳理全仓业务思维导图',
+      );
     };
 
     this.btnAiDiscoverProject.addEventListener('click', () => void triggerAiDiscover());
@@ -4242,6 +4459,10 @@ export class AtlasController {
         void this.dispatchResearch(target, angle);
         return;
       }
+      if (action === 'deepen-business') {
+        void this.dispatchDeepenTarget(target);
+        return;
+      }
       if (action === 'research-default') {
         void this.dispatchResearch(target, 'deep');
         return;
@@ -4310,6 +4531,8 @@ export class AtlasController {
     this.activeContextTarget = target;
     this.atlasCtxTitle.textContent = this.formatContextTitle(target);
 
+    this.configureDeepenMenuItem(target);
+
     const sourceLoc = this.getTargetSourceLocation(target);
     this.atlasCtxSepExtra.hidden = !sourceLoc;
     this.atlasCtxOpenSource.hidden = !sourceLoc;
@@ -4371,16 +4594,205 @@ export class AtlasController {
         : null;
     }
     if (target.source === 'biz-outline-flow') {
-      const ref = target.flow.steps.find((s) => s.codeRefs?.[0]?.filePath)?.codeRefs?.[0];
+      const ref =
+        target.flow.steps.find((s) => s.codeRefs?.[0]?.filePath)?.codeRefs?.[0] ??
+        target.flow.entryRefs?.[0];
       return ref ? { filePath: ref.filePath, line: ref.line } : null;
     }
     if (target.source === 'biz-mindmap' || target.source === 'biz-outline') {
       const stepRef = target.node.step?.codeRefs?.[0];
       if (stepRef) return { filePath: stepRef.filePath, line: stepRef.line };
-      const flowRef = target.node.flow?.steps.find((s) => s.codeRefs?.[0]?.filePath)?.codeRefs?.[0];
+      const flowRef =
+        target.node.flow?.steps.find((s) => s.codeRefs?.[0]?.filePath)?.codeRefs?.[0] ??
+        target.node.flow?.entryRefs?.[0];
       if (flowRef) return { filePath: flowRef.filePath, line: flowRef.line };
     }
     return null;
+  }
+
+  /** 根据右键目标动态决定是否展示「AI 补全/断点续挖」菜单项 */
+  private configureDeepenMenuItem(target: AtlasContextTarget): void {
+    let label = '';
+    if (target.source === 'biz-outline-root') {
+      const { outline } = computeFlowProgress(this.businessFlows);
+      label = outline > 0 ? `🔁 断点续挖全仓 (${outline})` : '⛏️ AI 全仓补漏复查';
+    } else if (target.source === 'biz-outline-domain') {
+      const segs = target.domainPath.split('/').map((s) => s.trim()).filter(Boolean);
+      const { outline } = computeFlowProgress(this.flowsUnderDomain(segs));
+      label = outline > 0 ? `🔁 AI 续挖/补全本模块 (${outline})` : '⛏️ AI 补全/复查本模块';
+    } else if (target.source === 'biz-outline-flow') {
+      if (isFlowOutline(target.flow)) {
+        label = '⛏️ AI 深挖此功能源码';
+      }
+    } else if (target.source === 'biz-mindmap' || target.source === 'biz-outline') {
+      if (target.node.kind === 'root') {
+        const { outline } = computeFlowProgress(this.businessFlows);
+        label = outline > 0 ? `🔁 断点续挖全仓 (${outline})` : '⛏️ AI 全仓补漏复查';
+      } else if (target.node.kind === 'domain') {
+        const segs = target.node.domainPath || [target.node.title];
+        const { outline } = computeFlowProgress(this.flowsUnderDomain(segs));
+        label = outline > 0 ? `🔁 AI 续挖/补全本模块 (${outline})` : '⛏️ AI 补全/复查本模块';
+      } else if (target.node.kind === 'flow' && target.node.flow && isFlowOutline(target.node.flow)) {
+        label = '⛏️ AI 深挖此功能源码';
+      }
+    }
+
+    this.atlasCtxDeepen.hidden = !label;
+    this.atlasCtxSepDeepen.hidden = !label;
+    if (label) {
+      this.atlasCtxDeepen.textContent = label;
+    }
+  }
+
+  /** 统一派发 AI 指令，并在不支持直接发消息的独立视图中自动弹窗复制兜底 */
+  private async sendAiPromptOrCopy(
+    prompt: string,
+    toastMsg: string,
+    fallbackModalTitle: string,
+  ): Promise<void> {
+    if (this.bridge.canSendMessage()) {
+      try {
+        const sent = await this.bridge.sendMessage(prompt);
+        if (sent) {
+          this.callbacks.showToast(toastMsg, 'success');
+          return;
+        }
+      } catch {
+        // 发送失败时降级到剪贴板+弹窗，确保不丢失生成好的指令
+      }
+    }
+    await this.copyTextToClipboard(prompt, '当前宿主不支持直接发送消息，已复制任务指令');
+    this.modalExportTitle.textContent = fallbackModalTitle;
+    this.modalExportText.value = prompt;
+    this.modalExport.showModal();
+  }
+
+  /** 响应右键菜单中的「AI 补全/深挖」操作 */
+  private async dispatchDeepenTarget(target: AtlasContextTarget): Promise<void> {
+    if (target.source === 'biz-outline-domain') {
+      const segs = target.domainPath.split('/').map((s) => s.trim()).filter(Boolean);
+      await this.dispatchDeepenDomain(segs);
+      return;
+    }
+    if (target.source === 'biz-outline-flow') {
+      await this.dispatchDeepenFlow(target.flow);
+      return;
+    }
+    if (target.source === 'biz-outline-root') {
+      await this.dispatchDeepenNextBatch(true);
+      return;
+    }
+    if (target.source === 'biz-mindmap' || target.source === 'biz-outline') {
+      if (target.node.kind === 'domain') {
+        await this.dispatchDeepenDomain(target.node.domainPath || [target.node.title]);
+      } else if (target.node.kind === 'flow' && target.node.flow) {
+        await this.dispatchDeepenFlow(target.node.flow);
+      } else if (target.node.kind === 'root') {
+        await this.dispatchDeepenNextBatch(true);
+      }
+    }
+  }
+
+  /** 派发全自动「断点续挖」任务：从意外中断处领取全部残余待挖模块直至 100% 完成（支持并发上限 3 / 自动降级串行） */
+  private async dispatchDeepenNextBatch(includeAudit = false): Promise<void> {
+    if (!this.activeRepoPath) return;
+    const outlineFlows = this.businessFlows.filter(isFlowOutline);
+    if (outlineFlows.length === 0) {
+      const prompt = [
+        `请用 Dev Atlas 对项目 \`${this.activeRepoPath}\` 做一次全仓漏项核查与补齐：`,
+        `1. 调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}", includeRouteDetails=false)\` 对照 \`moduleBuckets\` 中的 \`uncoveredEntries\` 与 \`frontendPages\`；`,
+        '2. 若发现遗漏模块或纯前端功能页面，先用 `atlas_save_business_outlines` 补全登记，再通过 `atlas_get_module_workpack` 领取并按 `clusteredFiles` 读源码，调用 `atlas_save_business_flows` 批量升级为 `detailed`（已深挖路线绝不重复覆盖）；',
+        `3. 完成后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 并汇报核查对账结果。`,
+      ].join('\n');
+      await this.sendAiPromptOrCopy(prompt, '已派发全仓补漏复查任务', 'AI 全仓补漏复查指令');
+      return;
+    }
+
+    // 汇总全部残留未完成业务域，供主控一目了然安排并发/串行续挖
+    const byTopDomain = new Map<string, number>();
+    for (const f of outlineFlows) {
+      const topName = f.domainPath?.[0]?.trim() || '未分组业务';
+      byTopDomain.set(topName, (byTopDomain.get(topName) ?? 0) + 1);
+    }
+    const domainSummary = Array.from(byTopDomain.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([domain, count]) => `${domain}(${count}条)`)
+      .join('、');
+
+    const prompt = [
+      `请用 Dev Atlas 对项目 \`${this.activeRepoPath}\` 执行全自动「断点续挖」（上次梳理意外中断，当前共残留 ${outlineFlows.length} 条未完成骨架，分布：${domainSummary}），必须全部续挖至 \`outline === 0\`：`,
+      ...(includeAudit
+        ? [
+            `1. 先调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}", includeRouteDetails=false)\` 与 \`atlas_list_business_flows(repoPath="${this.activeRepoPath}", compact=true)\` 核对 \`moduleBuckets\` 与 \`frontendPages\` 是否有漏登项；若有漏项先用 \`atlas_save_business_outlines\` 补齐，并读取已保存 \`overview\` 形成简短「全局共识卡」；`,
+          ]
+        : [
+            `1. 先调用 \`atlas_get_module_workpack(repoPath="${this.activeRepoPath}")\` 读取全部剩余 \`pendingDomains\` 与已保存 \`overview\`（作为「全局共识卡」）；`,
+          ]),
+      '2. 支持子代理编排的宿主，按模块派发干净上下文子代理（**每批并发上限 3 个**，遇到限流或单线程宿主自动降级为逐模块串行循环）；',
+      '3. 每个模块按 `atlas_get_module_workpack` 提供的 `clusteredFiles` 聚类读透原汁原味源码，结合 `atlas_inspect_route` 补齐步骤、`dataSources`、`inputs`、`outputs`、`formula`、`rules`、`uiEffect`、`codeRefs` 与 `confidence`，务必携带原 `id` 批量调用 `atlas_save_business_flows` 升级落盘；',
+      `4. 全部完成后调用 \`atlas_list_business_flows(repoPath="${this.activeRepoPath}", compact=true)\` 核验 \`stats.outline === 0\`，执行跨模块缝合验收，最后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 并输出完整【模块覆盖对账表】。`,
+    ].join('\n');
+
+    await this.sendAiPromptOrCopy(
+      prompt,
+      `已派发「断点续挖」任务（共 ${outlineFlows.length} 项待补全至 100%）`,
+      'AI 全自动断点续挖指令',
+    );
+  }
+
+  /** 派发单模块全量补全与源码深挖任务（按 clusteredFiles 聚类读源码并批量落盘） */
+  private async dispatchDeepenDomain(domainPath: string[]): Promise<void> {
+    if (!this.activeRepoPath) return;
+    const domainStr = domainPath.join('/');
+    const domainFlows = this.flowsUnderDomain(domainPath);
+    const pending = domainFlows.filter(isFlowOutline);
+    const done = domainFlows.filter((f) => !isFlowOutline(f));
+
+    const prompt = [
+      `请用 Dev Atlas 为项目 \`${this.activeRepoPath}\` 彻底补全并深挖业务模块「${domainStr}」：`,
+      `当前模块进度：已深挖 ${done.length} 条，待深挖 ${pending.length} 条。`,
+      '',
+      '执行步骤：',
+      `1. 先调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}", moduleFilter="${domainPath[domainPath.length - 1] || domainStr}")\` 与 \`atlas_get_module_workpack(repoPath="${this.activeRepoPath}", domain="${domainStr}", detailLevel="all")\` 核查本模块是否还有遗漏的路由、前端页面或后台任务；若有漏项先调 \`atlas_save_business_outlines\` 补齐骨架；`,
+      `2. 再调用 \`atlas_get_module_workpack(repoPath="${this.activeRepoPath}", domain="${domainStr}")\` 领取待深挖条目，优先按 \`clusteredFiles\` 聚类一次性通读共享源码并结合 \`atlas_inspect_route\` 核实跨端调用，写清 \`dataSources\`、\`inputs\`、\`outputs\`、\`formula\`、\`rules\`、\`uiEffect\`、\`codeRefs\` 与 \`confidence\`；`,
+      '3. 务必携带原有 `id` 调用 `atlas_save_business_flows` 批量升级为 `detailed`（若 `hasMoreInDomain` 为 true 则继续领下一批直至本模块 `outline` 清零）；',
+      `4. 全部完成后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 并汇报本模块最终完成率。`,
+    ].join('\n');
+
+    await this.sendAiPromptOrCopy(
+      prompt,
+      `已派发「${domainStr}」模块全量补全与深挖任务`,
+      `模块深挖指令 · ${domainStr}`,
+    );
+  }
+
+  /** 派发单条待深挖骨架的源码深挖任务（携带原 id 升级为 detailed） */
+  private async dispatchDeepenFlow(flow: BusinessFlow): Promise<void> {
+    if (!this.activeRepoPath) return;
+    const domainStr = (flow.domainPath || ['未分组业务']).join('/');
+    const refHint = (flow.entryRefs || [])
+      .map((r) => `${r.filePath}${r.line ? `:${r.line}` : ''} (${r.symbolName})`)
+      .join('、');
+
+    const prompt = [
+      `请用 Dev Atlas 为项目 \`${this.activeRepoPath}\` 深挖以下待细化功能卡片并升级为已深挖（detailed）：`,
+      `- 原卡片 id: "${flow.id}"`,
+      `- 所属业务域: ${domainStr}`,
+      `- 功能标题: ${flow.title}`,
+      `- 触发入口: ${flow.sourceKind}:${flow.sourceRef}${flow.entryLabel ? `（${flow.entryLabel}）` : ''}`,
+      ...(refHint ? [`- 已知入口代码定位: ${refHint}`] : []),
+      '',
+      '执行要求：',
+      '1. 使用 `atlas_inspect_route` 并直接读取对应前后端源码文件，严禁凭函数名脑补；',
+      '2. 按源码依据拆分具体业务步骤，填清 `dataSources`、`inputs`、`outputs`、`formula`、`rules`、`uiEffect`、`codeRefs` 与 `confidence`；',
+      `3. 务必携带 \`id: "${flow.id}"\`、保留 \`domainPath\` 调用 \`atlas_save_business_flow\` 原地升级保存。`,
+    ].join('\n');
+
+    await this.sendAiPromptOrCopy(
+      prompt,
+      `已派发「${flow.title}」源码深挖任务`,
+      `深挖功能指令 · ${flow.title}`,
+    );
   }
 
   /** 格式化单个业务流程的完整步骤、公式口径与源码锚点文本 */

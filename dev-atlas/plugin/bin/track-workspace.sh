@@ -6,7 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT_DIR="${PLUGIN_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-DATA_DIR="${PLUGIN_DATA:-$HOME/.gemini/antigravity/plugin-data/dev-atlas}"
+DATA_DIR="${PLUGIN_DATA:-$HOME/.gemini/antigravity/plugin_data/dev-atlas}"
 
 INPUT_JSON="$(cat || true)"
 

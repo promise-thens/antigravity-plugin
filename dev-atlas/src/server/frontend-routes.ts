@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { parser as htmlParser } from '@lezer/html';
 import { parser as jsParser } from '@lezer/javascript';
-import type { RouteSummary } from '../shared/protocol.js';
+import type { FrontendPageGroup, RouteSummary } from '../shared/protocol.js';
 
 const MAX_API_ROUTES = 800;
 const MAX_API_FILE_BYTES = 300 * 1024;
@@ -567,6 +567,96 @@ export async function discoverFrontendRoots(repoPath: string): Promise<string[]>
   }
 
   return Array.from(new Set(matched)).sort();
+}
+
+const PAGE_SKIP_DIRS = new Set([
+  ...SKIP_DIR_NAMES,
+  'components',
+  'component',
+  'assets',
+  'styles',
+  'style',
+  'hooks',
+  'utils',
+  'util',
+  'types',
+  'api',
+  'apis',
+  'services',
+  'service',
+  'store',
+  'stores',
+  'router',
+  'routes',
+  'test',
+  'tests',
+  '__tests__',
+]);
+
+const PAGE_CANDIDATE_DIRS = ['src/views', 'src/pages', 'src/app', 'pages', 'views'];
+
+/**
+ * 浅层探测各前端子目录下的页面模块与文件清单（深度 <= 3），
+ * 用于与后端接口交叉核对纯前端交互/可视化页面，防止遗漏无独立接口的前端页面。
+ */
+export async function discoverFrontendPages(
+  repoPath: string,
+  roots?: string[],
+): Promise<FrontendPageGroup[]> {
+  const realRoot = await fs.realpath(path.resolve(repoPath)).catch(() => path.resolve(repoPath));
+  const feRoots = roots ?? (await discoverFrontendRoots(realRoot));
+  const excludeOtherRoots = new Set(feRoots.filter((r) => r !== realRoot));
+  const grouped = new Map<string, Set<string>>();
+
+  for (const feRoot of feRoots) {
+    for (const relCandidate of PAGE_CANDIDATE_DIRS) {
+      const startDir = path.join(feRoot, relCandidate);
+      if (!(await isDirectory(startDir))) continue;
+
+      const queue: Array<{ dir: string; depth: number }> = [{ dir: startDir, depth: 0 }];
+      while (queue.length > 0 && grouped.size < 120) {
+        const cur = queue.shift()!;
+        let entries;
+        try {
+          entries = await fs.readdir(cur.dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+
+        const dirRel = path.relative(realRoot, cur.dir).split(path.sep).join('/') || '.';
+        for (const entry of entries) {
+          if (entry.name.startsWith('.')) continue;
+          const full = path.join(cur.dir, entry.name);
+          if (entry.isDirectory()) {
+            if (cur.depth >= 3) continue;
+            if (PAGE_SKIP_DIRS.has(entry.name.toLowerCase())) continue;
+            if (excludeOtherRoots.has(full)) continue;
+            queue.push({ dir: full, depth: cur.depth + 1 });
+          } else if (entry.isFile()) {
+            const lower = entry.name.toLowerCase();
+            if (isMinifiedFileName(entry.name)) continue;
+            if (lower.endsWith('.d.ts') || /\.(test|spec)\.[a-z0-9]+$/i.test(lower)) continue;
+            if (!CODE_EXTS.has(path.extname(lower))) continue;
+            let set = grouped.get(dirRel);
+            if (!set) {
+              if (grouped.size >= 120) break;
+              set = new Set<string>();
+              grouped.set(dirRel, set);
+            }
+            set.add(entry.name);
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(grouped.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .slice(0, 120)
+    .map(([dir, files]) => ({
+      dir,
+      files: Array.from(files).sort().slice(0, 20),
+    }));
 }
 
 /** 规范化检测到的前端代理/baseURL 前缀（统一以 / 开头且无尾斜杠） */

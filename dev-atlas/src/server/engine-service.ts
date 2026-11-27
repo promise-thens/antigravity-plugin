@@ -5,13 +5,17 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
   BackgroundEntry,
+  BusinessFlow,
   CodeCatalog,
   CrossEndRoutePair,
   DeleteProjectMode,
+  FrontendPageGroup,
   GraphEdgeData,
   GraphNodeData,
   GraphPayload,
   LinkedBusinessFlowRef,
+  OverviewInventoryStats,
+  OverviewModuleBucket,
   ProcessSummary,
   ProjectFreshness,
   ProjectInfo,
@@ -23,9 +27,10 @@ import type {
   SymbolHit,
   WorkspaceGroup,
 } from '../shared/protocol.js';
-import type { FlowStore } from './flow-store.js';
+import { isOutlineFlow, type FlowStore } from './flow-store.js';
 import {
   detectFrontendProxyPrefixes,
+  discoverFrontendPages,
   discoverFrontendRoots,
   extractFrontendApiRoutes,
   findFrontendApiCallers,
@@ -3507,15 +3512,20 @@ export class EngineService {
 
   /**
    * 采集整个项目或组合项目的前后端全栈侦察快照（即使尚未运行 GitNexus 扫描也能返回模块、接口配对与后台暗线）：
-   * 专门供 AI 协助新接手研发快速回答“项目干嘛的、前后端怎么连的、有哪些定时/异步暗线”。
+   * - `moduleBuckets` 与 `inventoryStats` 始终基于全量结果聚合，绝不静默截断；
+   * - 可传 `includeRouteDetails: false` 仅取全量模块账本，或传 `moduleFilter` 拉取单模块完整路由明细。
    */
-  async getProjectOverviewSnapshot(repoPath: string): Promise<ProjectOverviewSnapshot> {
+  async getProjectOverviewSnapshot(
+    repoPath: string,
+    options?: { moduleFilter?: string; includeRouteDetails?: boolean },
+  ): Promise<ProjectOverviewSnapshot> {
     const groupCtx = await this.resolveGroupContext(repoPath);
     if (groupCtx) {
       return this.getGroupProjectOverviewSnapshot(
         groupCtx.groupRef,
         groupCtx.group,
         groupCtx.members,
+        options,
       );
     }
 
@@ -3535,18 +3545,17 @@ export class EngineService {
     }
 
     const currentCommit = hasIndex ? await this.getIndexedCommit(canonical) : undefined;
-    const [savedOverview, existingFlows, subprojects, pairedData] = await Promise.all([
+    const [savedOverview, existingFlows, subprojects, pairedData, frontendPages] = await Promise.all([
       this.flowStore.getOverview(canonical),
       this.flowStore.listFlows(canonical, currentCommit),
       detectSubprojects(canonical).catch(() => []),
       this.collectPairedRoutes(canonical, backend),
+      discoverFrontendPages(canonical).catch(() => []),
     ]);
 
-    // 为前 40 条已配对和纯前端 API 补全页面调用方定位（避免扫描耗时过长）
-    const enrichFeCallers = async (items: typeof pairedData.paired) => {
-      const sliced = items.slice(0, 80);
+    const enrichCallers = async (items: CrossEndRoutePair[]) => {
       await Promise.all(
-        sliced.slice(0, 40).map(async (item) => {
+        items.map(async (item) => {
           if (!item.frontend?.fnName) return;
           const callers = await findFrontendApiCallers(
             canonical,
@@ -3556,34 +3565,20 @@ export class EngineService {
           item.frontend.callers = callers.slice(0, 3);
         }),
       );
-      return sliced;
     };
 
-    const [pairedRoutes, frontendOnlyRoutes] = await Promise.all([
-      enrichFeCallers(pairedData.paired),
-      enrichFeCallers(pairedData.frontendOnly),
-    ]);
-
-    return {
+    return this.buildOverviewSnapshotPayload({
       repoPath: canonical,
       repoName: path.basename(canonical) || canonical,
       indexed: hasIndex,
-      ...(savedOverview ? { savedOverview } : {}),
+      savedOverview,
+      existingFlows,
       subprojects,
-      pairedRoutes,
-      frontendOnlyRoutes,
-      backendOnlyRoutes: pairedData.backendOnly.slice(0, 80),
-      backgroundEntries: pairedData.backgroundEntries.slice(0, 80),
-      existingFlows: existingFlows.map((f) => ({
-        id: f.id,
-        title: f.title,
-        domainPath: f.domainPath && f.domainPath.length > 0 ? f.domainPath : ['未分组业务'],
-        ...(f.triggerKind ? { triggerKind: f.triggerKind } : {}),
-        ...(f.actor ? { actor: f.actor } : {}),
-        stepCount: f.steps.length,
-        ...(f.stale ? { stale: true } : {}),
-      })),
-    };
+      frontendPages,
+      pairedData,
+      options,
+      enrichCallers,
+    });
   }
 
   /** 采集多文件夹组合项目的跨仓全栈业务侦察快照（各成员子项目、跨仓已配对接口与后台暗线） */
@@ -3591,6 +3586,7 @@ export class EngineService {
     groupRef: string,
     group: WorkspaceGroup,
     members: ResolvedGroupMember[],
+    options?: { moduleFilter?: string; includeRouteDetails?: boolean },
   ): Promise<ProjectOverviewSnapshot> {
     const existing = members.filter((m) => m.exists);
     const memberIndexFlags = await Promise.all(
@@ -3613,25 +3609,34 @@ export class EngineService {
     }
 
     const currentCommit = anyIndexed ? await this.getIndexedCommit(groupRef) : undefined;
-    const [savedOverview, existingFlows, subprojectLists, pairedData] = await Promise.all([
-      this.flowStore.getOverview(groupRef),
-      this.flowStore.listFlows(groupRef, currentCommit),
-      Promise.all(
-        existing.map(async (m) => {
-          const subs = await detectSubprojects(m.realPath).catch(() => []);
-          return subs.map((s) => ({
-            ...s,
-            dir: s.dir === '.' ? m.alias : joinMemberRelPath(m.alias, s.dir),
-          }));
-        }),
-      ),
-      this.collectPairedRoutesForGroup(members, backend),
-    ]);
+    const [savedOverview, existingFlows, subprojectLists, frontendPageLists, pairedData] =
+      await Promise.all([
+        this.flowStore.getOverview(groupRef),
+        this.flowStore.listFlows(groupRef, currentCommit),
+        Promise.all(
+          existing.map(async (m) => {
+            const subs = await detectSubprojects(m.realPath).catch(() => []);
+            return subs.map((s) => ({
+              ...s,
+              dir: s.dir === '.' ? m.alias : joinMemberRelPath(m.alias, s.dir),
+            }));
+          }),
+        ),
+        Promise.all(
+          existing.map(async (m) => {
+            const groups = await discoverFrontendPages(m.realPath).catch(() => []);
+            return groups.map((g) => ({
+              dir: g.dir === '.' ? m.alias : joinMemberRelPath(m.alias, g.dir),
+              files: g.files,
+            }));
+          }),
+        ),
+        this.collectPairedRoutesForGroup(members, backend),
+      ]);
 
-    const enrichFeCallers = async (items: typeof pairedData.paired) => {
-      const sliced = items.slice(0, 80);
+    const enrichCallers = async (items: CrossEndRoutePair[]) => {
       await Promise.all(
-        sliced.slice(0, 40).map(async (item) => {
+        items.map(async (item) => {
           if (!item.frontend?.fnName || !item.frontend.filePath) return;
           try {
             const split = splitGroupRelPath(members, item.frontend.filePath);
@@ -3650,29 +3655,128 @@ export class EngineService {
           }
         }),
       );
-      return sliced;
     };
 
-    const [pairedRoutes, frontendOnlyRoutes] = await Promise.all([
-      enrichFeCallers(pairedData.paired),
-      enrichFeCallers(pairedData.frontendOnly),
-    ]);
-
-    return {
+    return this.buildOverviewSnapshotPayload({
       repoPath: groupRef,
       repoName: group.name,
       indexed: anyIndexed,
       members: group.folders,
-      ...(savedOverview ? { savedOverview } : {}),
+      savedOverview,
+      existingFlows,
       subprojects: subprojectLists.flat(),
+      frontendPages: frontendPageLists.flat().slice(0, 120),
+      pairedData,
+      options,
+      enrichCallers,
+    });
+  }
+
+  /** 统一组装侦察快照：先全量统计 moduleBuckets 与覆盖率，再按需过滤与补全调用方 */
+  private async buildOverviewSnapshotPayload(params: {
+    repoPath: string;
+    repoName: string;
+    indexed: boolean;
+    members?: WorkspaceGroup['folders'];
+    savedOverview: ProjectOverviewSnapshot['savedOverview'] | null;
+    existingFlows: BusinessFlow[];
+    subprojects: ProjectOverviewSnapshot['subprojects'];
+    frontendPages: FrontendPageGroup[];
+    pairedData: {
+      paired: CrossEndRoutePair[];
+      frontendOnly: CrossEndRoutePair[];
+      backendOnly: CrossEndRoutePair[];
+      backgroundEntries: BackgroundEntry[];
+    };
+    options?: { moduleFilter?: string; includeRouteDetails?: boolean };
+    enrichCallers: (items: CrossEndRoutePair[]) => Promise<void>;
+  }): Promise<ProjectOverviewSnapshot> {
+    const { pairedData, existingFlows, options } = params;
+    const { moduleBuckets, coveredEntries } = aggregateOverviewModules(pairedData, existingFlows);
+
+    const moduleFilter = options?.moduleFilter?.trim() || undefined;
+    const includeDetails = options?.includeRouteDetails !== false || Boolean(moduleFilter);
+
+    let pairedRoutes: CrossEndRoutePair[] = [];
+    let frontendOnlyRoutes: CrossEndRoutePair[] = [];
+    let backendOnlyRoutes: CrossEndRoutePair[] = [];
+    let backgroundEntries: BackgroundEntry[] = [];
+    let truncated = false;
+
+    if (includeDetails) {
+      const filterKw = moduleFilter?.toLowerCase();
+      const filteredPaired = filterKw
+        ? pairedData.paired.filter((p) => routePairMatchesFilter(p, filterKw))
+        : pairedData.paired;
+      const filteredFeOnly = filterKw
+        ? pairedData.frontendOnly.filter((p) => routePairMatchesFilter(p, filterKw))
+        : pairedData.frontendOnly;
+      const filteredBeOnly = filterKw
+        ? pairedData.backendOnly.filter((p) => routePairMatchesFilter(p, filterKw))
+        : pairedData.backendOnly;
+      const filteredBg = filterKw
+        ? pairedData.backgroundEntries.filter((b) => backgroundMatchesFilter(b, filterKw))
+        : pairedData.backgroundEntries;
+
+      const detailLimit = moduleFilter ? 200 : 80;
+      const callerLimit = moduleFilter ? 200 : 40;
+      truncated =
+        filteredPaired.length > detailLimit ||
+        filteredFeOnly.length > detailLimit ||
+        filteredBeOnly.length > detailLimit ||
+        filteredBg.length > detailLimit;
+
+      pairedRoutes = filteredPaired.slice(0, detailLimit);
+      frontendOnlyRoutes = filteredFeOnly.slice(0, detailLimit);
+      backendOnlyRoutes = filteredBeOnly.slice(0, detailLimit);
+      backgroundEntries = filteredBg.slice(0, detailLimit);
+
+      await Promise.all([
+        params.enrichCallers(pairedRoutes.slice(0, callerLimit)),
+        params.enrichCallers(frontendOnlyRoutes.slice(0, callerLimit)),
+      ]);
+    }
+
+    const totalPairedRoutes = pairedData.paired.length;
+    const totalFrontendOnlyRoutes = pairedData.frontendOnly.length;
+    const totalBackendOnlyRoutes = pairedData.backendOnly.length;
+    const totalBackgroundEntries = pairedData.backgroundEntries.length;
+    const outlineFlows = existingFlows.filter((f) => isOutlineFlow(f)).length;
+    const inventoryStats: OverviewInventoryStats = {
+      totalPairedRoutes,
+      totalFrontendOnlyRoutes,
+      totalBackendOnlyRoutes,
+      totalBackgroundEntries,
+      totalUniqueEntries:
+        totalPairedRoutes + totalFrontendOnlyRoutes + totalBackendOnlyRoutes + totalBackgroundEntries,
+      coveredEntries,
+      totalFlows: existingFlows.length,
+      detailedFlows: existingFlows.length - outlineFlows,
+      outlineFlows,
+      truncated,
+    };
+
+    return {
+      repoPath: params.repoPath,
+      repoName: params.repoName,
+      indexed: params.indexed,
+      ...(params.members ? { members: params.members } : {}),
+      ...(params.savedOverview ? { savedOverview: params.savedOverview } : {}),
+      subprojects: params.subprojects,
+      inventoryStats,
+      moduleBuckets,
+      ...(params.frontendPages.length > 0 ? { frontendPages: params.frontendPages } : {}),
+      ...(moduleFilter ? { appliedModuleFilter: moduleFilter } : {}),
       pairedRoutes,
       frontendOnlyRoutes,
-      backendOnlyRoutes: pairedData.backendOnly.slice(0, 80),
-      backgroundEntries: pairedData.backgroundEntries.slice(0, 80),
+      backendOnlyRoutes,
+      backgroundEntries,
       existingFlows: existingFlows.map((f) => ({
         id: f.id,
         title: f.title,
         domainPath: f.domainPath && f.domainPath.length > 0 ? f.domainPath : ['未分组业务'],
+        detailLevel: isOutlineFlow(f) ? 'outline' : 'detailed',
+        sourceRef: f.sourceRef,
         ...(f.triggerKind ? { triggerKind: f.triggerKind } : {}),
         ...(f.actor ? { actor: f.actor } : {}),
         stepCount: f.steps.length,
@@ -3680,6 +3784,320 @@ export class EngineService {
       })),
     };
   }
+}
+
+const OVERVIEW_STRIP_PREFIX_RE =
+  /^\/(?:api\/v\d+|v\d+|api|prod-api|dev-api|admin-api|app-api)(?=\/|$)/i;
+const OVERVIEW_CONTAINER_SEGS = new Set([
+  'sys',
+  'system',
+  'admin',
+  'manage',
+  'biz',
+  'portal',
+  'common',
+  'open',
+]);
+const OVERVIEW_GENERIC_BG_DIRS = new Set([
+  'job',
+  'jobs',
+  'task',
+  'tasks',
+  'schedule',
+  'scheduled',
+  'scheduler',
+  'mq',
+  'event',
+  'events',
+  'listener',
+  'listeners',
+  'consumer',
+  'consumers',
+  'handler',
+  'handlers',
+  'cron',
+  'src',
+  'java',
+  'main',
+  '.',
+]);
+
+/** 剥除常见网关/版本前缀后，从路径或控制器文件名提取稳定的路由模块标识 */
+function deriveRouteModuleKey(pair: CrossEndRoutePair): string {
+  let clean = (pair.normalizedPath || '/').trim();
+  for (let i = 0; i < 3; i += 1) {
+    const next = clean.replace(OVERVIEW_STRIP_PREFIX_RE, '');
+    if (next === clean) break;
+    clean = next || '/';
+  }
+  const segs = clean
+    .split('/')
+    .map((s) => s.trim())
+    .filter((s) => Boolean(s) && s !== '{param}');
+  if (segs.length > 0) {
+    if (OVERVIEW_CONTAINER_SEGS.has(segs[0].toLowerCase()) && segs.length > 1) {
+      return `${segs[0]}/${segs[1]}`;
+    }
+    return segs[0];
+  }
+  const file = pair.backend?.filePath || pair.frontend?.filePath || '';
+  if (file) {
+    const base = path.posix
+      .basename(file.replace(/\\/g, '/'), path.posix.extname(file))
+      .replace(/(Controller|Resource|Endpoint|Api|Service)$/i, '');
+    if (base) return base;
+  }
+  return 'root';
+}
+
+/** 为后台定时任务或事件消费入口生成独立可见的模块标识 */
+function deriveBackgroundModuleKey(bg: BackgroundEntry): string {
+  const norm = (bg.filePath || '').replace(/\\/g, '/');
+  const dirName = path.posix.basename(path.posix.dirname(norm));
+  if (dirName && !OVERVIEW_GENERIC_BG_DIRS.has(dirName.toLowerCase())) {
+    return `background/${dirName}`;
+  }
+  const baseName = path.posix
+    .basename(norm, path.posix.extname(norm))
+    .replace(/(Job|Task|Handler|Listener|Consumer|Schedule|Scheduler|Controller)$/i, '');
+  return `background/${baseName || dirName || 'default'}`;
+}
+
+/** 将带或不带 HTTP 方法的路由引用拆分为规范化方法与路径 */
+function parseRouteSourceRef(raw: string): { method?: string; path: string } {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|ALL|ANY|API)\s+(.+)$/i);
+  if (match) {
+    return { method: match[1].toUpperCase(), path: normalizeApiPath(match[2]) };
+  }
+  return { path: normalizeApiPath(trimmed) };
+}
+
+/** 宽松比对两条源码路径是否指向同一文件 */
+function isSameOverviewFile(a?: string, b?: string): boolean {
+  const normA = (a || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  const normB = (b || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  if (!normA || !normB) return false;
+  return normA === normB || normA.endsWith(`/${normB}`) || normB.endsWith(`/${normA}`);
+}
+
+/** 判断某条业务路线是否通过源码锚点命中指定文件与函数 */
+function flowHasCodeRef(flow: BusinessFlow, filePath?: string, fnName?: string): boolean {
+  if (!filePath || !fnName) return false;
+  const targetFn = fnName.trim().toLowerCase();
+  const checkList = (refs: BusinessFlow['entryRefs']) =>
+    (refs || []).some(
+      (r) =>
+        isSameOverviewFile(r.filePath, filePath) &&
+        (r.symbolName || '').trim().toLowerCase() === targetFn,
+    );
+  if (checkList(flow.entryRefs)) return true;
+  return flow.steps.some((s) => checkList(s.codeRefs));
+}
+
+/** 判断一条跨端/单端接口是否已被任意已保存业务路线（含骨架）覆盖 */
+function isRouteCovered(pair: CrossEndRoutePair, flows: BusinessFlow[]): boolean {
+  const candidates = [
+    pair.frontend?.route,
+    pair.backend?.route,
+    `${pair.method} ${pair.normalizedPath}`,
+  ]
+    .filter((v): v is string => Boolean(v))
+    .map(parseRouteSourceRef);
+
+  const pairMethod = pair.method.toUpperCase();
+  const wildcardMethod = (m?: string) => !m || m === 'ALL' || m === 'ANY' || m === 'API';
+
+  for (const flow of flows) {
+    if (flow.sourceRef && flow.sourceRef !== 'manual') {
+      const refParsed = parseRouteSourceRef(flow.sourceRef);
+      const methodOk =
+        wildcardMethod(refParsed.method) ||
+        wildcardMethod(pairMethod) ||
+        refParsed.method === pairMethod;
+      if (
+        methodOk &&
+        candidates.some(
+          (c) =>
+            c.path === refParsed.path ||
+            c.path.endsWith(refParsed.path) ||
+            refParsed.path.endsWith(c.path),
+        )
+      ) {
+        return true;
+      }
+    }
+    if (
+      flowHasCodeRef(flow, pair.backend?.filePath, pair.backend?.fnName) ||
+      flowHasCodeRef(flow, pair.frontend?.filePath, pair.frontend?.fnName)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 判断一条后台定时任务/事件入口是否已被已保存业务路线覆盖 */
+function isBackgroundCovered(bg: BackgroundEntry, flows: BusinessFlow[]): boolean {
+  const bgName = bg.name.trim().toLowerCase();
+  const bgTrigger = bg.trigger.trim().toLowerCase();
+  for (const flow of flows) {
+    const src = (flow.sourceRef || '').trim().toLowerCase();
+    if (src && (src === bgName || src === bgTrigger || src.includes(bgName))) {
+      return true;
+    }
+    if (flowHasCodeRef(flow, bg.filePath, bg.name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 判断路由条目是否命中模块筛选条件 */
+function routePairMatchesFilter(pair: CrossEndRoutePair, filterKw: string): boolean {
+  const key = deriveRouteModuleKey(pair).toLowerCase();
+  if (key === filterKw || key.includes(filterKw)) return true;
+  const haystacks = [
+    pair.normalizedPath,
+    pair.frontend?.route,
+    pair.frontend?.filePath,
+    pair.frontend?.fnName,
+    pair.backend?.route,
+    pair.backend?.filePath,
+    pair.backend?.fnName,
+  ];
+  return haystacks.some((h) => h && h.toLowerCase().includes(filterKw));
+}
+
+/** 判断后台任务条目是否命中模块筛选条件 */
+function backgroundMatchesFilter(bg: BackgroundEntry, filterKw: string): boolean {
+  const key = deriveBackgroundModuleKey(bg).toLowerCase();
+  if (key === filterKw || key.includes(filterKw)) return true;
+  return [bg.name, bg.trigger, bg.filePath, bg.kind].some((h) =>
+    h.toLowerCase().includes(filterKw),
+  );
+}
+
+/** 在任何数量截断前聚合全仓模块账本，确保大项目不会丢掉尾部模块与覆盖率统计 */
+function aggregateOverviewModules(
+  pairedData: {
+    paired: CrossEndRoutePair[];
+    frontendOnly: CrossEndRoutePair[];
+    backendOnly: CrossEndRoutePair[];
+    backgroundEntries: BackgroundEntry[];
+  },
+  existingFlows: BusinessFlow[],
+): { moduleBuckets: OverviewModuleBucket[]; coveredEntries: number } {
+  interface BucketAcc {
+    moduleKey: string;
+    files: Set<string>;
+    pairedCount: number;
+    frontendOnlyCount: number;
+    backendOnlyCount: number;
+    backgroundCount: number;
+    coveredCount: number;
+    uncoveredEntries: string[];
+    entries: string[];
+  }
+
+  const buckets = new Map<string, BucketAcc>();
+  let totalCovered = 0;
+
+  const ensureBucket = (moduleKey: string): BucketAcc => {
+    let b = buckets.get(moduleKey);
+    if (!b) {
+      b = {
+        moduleKey,
+        files: new Set<string>(),
+        pairedCount: 0,
+        frontendOnlyCount: 0,
+        backendOnlyCount: 0,
+        backgroundCount: 0,
+        coveredCount: 0,
+        uncoveredEntries: [],
+        entries: [],
+      };
+      buckets.set(moduleKey, b);
+    }
+    return b;
+  };
+
+  const addRoute = (
+    pair: CrossEndRoutePair,
+    kind: 'paired' | 'frontendOnly' | 'backendOnly',
+    tag: string,
+  ) => {
+    const b = ensureBucket(deriveRouteModuleKey(pair));
+    if (pair.frontend?.filePath) b.files.add(pair.frontend.filePath);
+    if (pair.backend?.filePath) b.files.add(pair.backend.filePath);
+    if (kind === 'paired') b.pairedCount += 1;
+    else if (kind === 'frontendOnly') b.frontendOnlyCount += 1;
+    else b.backendOnlyCount += 1;
+
+    const label = `${pair.method} ${pair.normalizedPath} [${tag}]`;
+    b.entries.push(label);
+    if (isRouteCovered(pair, existingFlows)) {
+      b.coveredCount += 1;
+      totalCovered += 1;
+    } else {
+      b.uncoveredEntries.push(label);
+    }
+  };
+
+  for (const p of pairedData.paired) addRoute(p, 'paired', '全栈');
+  for (const p of pairedData.frontendOnly) addRoute(p, 'frontendOnly', '仅前端');
+  for (const p of pairedData.backendOnly) addRoute(p, 'backendOnly', '仅后端');
+
+  for (const bg of pairedData.backgroundEntries) {
+    const b = ensureBucket(deriveBackgroundModuleKey(bg));
+    if (bg.filePath) b.files.add(bg.filePath);
+    b.backgroundCount += 1;
+    const label = `[${bg.kind}] ${bg.name} (${bg.trigger})`;
+    b.entries.push(label);
+    if (isBackgroundCovered(bg, existingFlows)) {
+      b.coveredCount += 1;
+      totalCovered += 1;
+    } else {
+      b.uncoveredEntries.push(label);
+    }
+  }
+
+  const moduleBuckets: OverviewModuleBucket[] = Array.from(buckets.values())
+    .map((b) => {
+      const totalCount =
+        b.pairedCount + b.frontendOnlyCount + b.backendOnlyCount + b.backgroundCount;
+      const entries =
+        b.entries.length > 60
+          ? [...b.entries.slice(0, 60), `...等共 ${b.entries.length} 条`]
+          : b.entries;
+      const uncoveredEntries =
+        b.uncoveredEntries.length > 25
+          ? [
+              ...b.uncoveredEntries.slice(0, 25),
+              `...还有 ${b.uncoveredEntries.length - 25} 条未覆盖`,
+            ]
+          : b.uncoveredEntries;
+      return {
+        moduleKey: b.moduleKey,
+        files: Array.from(b.files).sort().slice(0, 20),
+        totalCount,
+        pairedCount: b.pairedCount,
+        frontendOnlyCount: b.frontendOnlyCount,
+        backendOnlyCount: b.backendOnlyCount,
+        backgroundCount: b.backgroundCount,
+        coveredCount: b.coveredCount,
+        uncoveredEntries,
+        entries,
+      };
+    })
+    .sort((a, b) => {
+      const uncDiff = b.totalCount - b.coveredCount - (a.totalCount - a.coveredCount);
+      if (uncDiff !== 0) return uncDiff;
+      if (b.totalCount !== a.totalCount) return b.totalCount - a.totalCount;
+      return a.moduleKey.localeCompare(b.moduleKey);
+    });
+
+  return { moduleBuckets, coveredEntries: totalCovered };
 }
 
 /** 路由图构建时过滤测试文件的辅助函数 */

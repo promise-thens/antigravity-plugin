@@ -343,8 +343,158 @@ export interface CodeSnippetResult {
 /** 业务动作触发方式 */
 export type BusinessTriggerKind = 'ui_action' | 'api' | 'cron' | 'event' | 'webhook' | 'manual';
 
+/** 业务路线深挖状态：骨架登记 vs 已逐条读取源码深挖 */
+export type BusinessFlowDetailLevel = 'outline' | 'detailed';
+
 /** 业务步骤的源码证据可信度（已实锤 / 合理推断 / 待确认） */
 export type StepConfidence = 'verified' | 'inferred' | 'unconfirmed';
+
+/** 全仓侦察总账统计（包含未被截断的真实总量与已覆盖进度） */
+export interface OverviewInventoryStats {
+  totalPairedRoutes: number;
+  totalFrontendOnlyRoutes: number;
+  totalBackendOnlyRoutes: number;
+  totalBackgroundEntries: number;
+  totalUniqueEntries: number;
+  coveredEntries: number;
+  totalFlows: number;
+  detailedFlows: number;
+  outlineFlows: number;
+  /** 明细列表是否因单次数量上限被截断（moduleBuckets 与总账统计始终保持全量） */
+  truncated: boolean;
+}
+
+/** 按业务/路径前缀聚合的模块侦察账本（用于防止大仓遗漏模块） */
+export interface OverviewModuleBucket {
+  moduleKey: string;
+  files: string[];
+  totalCount: number;
+  pairedCount: number;
+  frontendOnlyCount: number;
+  backendOnlyCount: number;
+  backgroundCount: number;
+  coveredCount: number;
+  uncoveredEntries: string[];
+  entries: string[];
+}
+
+/** 前端页面目录分组（用于交叉核对纯前端交互或可视化页面，避免遗漏） */
+export interface FrontendPageGroup {
+  dir: string;
+  files: string[];
+}
+
+/** 业务路线列表的深挖进度汇总 */
+export interface BusinessFlowsStats {
+  total: number;
+  detailed: number;
+  outline: number;
+  stale?: number;
+}
+
+/** 批量登记业务骨架的执行结果 */
+export interface SaveBusinessOutlinesResult {
+  repoPath: string;
+  created: Array<{ id: string; title: string; domainPath: string[] }>;
+  updated: Array<{ id: string; title: string; domainPath: string[] }>;
+  skippedDetailed: Array<{ id: string; title: string; reason: string }>;
+  stats: {
+    total: number;
+    detailed: number;
+    outline: number;
+  };
+}
+
+/** 业务路线轻量摘要条目（compact 模式专用，省略 steps/edges/fileHashes 以节省上下文） */
+export interface BusinessFlowCompactItem {
+  id: string;
+  title: string;
+  description: string;
+  domainPath: string[];
+  detailLevel: BusinessFlowDetailLevel;
+  actor?: string;
+  triggerKind?: BusinessTriggerKind;
+  entryLabel?: string;
+  sourceKind: BusinessFlow['sourceKind'];
+  sourceRef: string;
+  stepCount: number;
+  entryFiles?: string[];
+  unconfirmedCount?: number;
+  stale?: boolean;
+  staleReason?: string;
+  changedFiles?: string[];
+  changedStepIds?: string[];
+}
+
+/** 批量保存已深挖业务路线的极简回执（仅返回进度与剩余待挖域，不回显 steps） */
+export interface SaveBusinessFlowsBatchResult {
+  repoPath: string;
+  saved: Array<{
+    id: string;
+    title: string;
+    domainPath: string[];
+    detailLevel: BusinessFlowDetailLevel;
+    stepCount: number;
+    upgradedFromOutline: boolean;
+  }>;
+  stats: {
+    total: number;
+    detailed: number;
+    outline: number;
+  };
+  remainingDomains: Array<{
+    domain: string;
+    outlineCount: number;
+  }>;
+}
+
+/** 模块工作包内按引用频次聚类的核心源码文件条目 */
+export interface ModuleWorkpackFileCluster {
+  filePath: string;
+  flowIds: string[];
+  symbols: string[];
+}
+
+/** 模块工作包内的单条业务功能线索 */
+export interface ModuleWorkpackFlowItem {
+  id: string;
+  title: string;
+  description: string;
+  domainPath: string[];
+  detailLevel: BusinessFlowDetailLevel;
+  actor?: string;
+  triggerKind?: BusinessTriggerKind;
+  entryLabel?: string;
+  sourceKind: BusinessFlow['sourceKind'];
+  sourceRef: string;
+  entryRefs?: BusinessCodeRef[];
+}
+
+/** 单模块待深挖工作包（供干净上下文子代理或无状态串行续挖领取任务） */
+export interface ModuleWorkpackResult {
+  repoPath: string;
+  selectedDomain: string | null;
+  overview?: Pick<ProjectBusinessOverview, 'summary' | 'problemSolved' | 'actors'>;
+  stats: {
+    total: number;
+    detailed: number;
+    outline: number;
+  };
+  pendingDomains: Array<{
+    domain: string;
+    outlineCount: number;
+    totalCount: number;
+  }>;
+  subDomains?: Array<{
+    domain: string;
+    outlineCount: number;
+  }>;
+  totalMatchingInDomain: number;
+  hasMoreInDomain: boolean;
+  existingDetailedTitles: string[];
+  flows: ModuleWorkpackFlowItem[];
+  clusteredFiles: ModuleWorkpackFileCluster[];
+}
 
 /** 项目子模块职责说明（帮助新人看懂前后端/公共目录分工） */
 export interface ProjectModuleNote {
@@ -423,6 +573,14 @@ export interface ProjectOverviewSnapshot {
   members?: WorkspaceGroupFolder[];
   savedOverview?: ProjectBusinessOverview;
   subprojects: DetectedSubproject[];
+  /** 全仓未截断总账与覆盖率统计 */
+  inventoryStats: OverviewInventoryStats;
+  /** 按模块聚合的未截断功能入口账本 */
+  moduleBuckets: OverviewModuleBucket[];
+  /** 扫描到的前端页面目录与文件清单，用于交叉核对纯前端功能 */
+  frontendPages?: FrontendPageGroup[];
+  /** 若本次按模块过滤拉取了明细，记录生效的过滤词 */
+  appliedModuleFilter?: string;
   pairedRoutes: CrossEndRoutePair[];
   frontendOnlyRoutes: CrossEndRoutePair[];
   backendOnlyRoutes: CrossEndRoutePair[];
@@ -431,6 +589,8 @@ export interface ProjectOverviewSnapshot {
     id: string;
     title: string;
     domainPath: string[];
+    detailLevel: BusinessFlowDetailLevel;
+    sourceRef: string;
     triggerKind?: BusinessTriggerKind;
     actor?: string;
     stepCount: number;
@@ -506,6 +666,10 @@ export interface BusinessFlow {
   entryLabel?: string;
   sourceKind: 'process' | 'route' | 'symbol' | 'manual';
   sourceRef: string;
+  /** 深挖等级：outline=待深挖骨架，detailed=已读源码完整步骤（缺省且有步骤按 detailed 处理） */
+  detailLevel?: BusinessFlowDetailLevel;
+  /** 骨架阶段可选绑定的入口源码定位，方便直接跳源码及反向关联 */
+  entryRefs?: BusinessCodeRef[];
   anchoredCommit?: string;
   createdAt: string;
   updatedAt: string;
