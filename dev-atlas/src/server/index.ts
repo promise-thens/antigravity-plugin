@@ -1707,7 +1707,7 @@ async function main() {
   const engine = new EngineService(flowStore, store);
 
   const server = new Server(
-    { name: 'dev-atlas', version: '1.5.3' },
+    { name: 'dev-atlas', version: '1.5.4' },
     { capabilities: { tools: {}, resources: {} } },
   );
 

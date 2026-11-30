@@ -25,7 +25,7 @@ node install.mjs
 以 macOS 为例，如果把当前版本解压到了「下载」文件夹，也可以直接运行：
 
 ```sh
-cd "$HOME/Downloads/dev-atlas-codex-1.5.3"
+cd "$HOME/Downloads/dev-atlas-codex-1.5.4"
 node install.mjs
 ```
 
