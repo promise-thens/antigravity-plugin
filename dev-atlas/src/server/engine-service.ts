@@ -522,9 +522,11 @@ export class EngineService {
       await Promise.all(activeWorkspaces.map((w) => this.canonicalizeRepoPath(w))),
     );
     const flowCountMap = new Map<string, number>();
+    const journeyCountMap = new Map<string, number>();
     for (const item of flowSummaries) {
       const key = gn.repoManager.canonicalizePath(item.repoPath);
       flowCountMap.set(key, (flowCountMap.get(key) ?? 0) + item.count);
+      journeyCountMap.set(key, (journeyCountMap.get(key) ?? 0) + item.journeyCount);
     }
 
     const projectMap = new Map<string, ProjectInfo>();
@@ -593,6 +595,7 @@ export class EngineService {
             }
           : {}),
         businessFlowCount: flowCountMap.get(canonical) ?? 0,
+        businessJourneyCount: journeyCountMap.get(canonical) ?? 0,
       });
     }
 
@@ -617,10 +620,11 @@ export class EngineService {
         storagePath: gn.repoManager.getStoragePath(canonical),
         indexSizeBytes: 0,
         businessFlowCount: flowCountMap.get(canonical) ?? 0,
+        businessJourneyCount: journeyCountMap.get(canonical) ?? 0,
       });
     }
 
-    // 3. 补充已删除代码索引但保留了业务路线的历史项目
+    // 3. 补充已删除代码索引但保留了功能/业务路线的历史项目
     for (const item of flowSummaries) {
       if (isGroupRef(item.repoPath)) continue;
       const canonical = gn.repoManager.canonicalizePath(item.repoPath);
@@ -637,11 +641,12 @@ export class EngineService {
         isActiveWorkspace: activeSet.has(canonical),
         freshness: existsOnDisk ? 'unindexed' : 'missing_dir',
         freshnessHint: existsOnDisk
-          ? '已清理代码索引，仅保留业务路线'
-          : '原项目目录不存在，仅保留业务路线',
+          ? '已清理代码索引，仅保留功能/业务路线'
+          : '原项目目录不存在，仅保留功能/业务路线',
         storagePath: gn.repoManager.getStoragePath(canonical),
         indexSizeBytes: 0,
         businessFlowCount: flowCountMap.get(canonical) ?? item.count,
+        businessJourneyCount: journeyCountMap.get(canonical) ?? item.journeyCount,
       });
     }
 
@@ -719,6 +724,7 @@ export class EngineService {
         ...(latestIndexedAt ? { indexedAt: latestIndexedAt } : {}),
         ...(indexedCount > 0 ? { stats: aggStats } : {}),
         businessFlowCount: flowCountMap.get(groupRef) ?? 0,
+        businessJourneyCount: journeyCountMap.get(groupRef) ?? 0,
         isGroup: true,
         groupId: group.id,
         memberPaths: resolvedMembers.map((m) => m.realPath || m.rawPath),

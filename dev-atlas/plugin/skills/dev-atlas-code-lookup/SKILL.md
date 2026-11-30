@@ -5,8 +5,9 @@ description: 用 Dev Atlas 查找当前项目的功能实现、函数定义、�
 
 # 用 Dev Atlas 找代码
 
-- 回答“业务流程怎么走”“后端查哪张表/哪个字段怎么算”“前端页面或 Canvas 指标是怎么算出来的”等问题时，优先调用 `atlas_list_business_flows(repoPath, query)` 读取已沉淀的业务路线、取数来源、计算公式与源码锚点，再结合下方代码工具核对最新源码。
-- 当用户把前后端或微服务**多个分开的文件夹组合成一起检索**时，先调用 `atlas_list_workspaces` 查看已保存的组合项目（含 `repoPath: "group:<id>"` 及成员别名映射）；后续调用 `atlas_search_symbols`、`atlas_inspect_route`、`atlas_project_overview` 或 `atlas_list_business_flows` 时直接传入该 `group:<id>`（或组合名），即可跨多个独立文件夹联合检索、自动配对跨仓前后端接口与追踪调用链。
+- 回答“端到端业务流程怎么走”“核心实体状态怎么流转”“跨角色/跨模块如何协作”时，优先调用 `atlas_list_business_journeys(repoPath, query)` 读取已串联的跨角色业务路线（泳道图）与状态跃迁；
+- 回答“单个功能怎么实现”“后端查哪张表/哪个字段怎么算”“前端页面或 Canvas 指标是怎么算出来的”等问题时，优先调用 `atlas_list_business_flows(repoPath, query)` 读取已沉淀的功能路线、取数来源、计算公式与源码锚点，再结合下方代码工具核对最新源码。
+- 当用户把前后端或微服务**多个分开的文件夹组合成一起检索**时，先调用 `atlas_list_workspaces` 查看已保存的组合项目（含 `repoPath: "group:<id>"` 及成员别名映射）；后续调用 `atlas_search_symbols`、`atlas_inspect_route`、`atlas_project_overview`、`atlas_list_business_flows` 或 `atlas_list_business_journeys` 时直接传入该 `group:<id>`（或组合名），即可跨多个独立文件夹联合检索、自动配对跨仓前后端接口与追踪调用链。
 - 已知函数名、接口或执行流名称时，直接调用 `atlas_inspect_route`，传入对应的 `sourceKind`（`symbol`、`route`、`process`）和 `target`。保留默认的源码片段。
 - 只知道功能时，用项目里的标识符或路径片段调用 `atlas_search_symbols(repoPath, query)`（在明确当前工作区或组合项目时可省略 `repoPath` 自动识别）。例如查订单提交，可以从 `order` 或 `submit` 入手。搜索按名称或路径匹配，注意大小写。用户只问位置，给出匹配定义即可。
 - 需要继续追踪调用时，根据候选文件选定定义，把返回的 `uid`（组合项目中带 `wsg:<成员别名>::` 前缀）作为 `atlas_inspect_route` 的 `target`，设 `sourceKind="symbol"`。按名称查到同名候选时也可按 UID 重查。

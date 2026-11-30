@@ -2,6 +2,7 @@ import type {
   BusinessCodeRef,
   BusinessFlow,
   BusinessFlowStep,
+  BusinessJourney,
   CodeBrowseMode,
   CodeCatalog,
   CodeSnippetResult,
@@ -70,6 +71,21 @@ type GraphSelection =
 
 export type CodeDisplayView = 'vertical' | 'horizontal' | 'stack';
 
+/** 业务思维导图支持的四个预设展开层级 */
+type BizExpandLevel = 'top-domains' | 'sub-domains' | 'flows' | 'steps';
+
+/** 顶栏视图层级按钮展示态（包含节点手动局部展开时的自定义态） */
+type BizExpandLevelDisplay = BizExpandLevel | 'custom';
+
+/** 判断两个字符串集合包含的元素是否完全一致 */
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
 const BIZ_TRIGGER_LABELS: Record<string, string> = {
   ui_action: '界面操作',
   api: '接口调用',
@@ -118,6 +134,8 @@ export interface AtlasControllerCallbacks {
   onProjectsUpdated: (projects: ProjectInfo[]) => void;
   onGroupsUpdated: (groups: WorkspaceGroup[], switchToRoot?: string) => void;
   onAttachReference: (item: Reference) => void;
+  onFlowsUpdated?: (flows: BusinessFlow[]) => void;
+  onJumpToBusinessJourney?: (journeyId: string, nodeId?: string) => void;
   showToast: (message: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -214,6 +232,8 @@ export class AtlasController {
   private catalogEntryCountByDir = new Map<string, number>();
   private lastRenderedMode: CodeBrowseMode = 'files';
   private businessFlows: BusinessFlow[] = [];
+  private businessJourneys: BusinessJourney[] = [];
+  private bizFlowsLoadedForRepo = '';
   private businessLoadSeq = 0;
   private projectOverview: ProjectBusinessOverview | null = null;
   private editingFlowMetaId: string | null = null;
@@ -223,7 +243,6 @@ export class AtlasController {
   private selectedBizNodeId = 'root';
   private expandedBizNodes = new Set<string>();
   private bizExpandedInitialized = false;
-  private allStepsExpanded = false;
   private isEditingBizStep = false;
   /** 防止切回工作台触发并发静默刷新 */
   private isRefreshingBizFlows = false;
@@ -297,7 +316,15 @@ export class AtlasController {
   private readonly btnAiDiscoverProject = el<HTMLButtonElement>('btn-ai-discover-project');
   private readonly btnBizDeepenNext = el<HTMLButtonElement>('btn-biz-deepen-next');
   private readonly btnBizSyncStale = el<HTMLButtonElement>('btn-biz-sync-stale');
-  private readonly btnBizToggleSteps = el<HTMLButtonElement>('btn-biz-toggle-steps');
+  /** 业务导图视图层级下拉触发按钮、当前标签、弹窗容器与档位选项 */
+  private readonly btnBizExpandLevel = el<HTMLButtonElement>('btn-biz-expand-level');
+  private readonly bizExpandLevelLabel = el<HTMLSpanElement>('biz-expand-level-label');
+  private readonly bizLevelPopover = el<HTMLDivElement>('biz-level-popover') as HTMLDivElement & {
+    hidePopover?: () => void;
+  };
+  private readonly bizLevelOptionButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('#biz-level-popover [data-biz-level]'),
+  );
   private readonly btnBizFit = el<HTMLButtonElement>('btn-biz-fit');
   private readonly bizCoverageStrip = el<HTMLDivElement>('biz-coverage-strip');
   private readonly bizCoverageBar = el<HTMLProgressElement>('biz-coverage-bar');
@@ -522,11 +549,32 @@ export class AtlasController {
   syncHostCapabilities(): void {
     this.btnAttachCodeRoute.hidden = !this.bridge.canUpdateModelContext();
     this.btnDeriveBusiness.textContent = this.bridge.canSendMessage()
-      ? '✨ AI 反推业务路线'
+      ? '✨ AI 反推功能路线'
       : '复制反推指令';
-    const aiLabel = this.bridge.canSendMessage() ? '✨ AI 梳理业务' : '复制梳理指令';
+    const aiLabel = this.bridge.canSendMessage() ? '✨ AI 梳理功能' : '复制梳理指令';
     this.btnAiDiscoverProject.textContent = aiLabel;
     this.btnEmptyAiDiscover.textContent = aiLabel;
+  }
+
+  /** 同步更新后的业务路线集合（用于功能详情卡反向显示所属业务路线） */
+  setBusinessJourneys(journeys: BusinessJourney[]): void {
+    this.businessJourneys = journeys;
+    if (this.selectedBizNodeId.startsWith('flow:')) {
+      this.renderBusinessReadPane();
+    }
+  }
+
+  /** 供外部控制器复用统一的 Markdown / 指令导出弹窗 */
+  openExportModal(title: string, markdown: string): void {
+    this.modalExportTitle.textContent = title;
+    this.modalExportText.value = markdown;
+    this.modalExport.showModal();
+  }
+
+  /** 更新内存中的功能路线并同步通知联动视图 */
+  private commitBusinessFlows(flows: BusinessFlow[]): void {
+    this.businessFlows = flows;
+    this.callbacks.onFlowsUpdated?.(flows);
   }
 
   /** 同步顶栏透传的组合项目、常用路径与活跃工作区元信息 */
@@ -556,7 +604,9 @@ export class AtlasController {
     this.resetFileTreeState();
     this.catalogRouteByFile.clear();
     this.catalogEntryCountByDir.clear();
-    this.businessFlows = [];
+    this.businessJourneys = [];
+    this.bizFlowsLoadedForRepo = '';
+    this.commitBusinessFlows([]);
     this.businessLoadSeq++;
     this.bizNodeFinder.setSource('', this.businessFlows);
     this.projectOverview = null;
@@ -564,7 +614,6 @@ export class AtlasController {
     this.selectedBizNodeId = 'root';
     this.expandedBizNodes.clear();
     this.bizExpandedInitialized = false;
-    this.allStepsExpanded = false;
     this.isEditingBizStep = false;
     this.bizSnippetCache.clear();
     this.currentMindMapRoot = null;
@@ -575,16 +624,17 @@ export class AtlasController {
     this.codeCanvas.render(null);
     this.stackView.render(null);
     this.bizMindMap.render(null);
-    this.syncToggleStepsButton();
+    this.bizLevelPopover.hidePopover?.();
+    this.syncExpandLevelControl();
     this.syncBusinessCoverageUi();
     this.updateIndexStatusPill();
   }
 
-  /** 按当前活跃 Tab 控制代码/业务工作区的侧边栏展开/收起 */
+  /** 按当前活跃 Tab 控制代码/功能工作区的侧边栏展开/收起 */
   setSidebarCollapsed(collapsed: boolean, tab: DevAtlasTab): void {
     if (tab === 'code') {
       this.codeWorkspace.classList.toggle('sidebar-collapsed', collapsed);
-    } else if (tab === 'business') {
+    } else if (tab === 'feature') {
       this.bizWorkspace.classList.toggle('sidebar-collapsed', collapsed);
     }
   }
@@ -622,12 +672,12 @@ export class AtlasController {
     return this.projects;
   }
 
-  /** 切换到「代码路线」或「业务路线」或响应工具定位请求时激活加载 */
+  /** 切换到「代码路线」或「功能路线」或响应工具定位请求时激活加载 */
   async activateForTab(
     tab: DevAtlasTab,
     options?: { mode?: CodeBrowseMode; target?: string },
   ): Promise<void> {
-    if (tab === 'editor') return;
+    if (tab === 'editor' || tab === 'business') return;
 
     await this.ensureProjectsLoaded();
     if (options?.mode) {
@@ -647,10 +697,18 @@ export class AtlasController {
         else if (options.mode === 'processes') await this.openProcessGraph(options.target);
         else await this.openSymbolGraph({ name: options.target });
       }
-    } else if (tab === 'business') {
+    } else if (tab === 'feature') {
       this.bizMindMap.fitView();
       await this.loadBusinessFlows();
     }
+  }
+
+  /** 确保已为当前项目加载过功能路线列表（供业务路线 Tab 联动选择器复用） */
+  async ensureBusinessFlowsLoaded(): Promise<BusinessFlow[]> {
+    if (this.activeRepoPath && this.bizFlowsLoadedForRepo !== this.activeRepoPath) {
+      await this.loadBusinessFlows();
+    }
+    return this.businessFlows;
   }
 
   /** 从文件编辑器一键跳转到「项目文件」目录树定位并打开该文件的路由或首个实时执行流 */
@@ -862,23 +920,22 @@ export class AtlasController {
 
   private async loadBusinessFlows(): Promise<void> {
     if (!this.activeRepoPath) return;
+    const targetRepo = this.activeRepoPath;
     const seq = ++this.businessLoadSeq;
     const res = await this.bridge
       .callTool<{ overview?: ProjectBusinessOverview | null; flows: BusinessFlow[] }>(
         'app_list_business_flows',
-        { repoPath: this.activeRepoPath },
+        { repoPath: targetRepo },
       )
       .catch(() => ({ overview: null, flows: [] }));
     // 切换项目后，晚到的旧数据不能重新进入当前项目的导图与查找结果。
     if (seq !== this.businessLoadSeq) return;
+    this.bizFlowsLoadedForRepo = targetRepo;
     this.projectOverview = res.overview ?? null;
-    this.businessFlows = res.flows;
+    this.commitBusinessFlows(res.flows);
 
-    // 初次进入或全清后，默认展开全部业务模块层，具体步骤保持收起以保证思维导图第一眼清爽
+    // 初次进入或全清后，默认保持「仅一级模块」收起态，保证第一眼导图清爽不拥挤
     if (!this.bizExpandedInitialized) {
-      for (const flow of this.businessFlows) {
-        this.ensureDomainExpanded(flow.domainPath || []);
-      }
       this.bizExpandedInitialized = true;
     }
 
@@ -927,12 +984,11 @@ export class AtlasController {
       });
       if (prevSnapshot === nextSnapshot) return;
 
+      this.bizFlowsLoadedForRepo = targetRepo;
       this.projectOverview = nextOverview;
-      this.businessFlows = res.flows;
+      this.commitBusinessFlows(res.flows);
+      // 初次静默拉取同样默认保持「仅一级模块」收起态，仅记录已完成初始化
       if (!this.bizExpandedInitialized) {
-        for (const flow of this.businessFlows) {
-          this.ensureDomainExpanded(flow.domainPath || []);
-        }
         this.bizExpandedInitialized = true;
       }
       this.rebuildAndRenderMindMap({ preserveViewport: true });
@@ -941,11 +997,11 @@ export class AtlasController {
     }
   }
 
-  /** 从代码视图一键跳转到业务思维导图中的对应业务功能或步骤 */
-  private jumpToBusinessFlow(flowId: string, stepId?: string): void {
+  /** 从代码视图或业务路线一键跳转到功能思维导图中的对应功能卡片或步骤 */
+  jumpToBusinessFlow(flowId: string, stepId?: string): void {
     this.pendingBizJump = { flowId, stepId };
     this.isEditingBizStep = false;
-    this.callbacks.onSwitchTab('business');
+    this.callbacks.onSwitchTab('feature');
   }
 
   /** 打开编辑项目业务概览弹窗 */
@@ -2054,7 +2110,7 @@ export class AtlasController {
       this.bizMindMap.render(null);
       this.renderBusinessOutline(filtered, hasKeyword);
       this.renderBusinessReadPane();
-      this.syncToggleStepsButton();
+      this.syncExpandLevelControl();
       this.syncStaleFlowsButton();
       this.syncBusinessCoverageUi();
       return;
@@ -2063,7 +2119,7 @@ export class AtlasController {
     this.bizCanvasEmpty.hidden = true;
     this.bizGraphSub.textContent =
       this.projectOverview?.summary ||
-      `${filtered.length} 个业务功能 · 点击节点 + 号展开步骤`;
+      `${filtered.length} 个业务功能 · 点击节点 + 号逐层展开`;
 
     const effectiveExpanded = new Set(this.expandedBizNodes);
     if (hasKeyword) {
@@ -2100,7 +2156,7 @@ export class AtlasController {
 
     this.renderBusinessOutline(filtered, hasKeyword);
     this.renderBusinessReadPane();
-    this.syncToggleStepsButton();
+    this.syncExpandLevelControl();
     this.syncStaleFlowsButton();
     this.syncBusinessCoverageUi();
   }
@@ -2128,13 +2184,170 @@ export class AtlasController {
     this.rebuildAndRenderMindMap({ preserveViewport: true, focusNodeId: nodeId });
   }
 
-  /** 同步顶栏「展开步骤 / 收起步骤」按钮状态 */
-  private syncToggleStepsButton(): void {
+  /** 统计当前业务导图的模块层级与可展开节点集合，供顶栏视图层级识别与切换使用 */
+  private collectBizHierarchyStats(): {
+    topDomains: Set<string>;
+    parentDomains: Set<string>;
+    allDomains: Set<string>;
+    subDomainCount: number;
+    expandableFlowIds: Set<string>;
+    totalStepCount: number;
+    hasSubDomains: boolean;
+  } {
+    const topDomains = new Set<string>();
+    const parentDomains = new Set<string>();
+    const allDomains = new Set<string>();
+    const expandableFlowIds = new Set<string>();
+    let totalStepCount = 0;
+
+    for (const flow of this.businessFlows) {
+      // 与 buildBusinessMindMapTree 保持一致的默认分组兜底
+      const segs =
+        Array.isArray(flow.domainPath) && flow.domainPath.length > 0
+          ? flow.domainPath
+          : ['未分组业务'];
+      let cur = '';
+      for (let i = 0; i < segs.length; i += 1) {
+        cur = cur ? `${cur}/${segs[i]}` : segs[i];
+        const domainId = `domain:${cur}`;
+        allDomains.add(domainId);
+        if (i === 0) topDomains.add(domainId);
+        // 只要后续仍有子模块路径，当前域即为包含子模块的父域
+        if (i < segs.length - 1) parentDomains.add(domainId);
+      }
+      totalStepCount += flow.steps.length;
+      if (flow.steps.length > 0) {
+        expandableFlowIds.add(`flow:${flow.id}`);
+      }
+    }
+
+    const subDomainCount = Math.max(0, allDomains.size - topDomains.size);
+    return {
+      topDomains,
+      parentDomains,
+      allDomains,
+      subDomainCount,
+      expandableFlowIds,
+      totalStepCount,
+      hasSubDomains: parentDomains.size > 0,
+    };
+  }
+
+  /** 根据当前展开节点集合与业务树结构识别所属预设视图层级 */
+  private detectBizExpandLevel(
+    stats: ReturnType<AtlasController['collectBizHierarchyStats']>,
+  ): BizExpandLevelDisplay {
+    // 仅统计当前项目中仍然有效的域/业务节点，避免删改业务后遗留 ID 干扰判断
+    const expandedDomains = new Set<string>();
+    const expandedFlows = new Set<string>();
+    for (const id of this.expandedBizNodes) {
+      if (stats.allDomains.has(id)) expandedDomains.add(id);
+      else if (stats.expandableFlowIds.has(id)) expandedFlows.add(id);
+    }
+
+    if (expandedDomains.size === 0 && expandedFlows.size === 0) {
+      return 'top-domains';
+    }
+    if (
+      stats.hasSubDomains &&
+      expandedFlows.size === 0 &&
+      setsEqual(expandedDomains, stats.parentDomains)
+    ) {
+      return 'sub-domains';
+    }
+    if (expandedFlows.size === 0 && setsEqual(expandedDomains, stats.allDomains)) {
+      return 'flows';
+    }
+    if (
+      stats.expandableFlowIds.size > 0 &&
+      setsEqual(expandedDomains, stats.allDomains) &&
+      setsEqual(expandedFlows, stats.expandableFlowIds)
+    ) {
+      return 'steps';
+    }
+    return 'custom';
+  }
+
+  /** 同步顶栏「视图层级」下拉触发按钮标签与面板内各档位选中态、数量说明 */
+  private syncExpandLevelControl(): void {
     const totalFlows = this.businessFlows.length;
-    const anyExpanded = this.businessFlows.some((f) => this.expandedBizNodes.has(`flow:${f.id}`));
-    this.allStepsExpanded = totalFlows > 0 && anyExpanded;
-    this.btnBizToggleSteps.disabled = totalFlows === 0;
-    this.btnBizToggleSteps.textContent = this.allStepsExpanded ? '收起步骤' : '展开步骤';
+    if (totalFlows === 0) {
+      this.btnBizExpandLevel.disabled = true;
+      this.bizExpandLevelLabel.textContent = '视图：仅模块';
+      this.bizLevelPopover.hidePopover?.();
+      return;
+    }
+
+    const stats = this.collectBizHierarchyStats();
+    const level = this.detectBizExpandLevel(stats);
+    const levelLabelMap: Record<BizExpandLevelDisplay, string> = {
+      'top-domains': '视图：仅模块',
+      'sub-domains': '视图：子模块',
+      flows: '视图：业务',
+      steps: '视图：含步骤',
+      custom: '视图：自定义',
+    };
+
+    this.btnBizExpandLevel.disabled = false;
+    this.bizExpandLevelLabel.textContent = levelLabelMap[level];
+
+    const descMap: Record<BizExpandLevel, string> = {
+      'top-domains': `全部收起，只看 ${stats.topDomains.size} 个一级模块`,
+      'sub-domains': `展开模块骨架，含 ${stats.subDomainCount} 个子模块`,
+      flows: `显示全部 ${totalFlows} 条业务，步骤收起`,
+      steps:
+        stats.totalStepCount > 0
+          ? `展开全部业务与 ${stats.totalStepCount} 个步骤`
+          : '当前暂无可展开的执行步骤',
+    };
+
+    for (const btn of this.bizLevelOptionButtons) {
+      const optLevel = btn.dataset.bizLevel as BizExpandLevel | undefined;
+      if (!optLevel) continue;
+      if (optLevel === 'sub-domains') {
+        btn.hidden = !stats.hasSubDomains;
+      }
+      if (optLevel === 'steps') {
+        btn.disabled = stats.expandableFlowIds.size === 0;
+      }
+      btn.setAttribute('aria-pressed', String(level === optLevel));
+      const descEl = btn.querySelector<HTMLElement>('[data-level-desc]');
+      if (descEl) {
+        descEl.textContent = descMap[optLevel];
+      }
+    }
+  }
+
+  /** 一键将业务思维导图切换到指定的展开层级并居中适应画布 */
+  private applyBizExpandLevel(level: BizExpandLevel): void {
+    if (this.businessFlows.length === 0) return;
+    const stats = this.collectBizHierarchyStats();
+    this.expandedBizNodes.clear();
+
+    if (level === 'sub-domains') {
+      for (const id of stats.parentDomains) {
+        this.expandedBizNodes.add(id);
+      }
+    } else if (level === 'flows' || level === 'steps') {
+      for (const id of stats.allDomains) {
+        this.expandedBizNodes.add(id);
+      }
+      if (level === 'steps') {
+        for (const id of stats.expandableFlowIds) {
+          this.expandedBizNodes.add(id);
+        }
+      }
+    }
+
+    // 收起步骤时，若当前选中在某个步骤节点上，回退到所属业务节点以保持上下文聚焦
+    if (level === 'flows' && this.selectedBizNodeId.startsWith('step:')) {
+      const flowId = this.selectedBizNodeId.split(':')[1] || '';
+      this.selectedBizNodeId = flowId ? `flow:${flowId}` : 'root';
+    }
+
+    this.isEditingBizStep = false;
+    this.bizLevelPopover.hidePopover?.();
+    this.rebuildAndRenderMindMap({ preserveViewport: false });
   }
 
   /** 按当前存在源码变更的业务数量刷新顶栏「同步变更」按钮 */
@@ -2216,7 +2429,7 @@ export class AtlasController {
         'app_save_business_flow',
         this.buildSaveFlowPayload(flow),
       );
-      this.businessFlows = this.businessFlows.map((f) => (f.id === res.flow.id ? res.flow : f));
+      this.commitBusinessFlows(this.businessFlows.map((f) => (f.id === res.flow.id ? res.flow : f)));
       this.rebuildAndRenderMindMap({ preserveViewport: true });
       this.callbacks.showToast('已刷新源码指纹，标记为最新', 'success');
     } catch (err) {
@@ -2798,7 +3011,7 @@ export class AtlasController {
             repoPath: this.activeRepoPath,
             flowId: flow.id,
           });
-          this.businessFlows = this.businessFlows.filter((f) => f.id !== flow.id);
+          this.commitBusinessFlows(this.businessFlows.filter((f) => f.id !== flow.id));
           this.expandedBizNodes.delete(`flow:${flow.id}`);
           this.selectedBizNodeId = 'root';
           this.rebuildAndRenderMindMap({ preserveViewport: false });
@@ -2940,6 +3153,49 @@ export class AtlasController {
           stepSec.appendChild(itemBtn);
         });
         card.appendChild(stepSec);
+      }
+
+      // 反向关联「所属业务路线」：一眼看清当前功能卡片被哪些端到端跨角色主线引用
+      const referencingNodes: Array<{ journey: BusinessJourney; nodeTitle: string; nodeId: string }> =
+        [];
+      for (const j of this.businessJourneys) {
+        for (const jn of j.nodes) {
+          if (jn.linkedFlowIds?.includes(flow.id)) {
+            referencingNodes.push({ journey: j, nodeTitle: jn.title, nodeId: jn.id });
+          }
+        }
+      }
+      if (referencingNodes.length > 0) {
+        const jSec = document.createElement('div');
+        jSec.className = 'biz-read-section';
+        const jTitle = document.createElement('div');
+        jTitle.className = 'inspector-section-title';
+        jTitle.textContent = `所属业务路线（${referencingNodes.length} 处串联）`;
+        jSec.appendChild(jTitle);
+
+        for (const item of referencingNodes) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'journey-linked-flow-btn';
+          const top = document.createElement('div');
+          top.className = 'journey-linked-flow-top';
+          const nameEl = document.createElement('strong');
+          nameEl.textContent = item.journey.title;
+          const jumpEl = document.createElement('span');
+          jumpEl.className = 'journey-linked-jump';
+          jumpEl.textContent = '泳道定位 →';
+          top.append(nameEl, jumpEl);
+
+          const sub = document.createElement('div');
+          sub.className = 'journey-linked-flow-sub';
+          sub.textContent = `所在环节：${item.nodeTitle}`;
+          btn.append(top, sub);
+          btn.addEventListener('click', () => {
+            this.callbacks.onJumpToBusinessJourney?.(item.journey.id, item.nodeId);
+          });
+          jSec.appendChild(btn);
+        }
+        card.appendChild(jSec);
       }
 
       // 汇总当前业务涉及的核心源码入口（包含骨架 entryRefs 与步骤 codeRefs 并去重）
@@ -3608,7 +3864,8 @@ export class AtlasController {
       statsEl.className = 'project-stats';
       const items = [
         `索引体积: ${proj.indexed ? formatBytes(proj.indexSizeBytes) : '无'}`,
-        `业务路线: ${proj.businessFlowCount} 条`,
+        `功能路线: ${proj.businessFlowCount} 条`,
+        `业务路线: ${proj.businessJourneyCount ?? 0} 条`,
       ];
       if (proj.isGroup) {
         items.push(`已索引成员: ${proj.indexedMemberCount ?? 0}/${proj.memberCount ?? 0}`);
@@ -3719,14 +3976,14 @@ export class AtlasController {
           }
         });
         actions.appendChild(btnDelGroup);
-      } else if (proj.indexed || proj.businessFlowCount > 0) {
+      } else if (proj.indexed || proj.businessFlowCount > 0 || (proj.businessJourneyCount ?? 0) > 0) {
         const btnDel = document.createElement('button');
         btnDel.type = 'button';
         btnDel.className = 'btn btn-danger btn-sm';
         btnDel.textContent = '删除/清理';
         btnDel.addEventListener('click', () => {
           this.pendingDeleteProject = proj;
-          this.modalAtlasDeleteDesc.textContent = `项目：${proj.name}（${proj.repoPath}），索引占用 ${formatBytes(proj.indexSizeBytes)}，已沉淀 ${proj.businessFlowCount} 条业务路线。`;
+          this.modalAtlasDeleteDesc.textContent = `项目：${proj.name}（${proj.repoPath}），索引占用 ${formatBytes(proj.indexSizeBytes)}，已沉淀 ${proj.businessFlowCount} 条功能路线、${proj.businessJourneyCount ?? 0} 条业务路线。`;
           this.btnAtlasDelIndexOnly.disabled = !proj.indexed;
           this.modalAtlasDelete.showModal();
         });
@@ -3771,25 +4028,34 @@ export class AtlasController {
         void this.dispatchIncrementalSync(staleFlows);
       }
     });
-    this.btnBizToggleSteps.addEventListener('click', () => {
-      if (this.businessFlows.length === 0) return;
-      if (this.allStepsExpanded) {
-        for (const f of this.businessFlows) {
-          this.expandedBizNodes.delete(`flow:${f.id}`);
-        }
-        if (this.selectedBizNodeId.startsWith('step:')) {
-          const flowId = this.selectedBizNodeId.split(':')[1] || '';
-          this.selectedBizNodeId = flowId ? `flow:${flowId}` : 'root';
-        }
+    // 同步视图层级下拉面板展开状态，并在不支持 CSS Anchor Positioning 的环境中按视口边界定位
+    this.bizLevelPopover.addEventListener('toggle', (ev) => {
+      const isOpen = (ev as ToggleEvent).newState === 'open';
+      this.btnBizExpandLevel.setAttribute('aria-expanded', String(isOpen));
+      if (!isOpen || CSS.supports('position-area: block-end')) return;
+
+      const btnRect = this.btnBizExpandLevel.getBoundingClientRect();
+      const popRect = this.bizLevelPopover.getBoundingClientRect();
+      const left = Math.max(8, Math.min(btnRect.left, window.innerWidth - popRect.width - 8));
+      let top = btnRect.bottom + 6;
+      if (top + popRect.height > window.innerHeight - 8 && btnRect.top - popRect.height - 6 >= 8) {
+        top = btnRect.top - popRect.height - 6;
       } else {
-        for (const f of this.businessFlows) {
-          this.ensureDomainExpanded(f.domainPath || []);
-          this.expandedBizNodes.add(`flow:${f.id}`);
-        }
+        top = Math.max(8, Math.min(top, window.innerHeight - popRect.height - 8));
       }
-      this.isEditingBizStep = false;
-      this.rebuildAndRenderMindMap({ preserveViewport: false });
+      this.bizLevelPopover.style.left = `${left}px`;
+      this.bizLevelPopover.style.top = `${top}px`;
     });
+
+    // 绑定视图层级下拉面板各档位点击切换
+    for (const btn of this.bizLevelOptionButtons) {
+      btn.addEventListener('click', () => {
+        const level = btn.dataset.bizLevel as BizExpandLevel | undefined;
+        if (level) {
+          this.applyBizExpandLevel(level);
+        }
+      });
+    }
 
     // 切换符号图的「多步执行流」与「上下游影响」展示范围
     const switchSymbolScope = (mode: SymbolGraphViewMode) => {
@@ -3934,7 +4200,7 @@ export class AtlasController {
       if (this.bridge.canSendMessage()) {
         const sent = await this.bridge.sendMessage(prompt);
         if (sent) {
-          this.callbacks.showToast('已发送业务路线反推指令，生成后在「业务路线」查看', 'success');
+          this.callbacks.showToast('已发送功能路线反推指令，生成后在「功能路线」查看', 'success');
           return;
         }
       }
@@ -3967,7 +4233,7 @@ export class AtlasController {
         '',
         '【阶段 3（总）：跨模块缝合与 100% 终审验收】',
         `6. 调用 \`atlas_list_business_flows(repoPath="${this.activeRepoPath}", compact=true)\` 核验 \`stats.outline === 0\`（有残余则补跑），结合各模块跨模块边与缺口清单完成去重缝合；`,
-        `7. 最后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 展示，并输出完整【模块覆盖对账表】（\`outline\` 全部清零）与【跨模块联动及待确认风险汇总】。`,
+        `7. 最后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="feature")\` 展示，并输出完整【模块覆盖对账表】（\`outline\` 全部清零）与【跨模块联动及待确认风险汇总】。`,
       ].join('\n');
 
       await this.sendAiPromptOrCopy(
@@ -4067,7 +4333,7 @@ export class AtlasController {
           'app_save_business_flow',
           this.buildSaveFlowPayload(flow, { steps: updatedSteps }),
         );
-        this.businessFlows = this.businessFlows.map((f) => (f.id === res.flow.id ? res.flow : f));
+        this.commitBusinessFlows(this.businessFlows.map((f) => (f.id === res.flow.id ? res.flow : f)));
         this.isEditingBizStep = false;
         this.rebuildAndRenderMindMap({ preserveViewport: true });
         this.callbacks.showToast('步骤说明已保存', 'success');
@@ -4103,7 +4369,7 @@ export class AtlasController {
           'app_save_business_flow',
           this.buildSaveFlowPayload(flow, { steps: nextSteps, edges: nextEdges }),
         );
-        this.businessFlows = this.businessFlows.map((f) => (f.id === res.flow.id ? res.flow : f));
+        this.commitBusinessFlows(this.businessFlows.map((f) => (f.id === res.flow.id ? res.flow : f)));
         this.expandedBizNodes.add(`flow:${res.flow.id}`);
         this.selectedBizNodeId = `step:${res.flow.id}:${newId}`;
         this.isEditingBizStep = true;
@@ -4161,7 +4427,7 @@ export class AtlasController {
             }),
           );
           this.modalNewFlow.close();
-          this.businessFlows = this.businessFlows.map((f) => (f.id === res.flow.id ? res.flow : f));
+          this.commitBusinessFlows(this.businessFlows.map((f) => (f.id === res.flow.id ? res.flow : f)));
           this.ensureDomainExpanded(res.flow.domainPath || []);
           this.selectedBizNodeId = `flow:${res.flow.id}`;
           this.rebuildAndRenderMindMap({
@@ -4188,7 +4454,7 @@ export class AtlasController {
             ],
           });
           this.modalNewFlow.close();
-          this.businessFlows = [res.flow, ...this.businessFlows];
+          this.commitBusinessFlows([res.flow, ...this.businessFlows]);
           this.ensureDomainExpanded(res.flow.domainPath || []);
           const flowNodeId = `flow:${res.flow.id}`;
           this.expandedBizNodes.add(flowNodeId);
@@ -4385,7 +4651,8 @@ export class AtlasController {
           this.renderCodeList();
           this.renderUnindexedGuide();
           if (mode === 'all') {
-            this.businessFlows = [];
+            this.businessJourneys = [];
+            this.commitBusinessFlows([]);
             this.projectOverview = null;
             this.expandedBizNodes.clear();
             this.bizExpandedInitialized = false;
@@ -4399,8 +4666,8 @@ export class AtlasController {
         this.callbacks.onProjectsUpdated(this.projects);
         this.callbacks.showToast(
           mode === 'index_only'
-            ? `已清理 ${target.name} 的代码索引（业务路线已保留）`
-            : `已彻底删除 ${target.name} 的索引与业务路线`,
+            ? `已清理 ${target.name} 的代码索引（功能与业务路线已保留）`
+            : `已彻底删除 ${target.name} 的索引与功能/业务路线`,
           'success',
         );
       } catch (err) {
@@ -4702,7 +4969,7 @@ export class AtlasController {
         `请用 Dev Atlas 对项目 \`${this.activeRepoPath}\` 做一次全仓漏项核查与补齐：`,
         `1. 调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}", includeRouteDetails=false)\` 对照 \`moduleBuckets\` 中的 \`uncoveredEntries\` 与 \`frontendPages\`；`,
         '2. 若发现遗漏模块或纯前端功能页面，先用 `atlas_save_business_outlines` 补全登记，再通过 `atlas_get_module_workpack` 领取并按 `clusteredFiles` 读源码，调用 `atlas_save_business_flows` 批量升级为 `detailed`（已深挖路线绝不重复覆盖）；',
-        `3. 完成后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 并汇报核查对账结果。`,
+        `3. 完成后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="feature")\` 并汇报核查对账结果。`,
       ].join('\n');
       await this.sendAiPromptOrCopy(prompt, '已派发全仓补漏复查任务', 'AI 全仓补漏复查指令');
       return;
@@ -4730,7 +4997,7 @@ export class AtlasController {
           ]),
       '2. 支持子代理编排的宿主，按模块派发干净上下文子代理（**每批并发上限 3 个**，遇到限流或单线程宿主自动降级为逐模块串行循环）；',
       '3. 每个模块按 `atlas_get_module_workpack` 提供的 `clusteredFiles` 聚类读透原汁原味源码，结合 `atlas_inspect_route` 补齐步骤、`dataSources`、`inputs`、`outputs`、`formula`、`rules`、`uiEffect`、`codeRefs` 与 `confidence`，务必携带原 `id` 批量调用 `atlas_save_business_flows` 升级落盘；',
-      `4. 全部完成后调用 \`atlas_list_business_flows(repoPath="${this.activeRepoPath}", compact=true)\` 核验 \`stats.outline === 0\`，执行跨模块缝合验收，最后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 并输出完整【模块覆盖对账表】。`,
+      `4. 全部完成后调用 \`atlas_list_business_flows(repoPath="${this.activeRepoPath}", compact=true)\` 核验 \`stats.outline === 0\`，执行跨模块缝合验收，最后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="feature")\` 并输出完整【模块覆盖对账表】。`,
     ].join('\n');
 
     await this.sendAiPromptOrCopy(
@@ -4756,7 +5023,7 @@ export class AtlasController {
       `1. 先调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}", moduleFilter="${domainPath[domainPath.length - 1] || domainStr}")\` 与 \`atlas_get_module_workpack(repoPath="${this.activeRepoPath}", domain="${domainStr}", detailLevel="all")\` 核查本模块是否还有遗漏的路由、前端页面或后台任务；若有漏项先调 \`atlas_save_business_outlines\` 补齐骨架；`,
       `2. 再调用 \`atlas_get_module_workpack(repoPath="${this.activeRepoPath}", domain="${domainStr}")\` 领取待深挖条目，优先按 \`clusteredFiles\` 聚类一次性通读共享源码并结合 \`atlas_inspect_route\` 核实跨端调用，写清 \`dataSources\`、\`inputs\`、\`outputs\`、\`formula\`、\`rules\`、\`uiEffect\`、\`codeRefs\` 与 \`confidence\`；`,
       '3. 务必携带原有 `id` 调用 `atlas_save_business_flows` 批量升级为 `detailed`（若 `hasMoreInDomain` 为 true 则继续领下一批直至本模块 `outline` 清零）；',
-      `4. 全部完成后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 并汇报本模块最终完成率。`,
+      `4. 全部完成后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="feature")\` 并汇报本模块最终完成率。`,
     ].join('\n');
 
     await this.sendAiPromptOrCopy(

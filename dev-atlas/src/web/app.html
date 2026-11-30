@@ -20,7 +20,7 @@
           </svg>
         </button>
 
-        <div class="brand" title="Dev Atlas：文件编辑 × 代码路线 × 业务路线">
+        <div class="brand" title="Dev Atlas：文件编辑 × 代码路线 × 功能路线 × 业务路线">
           <span class="brand-badge">DA</span>
           <span class="brand-title">Dev Atlas</span>
         </div>
@@ -45,16 +45,16 @@
         </div>
       </div>
 
-      <!-- 顶部中央：三大核心视角切换（文件编辑 / 代码路线 / 业务路线） -->
-      <nav id="workspace-mode-group" class="mode-switcher" aria-label="工作模式切换">
-        <button type="button" class="mode-tab active" data-tab="editor">
+      <!-- 顶部中央：四大核心视角切换（文件编辑 / 代码路线 / 功能路线 / 业务路线） -->
+      <nav id="workspace-mode-group" class="mode-switcher" role="tablist" focusgroup="tablist nomemory" aria-label="工作模式切换">
+        <button type="button" role="tab" class="mode-tab active" data-tab="editor" aria-selected="true" focusgroupstart tabindex="0">
           <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
             <path d="M9.5 2.5H4a1.5 1.5 0 0 0-1.5 1.5v8A1.5 1.5 0 0 0 4 13.5h8a1.5 1.5 0 0 0 1.5-1.5V6.5L9.5 2.5z"></path>
             <polyline points="9.5 2.5 9.5 6.5 13.5 6.5"></polyline>
           </svg>
           <span>文件编辑</span>
         </button>
-        <button type="button" class="mode-tab" data-tab="code">
+        <button type="button" role="tab" class="mode-tab" data-tab="code" aria-selected="false" tabindex="-1">
           <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
             <circle cx="3.5" cy="4" r="1.5"></circle>
             <circle cx="12.5" cy="4" r="1.5"></circle>
@@ -63,12 +63,21 @@
           </svg>
           <span>代码路线</span>
         </button>
-        <button type="button" class="mode-tab" data-tab="business">
+        <button type="button" role="tab" class="mode-tab" data-tab="feature" aria-selected="false" tabindex="-1">
           <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
             <rect x="2" y="2.5" width="4.5" height="3.5" rx="1"></rect>
             <rect x="9.5" y="2.5" width="4.5" height="3.5" rx="1"></rect>
             <rect x="5.75" y="10" width="4.5" height="3.5" rx="1"></rect>
             <path d="M6.5 4.25h3M4.25 6v2h7.5V6M8 8v2"></path>
+          </svg>
+          <span>功能路线</span>
+        </button>
+        <button type="button" role="tab" class="mode-tab" data-tab="business" aria-selected="false" tabindex="-1">
+          <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="2" y="2.5" width="12" height="3.2" rx="0.8"></rect>
+            <rect x="2" y="6.8" width="12" height="3.2" rx="0.8"></rect>
+            <rect x="2" y="11.1" width="12" height="2.6" rx="0.8"></rect>
+            <path d="M5.5 2.5v11.2M9.5 4.1h2.5M7 8.4h3"></path>
           </svg>
           <span>业务路线</span>
         </button>
@@ -101,7 +110,7 @@
       <button id="btn-cancel-scan" class="btn-ghost btn-xs" type="button">取消</button>
     </div>
 
-    <!-- 主工作区容器：按模式切换展示文件编辑 / 代码路线 / 业务路线 -->
+    <!-- 主工作区容器：按模式切换展示文件编辑 / 代码路线 / 功能路线 / 业务路线 -->
     <main class="app-main">
       <!-- ==================== 视角一：文件编辑 ==================== -->
       <section id="view-editor" class="view-panel active" data-tab-panel="editor">
@@ -209,7 +218,7 @@
               <div class="empty-card">
                 <div class="empty-badge">Dev Atlas</div>
                 <h2>轻量编辑 × 立体代码地图</h2>
-                <p>从左侧目录树选择一个文件开始编辑，或切换到上方「代码路线」「业务路线」直接查看调用链与前后端接口映射。</p>
+                <p>从左侧目录树选择一个文件开始编辑，或切换到上方「代码路线」「功能路线」「业务路线」直接查看调用链、功能目录树与跨角色泳道主线。</p>
                 <div class="empty-shortcuts">
                   <span><kbd>⌘S</kbd> 保存</span>
                   <span><kbd>⌘L</kbd> 附带文件</span>
@@ -360,16 +369,16 @@
         </div>
       </section>
 
-      <!-- ==================== 视角三：业务路线 ==================== -->
-      <section id="view-business" class="view-panel" data-tab-panel="business" hidden>
+      <!-- ==================== 视角三：功能路线（全量原子功能目录树） ==================== -->
+      <section id="view-business" class="view-panel" data-tab-panel="feature" hidden>
         <div id="biz-workspace" class="atlas-workspace">
           <aside id="biz-sidebar" class="atlas-sidebar biz-outline-sidebar">
             <div class="atlas-sidebar-top">
               <div class="biz-sidebar-head">
-                <span class="sidebar-title">业务目录</span>
+                <span class="sidebar-title">功能目录</span>
               </div>
               <div class="atlas-search-wrap">
-                <input id="biz-search-input" type="search" placeholder="搜索模块或业务…" autocomplete="off" />
+                <input id="biz-search-input" type="search" placeholder="搜索模块或功能…" autocomplete="off" />
               </div>
             </div>
             <div id="biz-list" class="biz-list"></div>
@@ -378,22 +387,62 @@
           <section class="atlas-canvas-pane">
             <div class="canvas-topbar">
               <div class="canvas-heading">
-                <h2 id="biz-graph-title" class="canvas-title">业务思维导图</h2>
-                <p id="biz-graph-sub" class="canvas-sub">点击节点展开执行步骤，右侧阅读业务与源码</p>
+                <h2 id="biz-graph-title" class="canvas-title">功能思维导图</h2>
+                <p id="biz-graph-sub" class="canvas-sub">点击节点 + 号逐层展开模块、功能与前后端步骤</p>
                 <div id="biz-coverage-strip" class="biz-coverage-strip" hidden>
-                  <progress id="biz-coverage-bar" class="biz-progress" value="0" max="1" aria-label="业务深挖进度"></progress>
+                  <progress id="biz-coverage-bar" class="biz-progress" value="0" max="1" aria-label="功能深挖进度"></progress>
                   <span id="biz-coverage-text" class="biz-coverage-text"></span>
                 </div>
               </div>
 
               <div class="canvas-toolbar">
-                <button id="btn-ai-discover-project" class="toolbar-btn primary" type="button" title="让 AI 按「全局骨架 → 模块并发深挖 → 跨模块验收」全自动 100% 梳理业务思维导图">✨ AI 梳理业务</button>
+                <button id="btn-ai-discover-project" class="toolbar-btn primary" type="button" title="让 AI 按「全局骨架 → 模块并发深挖 → 跨模块验收」全自动 100% 梳理功能思维导图">✨ AI 梳理功能</button>
                 <button id="btn-biz-deepen-next" class="toolbar-btn is-accent-btn" type="button" hidden title="检测到上次梳理意外中断并残留未完成骨架，点击派发 AI 自动断点续挖至 100%">🔁 断点续挖</button>
-                <button id="btn-biz-sync-stale" class="toolbar-btn is-warn-btn" type="button" hidden title="仅针对源码已变更的业务路线派发 AI 局部增量同步">🔄 同步变更</button>
-                <button id="btn-biz-toggle-steps" class="toolbar-btn" type="button" title="一键展开或收起全部业务的执行步骤">展开步骤</button>
+                <button id="btn-biz-sync-stale" class="toolbar-btn is-warn-btn" type="button" hidden title="仅针对源码已变更的功能路线派发 AI 局部增量同步">🔄 同步变更</button>
+                <button
+                  id="btn-biz-expand-level"
+                  class="toolbar-btn biz-level-trigger"
+                  type="button"
+                  popovertarget="biz-level-popover"
+                  aria-expanded="false"
+                  title="一键切换功能思维导图的展开层级"
+                >
+                  <span id="biz-expand-level-label">视图：仅模块</span>
+                  <span class="biz-level-caret" aria-hidden="true">▾</span>
+                </button>
+                <div id="biz-level-popover" popover="auto" class="biz-level-popover" aria-label="选择功能导图展开层级">
+                  <button class="biz-level-option" type="button" data-biz-level="top-domains" aria-pressed="true">
+                    <span class="biz-level-check" aria-hidden="true">✓</span>
+                    <span class="biz-level-option-main">
+                      <span class="biz-level-option-title">仅一级模块</span>
+                      <span class="biz-level-option-desc" data-level-desc="top-domains">全部收起，只看大模块</span>
+                    </span>
+                  </button>
+                  <button class="biz-level-option" type="button" data-biz-level="sub-domains" aria-pressed="false">
+                    <span class="biz-level-check" aria-hidden="true">✓</span>
+                    <span class="biz-level-option-main">
+                      <span class="biz-level-option-title">展开到子模块</span>
+                      <span class="biz-level-option-desc" data-level-desc="sub-domains">查看完整模块架构，隐藏功能</span>
+                    </span>
+                  </button>
+                  <button class="biz-level-option" type="button" data-biz-level="flows" aria-pressed="false">
+                    <span class="biz-level-check" aria-hidden="true">✓</span>
+                    <span class="biz-level-option-main">
+                      <span class="biz-level-option-title">展开到功能</span>
+                      <span class="biz-level-option-desc" data-level-desc="flows">显示全部功能卡片，步骤收起</span>
+                    </span>
+                  </button>
+                  <button class="biz-level-option" type="button" data-biz-level="steps" aria-pressed="false">
+                    <span class="biz-level-check" aria-hidden="true">✓</span>
+                    <span class="biz-level-option-main">
+                      <span class="biz-level-option-title">全展开（含步骤）</span>
+                      <span class="biz-level-option-desc" data-level-desc="steps">展开全部功能及执行步骤</span>
+                    </span>
+                  </button>
+                </div>
                 <button id="btn-biz-fit" class="btn-xs" type="button" title="居中适应画布">居中</button>
-                <button id="btn-export-biz-tree" class="toolbar-btn" type="button" title="导出完整业务思维导图上手手册">导出手册</button>
-                <button id="btn-new-business-flow" class="toolbar-btn" type="button" title="手动添加一条业务功能">+ 新建</button>
+                <button id="btn-export-biz-tree" class="toolbar-btn" type="button" title="导出完整业务与功能路线上手手册">导出手册</button>
+                <button id="btn-new-business-flow" class="toolbar-btn" type="button" title="手动添加一条功能卡片">+ 新建</button>
               </div>
             </div>
 
@@ -412,11 +461,11 @@
               </div>
               <div id="biz-canvas-empty" class="canvas-empty" hidden>
                 <div class="canvas-empty-card">
-                  <h3>还没有梳理过项目业务</h3>
-                  <p>点下方按钮让 AI 自动扫通前后端代码并 100% 深挖生成业务思维导图，或手动新建第一条业务。</p>
+                  <h3>还没有梳理过项目功能</h3>
+                  <p>点下方按钮让 AI 自动扫通前后端代码并 100% 深挖生成功能思维导图，或手动新建第一条功能。</p>
                   <div class="canvas-empty-actions">
-                    <button id="btn-empty-ai-discover" class="btn-primary" type="button">✨ AI 梳理项目业务</button>
-                    <button id="btn-empty-new-flow" class="btn-ghost" type="button">+ 手动新建业务</button>
+                    <button id="btn-empty-ai-discover" class="btn-primary" type="button">✨ AI 梳理功能</button>
+                    <button id="btn-empty-new-flow" class="btn-ghost" type="button">+ 手动新建功能</button>
                   </div>
                 </div>
               </div>
@@ -464,6 +513,132 @@
                 <button id="btn-save-step" class="btn-primary btn-sm" type="submit">保存</button>
                 <button id="btn-cancel-step-edit" class="btn-ghost btn-sm" type="button">取消</button>
                 <button id="btn-add-step-after" class="btn-ghost btn-sm" type="button">+ 下一步</button>
+              </div>
+            </form>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ==================== 视角四：业务路线（跨角色泳道图） ==================== -->
+      <section id="view-journey" class="view-panel" data-tab-panel="business" hidden>
+        <div id="journey-workspace" class="atlas-workspace">
+          <aside id="journey-sidebar" class="atlas-sidebar journey-sidebar">
+            <div class="atlas-sidebar-top">
+              <div class="biz-sidebar-head">
+                <span class="sidebar-title">业务路线清单</span>
+              </div>
+              <div id="journey-category-filter" class="journey-cat-group" role="group" aria-label="业务路线分类筛选">
+                <button type="button" class="journey-cat-btn" data-journey-cat="all" aria-pressed="true">全部</button>
+                <button type="button" class="journey-cat-btn" data-journey-cat="main_flow" aria-pressed="false">主流程</button>
+                <button type="button" class="journey-cat-btn" data-journey-cat="entity_lifecycle" aria-pressed="false">生命周期</button>
+                <button type="button" class="journey-cat-btn" data-journey-cat="role_journey" aria-pressed="false">角色旅程</button>
+              </div>
+              <search class="atlas-search-wrap">
+                <input id="journey-search-input" type="search" placeholder="搜索路线、实体、泳道或状态…" aria-label="搜索业务路线" autocomplete="off" />
+              </search>
+            </div>
+            <div id="journey-list" class="biz-list journey-list"></div>
+          </aside>
+
+          <div id="journey-resizer-left" class="pane-resizer" title="拖拽调整左侧清单宽度"></div>
+
+          <section class="atlas-canvas-pane">
+            <div class="canvas-topbar">
+              <div class="canvas-heading">
+                <h2 id="journey-graph-title" class="canvas-title">业务路线（跨角色泳道图）</h2>
+                <p id="journey-graph-sub" class="canvas-sub">串联跨模块与跨角色端到端主线、实体生命周期与角色旅程</p>
+              </div>
+
+              <div class="canvas-toolbar">
+                <button id="btn-ai-discover-journeys" class="toolbar-btn primary" type="button" title="基于已梳理的功能路线或源码，让 AI 自动串联生成跨角色泳道图">✨ AI 串联业务路线</button>
+                <button id="btn-journey-sync-stale" class="toolbar-btn is-warn-btn" type="button" hidden title="针对受功能或直挂源码变更波及的业务路线派发 AI 增量核对">🔄 同步变更</button>
+                <div class="view-toggle-group" title="切换泳道排布方向">
+                  <button id="btn-journey-horizontal" class="view-toggle-btn" aria-pressed="true" type="button" title="横向泳道（按角色分行，从左到右推进）">→ 横向泳道</button>
+                  <button id="btn-journey-vertical" class="view-toggle-btn" aria-pressed="false" type="button" title="纵向泳道（按角色分列，从上到下推进）">↓ 纵向泳道</button>
+                </div>
+                <div class="zoom-group">
+                  <button id="btn-journey-zoom-out" class="icon-btn" type="button" title="缩小">−</button>
+                  <button id="btn-journey-fit" class="btn-xs" type="button" title="居中适应画布">居中</button>
+                  <button id="btn-journey-zoom-in" class="icon-btn" type="button" title="放大">+</button>
+                </div>
+                <button id="btn-export-journey" class="toolbar-btn" type="button" title="导出当前业务路线的 Mermaid 泳道图与对照表">导出手册</button>
+                <button id="btn-new-journey" class="toolbar-btn" type="button" title="新建一条跨角色业务路线">+ 新建</button>
+              </div>
+            </div>
+
+            <div class="canvas-body">
+              <div id="journey-swimlane-stage" class="canvas-stage"></div>
+              <div id="journey-canvas-empty" class="canvas-empty" hidden>
+                <div class="canvas-empty-card">
+                  <h3>还没有串联过跨角色业务路线</h3>
+                  <p>业务路线以跨角色泳道图呈现端到端主流程、实体生命周期或角色旅程，支持挂载「功能路线」卡片并随源码变更自动联动标黄。</p>
+                  <div class="canvas-empty-actions">
+                    <button id="btn-empty-ai-journeys" class="btn-primary" type="button">✨ AI 串联业务路线</button>
+                    <button id="btn-empty-new-journey" class="btn-ghost" type="button">+ 手动新建路线</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <aside id="journey-inspector" class="atlas-inspector">
+            <div id="journey-read-pane" class="biz-read-pane"></div>
+
+            <form id="journey-node-form" class="inspector-card biz-step-form" hidden>
+              <div class="inspector-section-title">编辑业务环节</div>
+              <label class="field-label" for="edit-jnode-title">
+                <span>环节名称</span>
+                <input id="edit-jnode-title" name="title" type="text" required />
+              </label>
+              <label class="field-label" for="edit-jnode-lane">
+                <span>所属泳道</span>
+                <select id="edit-jnode-lane" name="laneId"></select>
+              </label>
+              <label class="field-label" for="edit-jnode-kind">
+                <span>节点类型</span>
+                <select id="edit-jnode-kind" name="nodeKind">
+                  <option value="start">触发起点</option>
+                  <option value="action">业务环节</option>
+                  <option value="decision">判断分支</option>
+                  <option value="manual">人工操作</option>
+                  <option value="async">异步任务</option>
+                  <option value="end">流程终点</option>
+                  <option value="error">异常分支</option>
+                </select>
+              </label>
+              <label class="field-label" for="edit-jnode-state">
+                <span>状态变化（可选）</span>
+                <input id="edit-jnode-state" name="stateChange" type="text" placeholder="例如：待支付 → 已支付" />
+              </label>
+              <label class="field-label" for="edit-jnode-summary">
+                <span>环节说明</span>
+                <textarea id="edit-jnode-summary" name="summary" rows="3" required placeholder="用业务语言写清这一步由谁触发、做了什么、产出什么结果"></textarea>
+              </label>
+              <label class="field-label" for="edit-jnode-rules">
+                <span>流转规则与约束（每行一条，可选）</span>
+                <textarea id="edit-jnode-rules" name="rules" rows="2" placeholder="每行写一条前置校验、权限或异常兜底规则"></textarea>
+              </label>
+
+              <div class="field-label">
+                <label for="edit-jnode-flow-filter">关联功能路线卡片（可多选，变更自动联动）</label>
+                <input id="edit-jnode-flow-filter" name="flowFilter" type="search" placeholder="过滤功能名称或所属模块…" autocomplete="off" />
+                <div id="edit-jnode-flow-picker" class="journey-flow-picker"></div>
+              </div>
+
+              <label class="field-label" for="edit-jnode-coderefs">
+                <span>直挂源码锚点（可选，每行：符号名 | 文件路径:行号）</span>
+                <textarea id="edit-jnode-coderefs" name="codeRefs" rows="2" placeholder="例如：closeOrder | src/order/OrderService.java:88"></textarea>
+              </label>
+
+              <div class="field-label">
+                <span>下游流转连线</span>
+                <div id="edit-jnode-edges-list" class="journey-edges-edit-list"></div>
+                <button id="btn-jnode-add-edge" class="btn-ghost btn-sm" type="button">+ 添加下游连线</button>
+              </div>
+
+              <div class="form-actions">
+                <button id="btn-save-jnode" class="btn-primary btn-sm" type="submit">保存环节</button>
+                <button id="btn-cancel-jnode-edit" class="btn-ghost btn-sm" type="button">取消</button>
               </div>
             </form>
           </aside>
@@ -627,7 +802,7 @@
       <p id="modal-atlas-delete-desc" class="modal-desc"></p>
       <div class="modal-actions">
         <button id="btn-atlas-del-cancel" type="button" class="btn-ghost">取消</button>
-        <button id="btn-atlas-del-index-only" type="button" class="btn-primary">仅删代码索引（保留业务路线）</button>
+        <button id="btn-atlas-del-index-only" type="button" class="btn-primary">仅删代码索引（保留功能与业务路线）</button>
         <button id="btn-atlas-del-all" type="button" class="btn-danger">全部删除</button>
       </div>
     </div>
@@ -681,6 +856,59 @@
       <div class="modal-actions">
         <button id="btn-overview-cancel" type="button" class="btn-ghost">取消</button>
         <button class="btn-primary" type="submit">保存概览</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modal-journey-meta" class="modal-dialog modal-wide" aria-labelledby="modal-journey-meta-title">
+    <form id="journey-meta-form" class="modal-card">
+      <h1 id="modal-journey-meta-title" class="modal-title">新建跨角色业务路线</h1>
+      <label class="field-label" for="jmeta-title">
+        <span>路线标题</span>
+        <input id="jmeta-title" name="title" type="text" required autofocus placeholder="例如：订单下单、支付回调与履约闭环" />
+      </label>
+
+      <fieldset class="journey-fieldset">
+        <legend>视角分类</legend>
+        <div class="journey-radio-group">
+          <label class="journey-radio-label">
+            <input type="radio" name="jmetaCategory" value="main_flow" checked />
+            <span>端到端主流程</span>
+          </label>
+          <label class="journey-radio-label">
+            <input type="radio" name="jmetaCategory" value="entity_lifecycle" />
+            <span>实体生命周期</span>
+          </label>
+          <label class="journey-radio-label">
+            <input type="radio" name="jmetaCategory" value="role_journey" />
+            <span>角色旅程</span>
+          </label>
+        </div>
+      </fieldset>
+
+      <label class="field-label" for="jmeta-entity">
+        <span>核心实体（可选）</span>
+        <input id="jmeta-entity" name="entityName" type="text" placeholder="例如：订单 / 审批单 / 工单" />
+      </label>
+      <label class="field-label" for="jmeta-trigger">
+        <span>触发起点（可选）</span>
+        <input id="jmeta-trigger" name="trigger" type="text" placeholder="例如：买家在结算页点击「立即下单」" />
+      </label>
+      <label class="field-label" for="jmeta-outcome">
+        <span>预期终态（可选）</span>
+        <input id="jmeta-outcome" name="outcome" type="text" placeholder="例如：订单进入待发货且库存完成扣减" />
+      </label>
+      <label class="field-label" for="jmeta-desc">
+        <span>业务路线说明</span>
+        <textarea id="jmeta-desc" name="description" rows="2" placeholder="简述这条跨角色业务主线的核心目标与覆盖边界"></textarea>
+      </label>
+      <label class="field-label" for="jmeta-lanes">
+        <span>角色 / 端泳道配置（每行一条：泳道名 | 类型(actor/frontend/backend/async/external/data) | 职责）</span>
+        <textarea id="jmeta-lanes" name="lanes" rows="4" placeholder="用户 | actor | 发起操作与查看状态&#10;前端页面 | frontend | 交互校验与反馈展示&#10;后端服务 | backend | 核心校验与状态机流转&#10;后台异步 | async | 定时任务与外部回调"></textarea>
+      </label>
+      <div class="modal-actions">
+        <button id="btn-jmeta-cancel" type="button" class="btn-ghost">取消</button>
+        <button id="btn-jmeta-submit" type="submit" class="btn-primary">创建业务路线</button>
       </div>
     </form>
   </dialog>

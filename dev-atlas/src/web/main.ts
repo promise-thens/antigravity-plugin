@@ -15,6 +15,7 @@ import { AtlasController } from './atlas-controller.js';
 import { AppBridge } from './bridge.js';
 import { renderConflict } from './conflict.js';
 import { CodeEditor } from './editor.js';
+import { JourneyController } from './journey-controller.js';
 import {
   renderMarkdownPreview,
   resolveDocumentLink,
@@ -88,6 +89,7 @@ async function bootstrap(): Promise<void> {
   const sidebarCollapsedByTab: Record<DevAtlasTab, boolean> = {
     editor: false,
     code: false,
+    feature: false,
     business: false,
   };
   let mdViewMode: MdViewMode = 'split';
@@ -277,15 +279,23 @@ async function bootstrap(): Promise<void> {
     const collapsed = sidebarCollapsedByTab[activeTab];
     workspaceEl.classList.toggle('sidebar-collapsed', activeTab === 'editor' && collapsed);
     atlas.setSidebarCollapsed(collapsed, activeTab);
+    if (activeTab === 'business') {
+      journey.setSidebarCollapsed(collapsed);
+    }
   }
 
   async function switchWorkspaceTab(
     tab: DevAtlasTab,
-    atlasOptions?: { mode?: CodeBrowseMode; target?: string },
+    atlasOptions?: { mode?: CodeBrowseMode; target?: string; journeyId?: string; nodeId?: string },
   ): Promise<void> {
     activeTab = tab;
     document.querySelectorAll<HTMLButtonElement>('#workspace-mode-group .mode-tab').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.tab === tab);
+      const isSelected = btn.dataset.tab === tab;
+      btn.classList.toggle('active', isSelected);
+      btn.setAttribute('aria-selected', String(isSelected));
+      btn.toggleAttribute('focusgroupstart', isSelected);
+      // 手动漫游 tabindex，保证不支持 focusgroup 的 WebView 下也支持方向键切 Tab
+      btn.tabIndex = isSelected ? 0 : -1;
     });
     document.querySelectorAll<HTMLElement>('.view-panel').forEach((panel) => {
       const match = panel.dataset.tabPanel === tab;
@@ -298,17 +308,45 @@ async function bootstrap(): Promise<void> {
     // 切换工作台标签时顺手收起画布或大纲的右键菜单，避免浮层残留
     atlas.hideContextMenu();
 
-    if (tab === 'code' || tab === 'business') {
+    if (tab === 'code' || tab === 'feature') {
       await atlas.activateForTab(tab, atlasOptions);
+      if (tab === 'feature') {
+        void journey.refreshSilently();
+      }
+    } else if (tab === 'business') {
+      await Promise.all([
+        atlas.ensureBusinessFlowsLoaded(),
+        journey.activate({
+          journeyId: atlasOptions?.journeyId,
+          nodeId: atlasOptions?.nodeId,
+        }),
+      ]);
     } else if (currentFile) {
       editor.focus();
     }
   }
 
-  document.querySelectorAll<HTMLButtonElement>('#workspace-mode-group .mode-tab').forEach((btn) => {
+  const modeTabs = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('#workspace-mode-group .mode-tab'),
+  );
+  modeTabs.forEach((btn, idx) => {
     btn.addEventListener('click', () => {
       const tab = btn.dataset.tab as DevAtlasTab;
-      if (tab) switchWorkspaceTab(tab);
+      if (tab) void switchWorkspaceTab(tab);
+    });
+    // 无 focusgroup 原生支持环境下提供键盘左右/Home/End 切换视角（仅移动焦点不强切大视图，按回车/空格激活或跟随点击）
+    btn.addEventListener('keydown', (ev) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) return;
+      ev.preventDefault();
+      let nextIdx = idx;
+      if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % modeTabs.length;
+      else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + modeTabs.length) % modeTabs.length;
+      else if (ev.key === 'Home') nextIdx = 0;
+      else if (ev.key === 'End') nextIdx = modeTabs.length - 1;
+      const nextBtn = modeTabs[nextIdx];
+      nextBtn.focus();
+      const tab = nextBtn.dataset.tab as DevAtlasTab;
+      if (tab) void switchWorkspaceTab(tab);
     });
   });
 
@@ -752,11 +790,13 @@ async function bootstrap(): Promise<void> {
     externalBannerEl.hidden = true;
   });
 
-  /** 切回工作台窗口时同步检查外部文件修改，并在业务路线页静默刷新路线指纹状态 */
+  /** 切回工作台窗口时同步检查外部文件修改，并在功能/业务路线页静默刷新路线指纹状态 */
   const handleWindowReturn = () => {
     void checkExternalModification();
-    if (activeTab === 'business') {
+    if (activeTab === 'feature') {
       void atlas.refreshBusinessFlowsSilently();
+    } else if (activeTab === 'business') {
+      void journey.refreshSilently();
     }
   };
   window.addEventListener('focus', handleWindowReturn);
@@ -1057,23 +1097,28 @@ async function bootstrap(): Promise<void> {
   bindHorizontalResizer('sidebar-resizer', 'sidebar', 'left', 180, 480);
   bindHorizontalResizer('resizer-left', 'code-sidebar', 'left', 210, 480);
   bindHorizontalResizer('resizer-right', 'code-inspector', 'right', 250, 560);
+  bindHorizontalResizer('journey-resizer-left', 'journey-sidebar', 'left', 210, 480);
   bindHorizontalResizer('split-resizer', 'cm-host', 'left', 200, 900);
 
   // ============================================================================
-  // 图谱控制器与双向跳转集成
+  // 图谱控制器与跨角色业务路线控制器双向集成
   // ============================================================================
 
+  const openFileInEditorFromAtlas = async (relPath: string, line?: number): Promise<void> => {
+    await switchWorkspaceTab('editor');
+    const ok = await openFile(relPath, { jumpLine: line });
+    if (ok && isMarkdownFile(relPath) && mdViewMode === 'preview') {
+      await setMdViewMode('split');
+    }
+    if (ok && line) {
+      editor.jumpToLine(line);
+    }
+  };
+
+  let journey!: JourneyController;
+
   const atlas = new AtlasController(bridge, {
-    onOpenFileInEditor: async (relPath, line) => {
-      switchWorkspaceTab('editor');
-      const ok = await openFile(relPath, { jumpLine: line });
-      if (ok && isMarkdownFile(relPath) && mdViewMode === 'preview') {
-        await setMdViewMode('split');
-      }
-      if (ok && line) {
-        editor.jumpToLine(line);
-      }
-    },
+    onOpenFileInEditor: openFileInEditorFromAtlas,
     onSwitchRoot: async (nextRoot) => {
       await switchRoot(nextRoot);
     },
@@ -1084,6 +1129,12 @@ async function bootstrap(): Promise<void> {
     // 将图谱节点“附带到下条对话”动作接入顶部 ReferenceList 胶囊列表
     onAttachReference: (item) => {
       attachReferenceItem(item);
+    },
+    onFlowsUpdated: (flows) => {
+      journey?.setFeatureFlows(flows);
+    },
+    onJumpToBusinessJourney: (journeyId, nodeId) => {
+      void switchWorkspaceTab('business', { journeyId, nodeId });
     },
     onGroupsUpdated: (nextGroups, switchToRoot) => {
       workspaceGroups = nextGroups;
@@ -1105,6 +1156,23 @@ async function bootstrap(): Promise<void> {
         }
         renderRecentPopover();
       }
+    },
+    showToast: (msg, kind) => showToast(msg, kind),
+  });
+
+  journey = new JourneyController(bridge, {
+    onJumpToFeatureFlow: (flowId) => {
+      atlas.jumpToBusinessFlow(flowId);
+    },
+    onOpenFileInEditor: openFileInEditorFromAtlas,
+    onAttachReference: (item) => {
+      attachReferenceItem(item);
+    },
+    onOpenExportModal: (title, markdown) => {
+      atlas.openExportModal(title, markdown);
+    },
+    onJourneysUpdated: (journeys) => {
+      atlas.setBusinessJourneys(journeys);
     },
     showToast: (msg, kind) => showToast(msg, kind),
   });
@@ -1378,6 +1446,7 @@ async function bootstrap(): Promise<void> {
 
     atlas.setWorkspaceMeta({ workspaceGroups, recentRoots, activeWorkspaces });
     atlas.setActiveRoot(rootPath, activeGroup);
+    journey.setActiveRoot(rootPath, activeGroup);
     await sidebar.resetAndLoadRoot().catch((err) => {
       showToast(`加载文件树失败：${err instanceof Error ? err.message : String(err)}`, true);
     });
@@ -1388,15 +1457,17 @@ async function bootstrap(): Promise<void> {
     }
 
     if (!opts?.keepTab && payload.initialTab) {
-      switchWorkspaceTab(payload.initialTab, {
+      await switchWorkspaceTab(payload.initialTab, {
         mode: payload.initialMode,
         target: payload.initialTarget,
       });
-    } else if (activeTab === 'code' || activeTab === 'business') {
+    } else if (activeTab === 'code' || activeTab === 'feature') {
       await atlas.activateForTab(activeTab, {
         mode: payload.initialMode,
         target: payload.initialTarget,
       });
+    } else if (activeTab === 'business') {
+      await Promise.all([atlas.ensureBusinessFlowsLoaded(), journey.activate()]);
     }
   }
 
@@ -1455,6 +1526,7 @@ async function bootstrap(): Promise<void> {
   });
 
   atlas.syncHostCapabilities();
+  journey.syncHostCapabilities();
 
   // 2. 拉取初始工作区并快速落地到默认界面
   const initialState = await bridge.callTool<OpenWorkspaceResult>('app_get_state', {});

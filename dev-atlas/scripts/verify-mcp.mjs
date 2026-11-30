@@ -485,6 +485,8 @@ async function main() {
         html.includes('.selection-pill kbd') &&
         html.includes('项目文件') &&
         html.includes('biz-mindmap-stage') &&
+        html.includes('btn-biz-expand-level') &&
+        html.includes('biz-level-popover') &&
         html.includes('biz-read-pane') &&
         html.includes('modal-workspace-group') &&
         html.includes('btn-new-workspace-group') &&
@@ -497,8 +499,14 @@ async function main() {
         html.includes('断点续挖') &&
         html.includes('data-action="research-default"') &&
         html.includes('data-research-angle="trace"') &&
-        html.includes('研究此线'),
-      '单文件 HTML 必须包含 CodeMirror、步骤视图、默认激活的项目文件树模式、符号追踪切换、业务思维导图、纯阅读面板、多文件夹组合弹窗以及节点右键 AI 研究菜单',
+        html.includes('研究此线') &&
+        html.includes('功能路线') &&
+        html.includes('业务路线') &&
+        html.includes('data-tab="feature"') &&
+        html.includes('data-tab="business"') &&
+        html.includes('journey-swimlane-stage') &&
+        html.includes('modal-journey-meta'),
+      '单文件 HTML 必须包含 CodeMirror、步骤视图、四大工作台 Tab（含功能路线与业务路线）、跨角色泳道图舞台、路线新建弹窗及节点右键 AI 研究菜单',
     );
 
     // 3. 校验工具可见性隔离
@@ -523,6 +531,10 @@ async function main() {
       'atlas_save_business_outlines',
       'atlas_list_business_flows',
       'atlas_ack_business_flows',
+      'atlas_list_business_journeys',
+      'atlas_save_business_journey',
+      'atlas_save_business_journeys',
+      'atlas_ack_business_journeys',
     ]) {
       const t = tools.find((item) => item.name === modelToolName);
       assert.ok(t, `必须存在模型可见工具 ${modelToolName}`);
@@ -532,8 +544,8 @@ async function main() {
     const appTools = tools.filter((t) => t.name.startsWith('app_'));
     assert.equal(
       appTools.length,
-      36,
-      '12 个文件工作台工具 + 21 个图谱与业务树工具 + 3 个组合工作区工具共计 36 个 app_* 内部工具',
+      41,
+      '12 个文件工作台工具 + 26 个图谱、功能路线与业务路线工具 + 3 个组合工作区工具共计 41 个 app_* 内部工具',
     );
     for (const t of appTools) {
       assert.deepEqual(t._meta?.ui?.visibility, ['app'], `${t.name} 必须设置 visibility: ["app"]`);
@@ -1867,6 +1879,330 @@ async function main() {
       .then(() => true)
       .catch(() => false);
     assert.equal(groupsLockExists, false, '组合项目写锁释放后严禁遗留 groups.json.lock');
+
+    // 8.5 验证跨角色泳道图「业务路线」全链路（tab 枚举、单条/批量保存、交叉写入防擦除、双轨标脏、导出与删除）
+    const openFeatureRes = await client.callTool({
+      name: 'open_dev_atlas',
+      arguments: { rootPath: realWorkspaceA, tab: 'feature' },
+    });
+    assert.equal(openFeatureRes.structuredContent.initialTab, 'feature', '必须支持直接打开功能路线 Tab');
+
+    const openBusinessJourneyRes = await client.callTool({
+      name: 'open_dev_atlas',
+      arguments: { rootPath: realWorkspaceA, tab: 'business' },
+    });
+    assert.equal(openBusinessJourneyRes.structuredContent.initialTab, 'business', '必须支持直接打开业务路线 Tab');
+
+    const directProbeRel = 'src/journey-probe.ts';
+    await fs.writeFile(
+      path.join(realWorkspaceA, directProbeRel),
+      'export function verifyPaymentCallback() { return true; }\n',
+      'utf8',
+    );
+    const linkedFlowProbeRel = 'src/journey-linked-flow.ts';
+    await fs.writeFile(
+      path.join(realWorkspaceA, linkedFlowProbeRel),
+      'export function submitJourneyOrder() { return "pending"; }\n',
+      'utf8',
+    );
+    const saveJourneyLinkedFlowRes = await client.callTool({
+      name: 'atlas_save_business_flow',
+      arguments: {
+        repoPath: realWorkspaceA,
+        title: '泳道联动下单功能卡',
+        description: '专用于校验业务路线与功能路线双轨标脏联动的测试卡片',
+        domainPath: ['交易', '联动测试'],
+        sourceKind: 'symbol',
+        sourceRef: 'submitJourneyOrder',
+        steps: [
+          {
+            id: 'jl-1',
+            title: '提交联动测试订单',
+            summary: '调用 submitJourneyOrder 初始化订单',
+            confidence: 'verified',
+            codeRefs: [{ symbolName: 'submitJourneyOrder', filePath: linkedFlowProbeRel, line: 1 }],
+          },
+        ],
+      },
+    });
+    const linkedFlowId = saveJourneyLinkedFlowRes.structuredContent.flow.id;
+
+    const saveMainJourneyRes = await client.callTool({
+      name: 'atlas_save_business_journey',
+      arguments: {
+        repoPath: realWorkspaceA,
+        title: '订单下单、支付回调与取消闭环',
+        description: '串联买家下单、支付渠道异步回调与人工风控审核的跨角色端到端主线',
+        category: 'main_flow',
+        entityName: '订单',
+        trigger: '买家提交结算',
+        outcome: '订单进入履约或关闭释放库存',
+        lanes: [
+          { id: 'l-buyer', label: '买家', kind: 'actor' },
+          { id: 'l-fe', label: '前端页面', kind: 'frontend' },
+          { id: 'l-be', label: '订单服务', kind: 'backend' },
+          { id: 'l-async', label: '回调/调度', kind: 'async' },
+        ],
+        nodes: [
+          {
+            id: 'jn-1',
+            laneId: 'l-fe',
+            title: '提交或取消订单',
+            summary: '页面触发下单或取消订单动作',
+            nodeKind: 'start',
+            stateChange: '待支付 → 取消/待核验',
+            linkedFlowIds: [linkedFlowId],
+          },
+          {
+            id: 'jn-2',
+            laneId: 'l-async',
+            title: '支付渠道异步回调',
+            summary: '校验外部回调签名并更新支付态',
+            nodeKind: 'async',
+            stateChange: '支付中 → 已支付',
+            codeRefs: [{ symbolName: 'verifyPaymentCallback', filePath: directProbeRel, line: 1 }],
+          },
+          {
+            id: 'jn-3',
+            laneId: 'l-buyer',
+            title: '线下人工客服确认',
+            summary: '纯人工异常兜底核实（无代码依赖）',
+            nodeKind: 'manual',
+            confidence: 'inferred',
+          },
+        ],
+        edges: [
+          { from: 'jn-1', to: 'jn-2', label: '支付回调', kind: 'async' },
+          { from: 'jn-2', to: 'jn-3', label: '异常告警', kind: 'error' },
+          { from: 'jn-3', to: 'jn-1', label: '驳回重试', kind: 'error' },
+        ],
+      },
+    });
+    const mainJourneyId = saveMainJourneyRes.structuredContent.journey.id;
+    assert.ok(mainJourneyId, '单条保存业务路线必须返回 id');
+    assert.equal(saveMainJourneyRes.structuredContent.journey.stale, false);
+
+    const saveBatchJourneysRes = await client.callTool({
+      name: 'atlas_save_business_journeys',
+      arguments: {
+        repoPath: realWorkspaceA,
+        journeys: [
+          {
+            title: '订单实体生命周期状态机',
+            description: '覆盖订单从草稿创建到取消归档的完整状态跃迁',
+            category: 'entity_lifecycle',
+            entityName: '订单',
+            lanes: [
+              { id: 'l-state', label: '订单状态机', kind: 'backend' },
+            ],
+            nodes: [
+              {
+                id: 'el-1',
+                laneId: 'l-state',
+                title: '待付款创建',
+                summary: '初始化待付款状态',
+                nodeKind: 'start',
+                stateChange: '草稿 → 待付款',
+              },
+              {
+                id: 'el-2',
+                laneId: 'l-state',
+                title: '取消关单',
+                summary: '释放锁库并转为已关闭',
+                nodeKind: 'end',
+                stateChange: '待付款 → 已关闭',
+              },
+            ],
+          },
+          {
+            title: '客服专员异常单排查旅程',
+            description: '客服查看风控工单并触发退款复核的操作旅程',
+            category: 'role_journey',
+            lanes: [
+              { id: 'l-cs', label: '客服专员', kind: 'actor' },
+              { id: 'l-admin', label: '后台管理端', kind: 'frontend' },
+            ],
+            nodes: [
+              {
+                id: 'rj-1',
+                laneId: 'l-cs',
+                title: '受理异常工单',
+                summary: '核对异常订单备注',
+                nodeKind: 'manual',
+              },
+              {
+                id: 'rj-2',
+                laneId: 'l-admin',
+                title: '发起人工复核',
+                summary: '在管理端登记复核结论',
+                nodeKind: 'end',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(saveBatchJourneysRes.structuredContent.stats.total, 3);
+    assert.equal(saveBatchJourneysRes.structuredContent.stats.mainFlow, 1);
+    assert.equal(saveBatchJourneysRes.structuredContent.stats.entityLifecycle, 1);
+    assert.equal(saveBatchJourneysRes.structuredContent.stats.roleJourney, 1);
+
+    // 校验按 category / query / compact 查询过滤
+    const filteredCat = await client.callTool({
+      name: 'atlas_list_business_journeys',
+      arguments: { repoPath: realWorkspaceA, category: 'entity_lifecycle', compact: true },
+    });
+    assert.equal(filteredCat.structuredContent.journeys.length, 1);
+    assert.equal(filteredCat.structuredContent.journeys[0].nodes, undefined, 'compact=true 不应返回 nodes');
+    assert.equal(filteredCat.structuredContent.journeys[0].title, '订单实体生命周期状态机');
+
+    const filteredQuery = await client.callTool({
+      name: 'atlas_list_business_journeys',
+      arguments: { repoPath: realWorkspaceA, query: 'verifyPaymentCallback' },
+    });
+    assert.equal(filteredQuery.structuredContent.journeys.length, 1);
+    assert.equal(filteredQuery.structuredContent.journeys[0].id, mainJourneyId);
+
+    // 校验交叉写入互不擦除：写入/更新功能路线后业务路线必须 100% 保留
+    const flowsCountBefore = (
+      await client.callTool({
+        name: 'atlas_list_business_flows',
+        arguments: { repoPath: realWorkspaceA, compact: true },
+      })
+    ).structuredContent.flows.length;
+
+    await client.callTool({
+      name: 'atlas_save_business_outlines',
+      arguments: {
+        repoPath: realWorkspaceA,
+        flows: [
+          {
+            title: '交叉写保护测试骨架',
+            description: '验证写功能骨架不会擦除已保存的业务路线',
+            domainPath: ['交易', '交叉校验'],
+            sourceKind: 'route',
+            sourceRef: 'GET /cross/check',
+          },
+        ],
+      },
+    });
+
+    const journeysAfterFlowWrite = await client.callTool({
+      name: 'atlas_list_business_journeys',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    assert.equal(
+      journeysAfterFlowWrite.structuredContent.journeys.length,
+      3,
+      '保存功能路线骨架后，已保存的 3 条业务路线绝不可被擦除',
+    );
+    const flowsCountAfter = (
+      await client.callTool({
+        name: 'atlas_list_business_flows',
+        arguments: { repoPath: realWorkspaceA, compact: true },
+      })
+    ).structuredContent.flows.length;
+    assert.equal(flowsCountAfter, flowsCountBefore + 1);
+
+    // 校验双轨标脏（轨道 1：关联功能路线源码修改 -> 业务路线自动标脏）
+    await fs.writeFile(
+      path.join(realWorkspaceA, linkedFlowProbeRel),
+      'export function submitJourneyOrder() { return "updated"; }\n',
+      'utf8',
+    );
+
+    const staleByLinkedFlow = await client.callTool({
+      name: 'atlas_list_business_journeys',
+      arguments: { repoPath: realWorkspaceA, query: '支付回调与取消闭环' },
+    });
+    const linkedJ = staleByLinkedFlow.structuredContent.journeys[0];
+    assert.equal(linkedJ.stale, true, '被挂载的功能卡片源码修改后，业务路线必须自动标脏');
+    assert.ok(linkedJ.staleFlowIds?.includes(linkedFlowId), 'staleFlowIds 必须包含变更的功能 ID');
+    assert.ok(linkedJ.changedNodeIds?.includes('jn-1'), 'changedNodeIds 必须精确标出挂载节点 jn-1');
+
+    // 确认该功能路线指纹刷新后，业务路线自动解除关联标脏
+    await client.callTool({
+      name: 'atlas_ack_business_flows',
+      arguments: { repoPath: realWorkspaceA, flowIds: [linkedFlowId] },
+    });
+    const cleanAfterFlowAck = await client.callTool({
+      name: 'atlas_list_business_journeys',
+      arguments: { repoPath: realWorkspaceA, query: '支付回调与取消闭环' },
+    });
+    assert.equal(
+      cleanAfterFlowAck.structuredContent.journeys[0].stale,
+      false,
+      '关联功能刷新指纹后，业务路线应自动恢复最新状态',
+    );
+
+    // 校验双轨标脏（轨道 2：直挂 codeRefs 源码修改 -> 业务路线自动标脏 -> ack 刷新）
+    await fs.writeFile(
+      path.join(realWorkspaceA, directProbeRel),
+      'export function verifyPaymentCallback() { return "updated"; }\n',
+      'utf8',
+    );
+    const staleByDirectRef = await client.callTool({
+      name: 'atlas_list_business_journeys',
+      arguments: { repoPath: realWorkspaceA, query: '支付回调与取消闭环' },
+    });
+    const directJ = staleByDirectRef.structuredContent.journeys[0];
+    assert.equal(directJ.stale, true, '直挂 codeRefs 源码改动后，业务路线必须自动标脏');
+    assert.ok(directJ.changedFiles?.includes(directProbeRel));
+    assert.ok(directJ.changedNodeIds?.includes('jn-2'));
+
+    const ackJourneyRes = await client.callTool({
+      name: 'atlas_ack_business_journeys',
+      arguments: { repoPath: realWorkspaceA, journeyIds: [mainJourneyId] },
+    });
+    assert.equal(ackJourneyRes.structuredContent.acknowledged[0].stillStale, false);
+
+    const cleanAfterJourneyAck = await client.callTool({
+      name: 'atlas_list_business_journeys',
+      arguments: { repoPath: realWorkspaceA, query: '支付回调与取消闭环' },
+    });
+    assert.equal(cleanAfterJourneyAck.structuredContent.journeys[0].stale, false);
+
+    // 校验单条泳道 Markdown 导出与整仓手册导出
+    const exportJourneyRes = await client.callTool({
+      name: 'app_export_business_journey_md',
+      arguments: { repoPath: realWorkspaceA, journeyId: mainJourneyId },
+    });
+    assert.ok(
+      exportJourneyRes.structuredContent.markdown.includes('flowchart LR') &&
+        exportJourneyRes.structuredContent.markdown.includes('subgraph L1["买家"]') &&
+        exportJourneyRes.structuredContent.markdown.includes('待支付 → 取消/待核验'),
+      'app_export_business_journey_md 必须导出含 Mermaid 泳道 subgraph 与状态跃迁的文档',
+    );
+
+    const exportAllWithJourneyRes = await client.callTool({
+      name: 'app_export_business_tree_md',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    assert.ok(
+      exportAllWithJourneyRes.structuredContent.markdown.includes('核心业务路线（跨角色泳道图）') &&
+        exportAllWithJourneyRes.structuredContent.markdown.includes('订单下单、支付回调与取消闭环') &&
+        exportAllWithJourneyRes.structuredContent.markdown.includes('完整功能目录树'),
+      'app_export_business_tree_md 必须同时包含业务路线泳道图与完整功能目录树',
+    );
+
+    // 校验删除单条业务路线与 ProjectInfo 计数
+    const roleJourneyItem = journeysAfterFlowWrite.structuredContent.journeys.find(
+      (j) => j.category === 'role_journey',
+    );
+    const delJourneyRes = await client.callTool({
+      name: 'app_delete_business_journey',
+      arguments: { repoPath: realWorkspaceA, journeyId: roleJourneyItem.id },
+    });
+    assert.equal(delJourneyRes.structuredContent.deleted, true);
+
+    const projectsAfterJourney = await client.callTool({
+      name: 'app_list_projects',
+      arguments: {},
+    });
+    const projA = projectsAfterJourney.structuredContent.projects.find(
+      (p) => p.repoPath === realWorkspaceA,
+    );
+    assert.equal(projA?.businessJourneyCount, 2, 'app_list_projects 必须正确统计剩余业务路线数');
 
     const delAllRes = await client.callTool({
       name: 'app_delete_project',

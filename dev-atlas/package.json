@@ -1,6 +1,6 @@
 {
   "name": "dev-atlas",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "private": true,
   "type": "module",
   "description": "Dev Atlas 全能轻量研发工作台：融合目录树文件管理、Markdown 分屏预览、CodeMirror 6 代码微调、代码调用路线图谱与业务路线反推。",

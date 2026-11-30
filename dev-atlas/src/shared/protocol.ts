@@ -3,8 +3,8 @@
  * 统一约束文件工作台（目录树/Markdown/代码编辑/冲突检测）与代码/业务路线图谱的数据结构。
  */
 
-/** Dev Atlas 顶部一级工作台模式 */
-export type DevAtlasTab = 'editor' | 'code' | 'business';
+/** Dev Atlas 顶部一级工作台模式（文件编辑 / 代码路线 / 功能路线 / 业务路线） */
+export type DevAtlasTab = 'editor' | 'code' | 'feature' | 'business';
 
 /** Markdown 视图模式：纯编辑 / 左右分屏 / 纯预览 */
 export type MdViewMode = 'edit' | 'split' | 'preview';
@@ -155,7 +155,10 @@ export interface ProjectInfo {
   lastCommit?: string;
   remoteUrl?: string;
   stats?: ProjectStats;
+  /** 已沉淀的功能路线数量 */
   businessFlowCount: number;
+  /** 已沉淀的跨角色业务路线数量 */
+  businessJourneyCount?: number;
   /** 是否为多文件夹组合项目 */
   isGroup?: boolean;
   /** 组合项目 ID */
@@ -683,4 +686,170 @@ export interface BusinessFlow {
   changedStepIds?: string[];
   stale?: boolean;
   staleReason?: string;
+}
+
+// ============================================================================
+// 跨角色泳道图「业务路线」协议类型（兼容主流程 / 实体生命周期 / 角色旅程）
+// ============================================================================
+
+/** 业务路线的视角分类：端到端主流程 / 实体生命周期 / 角色旅程 */
+export type BusinessJourneyCategory = 'main_flow' | 'entity_lifecycle' | 'role_journey';
+
+/** 泳道角色类型，用于泳道配色与语义标注 */
+export type BusinessJourneyLaneKind =
+  | 'actor'
+  | 'frontend'
+  | 'backend'
+  | 'async'
+  | 'external'
+  | 'data';
+
+/** 泳道图业务环节节点类型 */
+export type BusinessJourneyNodeKind =
+  | 'start'
+  | 'action'
+  | 'decision'
+  | 'manual'
+  | 'async'
+  | 'end'
+  | 'error';
+
+/** 业务路线中的单条角色/端泳道定义 */
+export interface BusinessJourneyLane {
+  id: string;
+  /** 泳道显示名称，例如「用户」「前端页面」「订单服务」「定时任务」「第三方支付」 */
+  label: string;
+  /** 泳道角色语义类型 */
+  kind?: BusinessJourneyLaneKind;
+  /** 可选泳道职责说明 */
+  description?: string;
+}
+
+/** 业务路线中的单个业务环节节点（支持关联功能卡片、直挂源码或纯人工/外部节点） */
+export interface BusinessJourneyNode {
+  id: string;
+  /** 所属泳道 ID（对应 BusinessJourneyLane.id） */
+  laneId: string;
+  title: string;
+  summary: string;
+  /** 节点语义类型 */
+  nodeKind?: BusinessJourneyNodeKind;
+  /** 可选业务阶段标签，例如「下单阶段」「履约阶段」 */
+  stage?: string;
+  /** 可选状态变化描述，例如「待支付 → 已支付」 */
+  stateChange?: string;
+  /** 关键流转条件、约束或异常处理规则 */
+  rules?: string[];
+  /** 关联的功能路线卡片 ID 列表（强联动：变更自动标脏并支持双向跳转） */
+  linkedFlowIds?: string[];
+  /** 可选：未关联功能路线时直接挂载的代码锚点 */
+  codeRefs?: BusinessCodeRef[];
+  /** 证据可信度（verified / inferred / unconfirmed） */
+  confidence?: StepConfidence;
+  /** 证据缺口或跨模块断链说明 */
+  evidenceNote?: string;
+}
+
+/** 业务路线中的有向流转边（支持条件分支、异常回退与异步触发） */
+export interface BusinessJourneyEdge {
+  from: string;
+  to: string;
+  label?: string;
+  kind?: 'normal' | 'branch' | 'error' | 'async';
+}
+
+/** 跨角色泳道图业务路线完整文档 */
+export interface BusinessJourney {
+  id: string;
+  repoPath: string;
+  title: string;
+  description: string;
+  /** 视角分类：端到端主流程 / 实体生命周期 / 角色旅程 */
+  category: BusinessJourneyCategory;
+  /** 当分类为实体生命周期或围绕核心对象时，标注核心实体名，例如「订单」 */
+  entityName?: string;
+  /** 业务主线的触发起点说明 */
+  trigger?: string;
+  /** 业务主线的预期终态结果说明 */
+  outcome?: string;
+  tags: string[];
+  lanes: BusinessJourneyLane[];
+  nodes: BusinessJourneyNode[];
+  edges: BusinessJourneyEdge[];
+  anchoredCommit?: string;
+  /** 仅记录节点直挂 codeRefs 的 16 位 SHA-256 指纹 */
+  fileHashes?: Record<string, string>;
+  createdAt: string;
+  updatedAt: string;
+  /** 动态检测：关联功能变更或直挂源码变更时为 true */
+  stale?: boolean;
+  staleReason?: string;
+  /** 动态检测出的受源码变更波及的关联功能 ID */
+  staleFlowIds?: string[];
+  /** 动态检测出的缺失功能卡片 ID */
+  missingFlowIds?: string[];
+  /** 动态检测出的直挂源码变更或缺失文件路径 */
+  changedFiles?: string[];
+  /** 动态计算出的受变更影响的节点 ID 列表 */
+  changedNodeIds?: string[];
+}
+
+/** 业务路线轻量摘要条目（compact 模式专用，省略详细节点/边与文件指纹） */
+export interface BusinessJourneyCompactItem {
+  id: string;
+  title: string;
+  description: string;
+  category: BusinessJourneyCategory;
+  entityName?: string;
+  trigger?: string;
+  outcome?: string;
+  laneCount: number;
+  nodeCount: number;
+  linkedFlowCount: number;
+  stale?: boolean;
+  staleReason?: string;
+  staleFlowIds?: string[];
+  missingFlowIds?: string[];
+  changedFiles?: string[];
+  changedNodeIds?: string[];
+}
+
+/** 业务路线统计汇总 */
+export interface BusinessJourneysStats {
+  total: number;
+  mainFlow: number;
+  entityLifecycle: number;
+  roleJourney: number;
+  stale: number;
+}
+
+/** 批量保存业务路线的精简回执 */
+export interface SaveBusinessJourneysBatchResult {
+  repoPath: string;
+  saved: Array<{
+    id: string;
+    title: string;
+    category: BusinessJourneyCategory;
+    laneCount: number;
+    nodeCount: number;
+    updated: boolean;
+  }>;
+  stats: BusinessJourneysStats;
+}
+
+/** 单条业务路线刷新直挂指纹后的结果明细 */
+export interface AcknowledgeJourneyItemResult {
+  id: string;
+  title: string;
+  hashedFileCount: number;
+  missingFiles: string[];
+  stillStaleFlowIds: string[];
+  stillStale: boolean;
+}
+
+/** 批量确认业务路线直挂源码无变更（刷新指纹）的汇总结果 */
+export interface AcknowledgeJourneysResult {
+  repoPath: string;
+  acknowledged: AcknowledgeJourneyItemResult[];
+  notFoundIds: string[];
 }

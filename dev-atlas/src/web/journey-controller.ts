@@ -1,0 +1,1643 @@
+import type {
+  AcknowledgeJourneysResult,
+  BusinessCodeRef,
+  BusinessFlow,
+  BusinessJourney,
+  BusinessJourneyCategory,
+  BusinessJourneyEdge,
+  BusinessJourneyLane,
+  BusinessJourneyLaneKind,
+  BusinessJourneyNode,
+  BusinessJourneyNodeKind,
+  CodeSnippetResult,
+  WorkspaceGroup,
+} from '../shared/protocol.js';
+import type { AppBridge } from './bridge.js';
+import { renderHighlightedSnippet } from './highlight.js';
+import type { Reference } from './references.js';
+import { SwimlaneCanvas, type SwimlaneLayout } from './swimlane-canvas.js';
+
+export interface JourneyControllerCallbacks {
+  onJumpToFeatureFlow: (flowId: string) => void;
+  onOpenFileInEditor: (relPath: string, line?: number) => Promise<void>;
+  onAttachReference: (item: Reference) => void;
+  onOpenExportModal: (title: string, markdown: string) => void;
+  onJourneysUpdated: (journeys: BusinessJourney[]) => void;
+  showToast: (message: string, kind?: 'info' | 'success' | 'error') => void;
+}
+
+type CategoryFilter = 'all' | BusinessJourneyCategory;
+
+const CATEGORY_LABELS: Record<BusinessJourneyCategory, string> = {
+  main_flow: '端到端主流程',
+  entity_lifecycle: '实体生命周期',
+  role_journey: '角色旅程',
+};
+
+const NODE_KIND_LABELS: Record<BusinessJourneyNodeKind, string> = {
+  start: '触发起点',
+  action: '业务环节',
+  decision: '判断分支',
+  manual: '人工操作',
+  async: '异步任务',
+  end: '流程终点',
+  error: '异常分支',
+};
+
+const LANE_KIND_LABELS: Record<BusinessJourneyLaneKind, string> = {
+  actor: '参与角色',
+  frontend: '前端交互',
+  backend: '后端服务',
+  async: '后台异步',
+  external: '外部系统',
+  data: '数据存储',
+};
+
+const EDGE_KIND_LABELS: Record<NonNullable<BusinessJourneyEdge['kind']>, string> = {
+  normal: '正常流转',
+  branch: '条件分支',
+  error: '异常/驳回',
+  async: '异步触发',
+};
+
+const CONFIDENCE_LABELS: Record<string, { label: string; cls: string }> = {
+  verified: { label: '✅ 源码实锤', cls: 'is-fresh' },
+  inferred: { label: '💡 合理推断', cls: 'is-info' },
+  unconfirmed: { label: '⚠️ 待确认', cls: 'is-stale' },
+};
+
+const DEFAULT_LANES_TEMPLATE = [
+  '用户 | actor | 发起业务操作与接收状态反馈',
+  '前端页面 | frontend | 交互表单、校验提示与状态呈现',
+  '后端服务 | backend | 核心业务处理、权限校验与状态流转',
+  '后台异步 | async | 定时任务、消息消费或外部系统回调',
+].join('\n');
+
+function el<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`页面缺少必需元素 #${id}`);
+  return node as T;
+}
+
+/** 解析代码锚点文本行（支持 `符号名 | 文件路径:行号`） */
+function parseCodeRefsText(raw: string): BusinessCodeRef[] {
+  const refs: BusinessCodeRef[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const pipeIdx = trimmed.indexOf('|');
+    let symbolName = '';
+    let locPart = '';
+    if (pipeIdx >= 0) {
+      symbolName = trimmed.slice(0, pipeIdx).trim();
+      locPart = trimmed.slice(pipeIdx + 1).trim();
+    } else {
+      locPart = trimmed;
+      symbolName = locPart.split('/').pop()?.replace(/:\d+$/, '') || '源码锚点';
+    }
+    const lineMatch = locPart.match(/^(.*):(\d+)$/);
+    const filePath = (lineMatch ? lineMatch[1] : locPart).trim();
+    const lineNum = lineMatch ? Number(lineMatch[2]) : undefined;
+    if (filePath) {
+      refs.push({
+        symbolName: symbolName || '源码锚点',
+        filePath,
+        ...(lineNum && lineNum > 0 ? { line: lineNum } : {}),
+      });
+    }
+  }
+  return refs;
+}
+
+/** 格式化代码锚点为多行可编辑文本 */
+function formatCodeRefsText(refs?: BusinessCodeRef[]): string {
+  if (!refs || refs.length === 0) return '';
+  return refs
+    .map((r) => `${r.symbolName} | ${r.filePath}${r.line ? `:${r.line}` : ''}`)
+    .join('\n');
+}
+
+/** 解析泳道配置多行文本（`泳道名 | 类型 | 职责说明`） */
+function parseLanesText(raw: string, existingLanes?: BusinessJourneyLane[]): BusinessJourneyLane[] {
+  const validKinds = new Set<BusinessJourneyLaneKind>([
+    'actor',
+    'frontend',
+    'backend',
+    'async',
+    'external',
+    'data',
+  ]);
+  const existingByLabel = new Map(
+    (existingLanes || []).map((l) => [l.label.trim().toLowerCase(), l]),
+  );
+  const lanes: BusinessJourneyLane[] = [];
+  const usedIds = new Set<string>();
+
+  const lines = raw
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  lines.forEach((line, idx) => {
+    const parts = line.split('|').map((p) => p.trim());
+    const label = parts[0] || `泳道 ${idx + 1}`;
+    const rawKind = (parts[1] || 'backend') as BusinessJourneyLaneKind;
+    const kind: BusinessJourneyLaneKind = validKinds.has(rawKind) ? rawKind : 'backend';
+    const description = parts[2] || undefined;
+
+    const matchedExisting = existingByLabel.get(label.toLowerCase());
+    let id = matchedExisting?.id || `lane-${idx + 1}`;
+    if (usedIds.has(id)) id = `lane-${idx + 1}-${lanes.length + 1}`;
+    usedIds.add(id);
+
+    lanes.push({
+      id,
+      label,
+      kind,
+      ...(description ? { description } : {}),
+    });
+  });
+
+  if (lanes.length === 0) {
+    lanes.push({ id: 'lane-1', label: '核心流程', kind: 'backend' });
+  }
+  return lanes;
+}
+
+/**
+ * 跨角色泳道图「业务路线」控制器：
+ * 1. 管理左侧业务路线清单（按主流程 / 实体生命周期 / 角色旅程分类筛选）；
+ * 2. 驱动中间 SwimlaneCanvas 横/纵向泳道图渲染与双向联动；
+ * 3. 管理右侧详情阅读、功能路线跳转、直挂源码片段预览、以及路线/节点内联编辑。
+ */
+export class JourneyController {
+  private readonly bridge: AppBridge;
+  private readonly callbacks: JourneyControllerCallbacks;
+  private readonly canvas: SwimlaneCanvas;
+
+  private activeRepoPath = '';
+  private activeGroup: WorkspaceGroup | null = null;
+  private journeys: BusinessJourney[] = [];
+  private featureFlows: BusinessFlow[] = [];
+  private flowMap = new Map<string, BusinessFlow>();
+  private categoryFilter: CategoryFilter = 'all';
+  private activeJourneyId: string | null = null;
+  private selectedNodeId: string | null = null;
+  private isEditingNode = false;
+  private editingJourneyMetaId: string | null = null;
+  private loadSeq = 0;
+  private isRefreshingSilently = false;
+  private snippetRenderToken = 0;
+  private readonly snippetCache = new Map<string, CodeSnippetResult>();
+  private pendingFocus: { journeyId: string; nodeId?: string } | null = null;
+  private draftLinkedFlowIds = new Set<string>();
+
+  // 关键 DOM 引用
+  private readonly workspaceEl = el<HTMLDivElement>('journey-workspace');
+  private readonly catButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('#journey-category-filter [data-journey-cat]'),
+  );
+  private readonly searchInput = el<HTMLInputElement>('journey-search-input');
+  private readonly listEl = el<HTMLDivElement>('journey-list');
+
+  private readonly graphTitle = el<HTMLElement>('journey-graph-title');
+  private readonly graphSub = el<HTMLParagraphElement>('journey-graph-sub');
+  private readonly btnAiDiscover = el<HTMLButtonElement>('btn-ai-discover-journeys');
+  private readonly btnSyncStale = el<HTMLButtonElement>('btn-journey-sync-stale');
+  private readonly btnHorizontal = el<HTMLButtonElement>('btn-journey-horizontal');
+  private readonly btnVertical = el<HTMLButtonElement>('btn-journey-vertical');
+  private readonly btnZoomOut = el<HTMLButtonElement>('btn-journey-zoom-out');
+  private readonly btnFit = el<HTMLButtonElement>('btn-journey-fit');
+  private readonly btnZoomIn = el<HTMLButtonElement>('btn-journey-zoom-in');
+  private readonly btnExport = el<HTMLButtonElement>('btn-export-journey');
+  private readonly btnNew = el<HTMLButtonElement>('btn-new-journey');
+
+  private readonly stageEl = el<HTMLDivElement>('journey-swimlane-stage');
+  private readonly emptyEl = el<HTMLDivElement>('journey-canvas-empty');
+  private readonly btnEmptyAi = el<HTMLButtonElement>('btn-empty-ai-journeys');
+  private readonly btnEmptyNew = el<HTMLButtonElement>('btn-empty-new-journey');
+
+  private readonly readPane = el<HTMLDivElement>('journey-read-pane');
+  private readonly nodeForm = el<HTMLFormElement>('journey-node-form');
+  private readonly editTitle = el<HTMLInputElement>('edit-jnode-title');
+  private readonly editLane = el<HTMLSelectElement>('edit-jnode-lane');
+  private readonly editKind = el<HTMLSelectElement>('edit-jnode-kind');
+  private readonly editState = el<HTMLInputElement>('edit-jnode-state');
+  private readonly editSummary = el<HTMLTextAreaElement>('edit-jnode-summary');
+  private readonly editRules = el<HTMLTextAreaElement>('edit-jnode-rules');
+  private readonly editFlowFilter = el<HTMLInputElement>('edit-jnode-flow-filter');
+  private readonly editFlowPicker = el<HTMLDivElement>('edit-jnode-flow-picker');
+  private readonly editCodeRefs = el<HTMLTextAreaElement>('edit-jnode-coderefs');
+  private readonly editEdgesList = el<HTMLDivElement>('edit-jnode-edges-list');
+  private readonly btnAddEdge = el<HTMLButtonElement>('btn-jnode-add-edge');
+  private readonly btnCancelNodeEdit = el<HTMLButtonElement>('btn-cancel-jnode-edit');
+
+  // 新建/编辑业务路线弹窗
+  private readonly modalMeta = el<HTMLDialogElement>('modal-journey-meta');
+  private readonly modalMetaTitle = el<HTMLHeadingElement>('modal-journey-meta-title');
+  private readonly metaForm = el<HTMLFormElement>('journey-meta-form');
+  private readonly metaTitle = el<HTMLInputElement>('jmeta-title');
+  private readonly metaCategoryRadios = Array.from(
+    document.querySelectorAll<HTMLInputElement>('input[name="jmetaCategory"]'),
+  );
+  private readonly metaEntity = el<HTMLInputElement>('jmeta-entity');
+  private readonly metaTrigger = el<HTMLInputElement>('jmeta-trigger');
+  private readonly metaOutcome = el<HTMLInputElement>('jmeta-outcome');
+  private readonly metaDesc = el<HTMLTextAreaElement>('jmeta-desc');
+  private readonly metaLanes = el<HTMLTextAreaElement>('jmeta-lanes');
+  private readonly btnMetaCancel = el<HTMLButtonElement>('btn-jmeta-cancel');
+  private readonly btnMetaSubmit = el<HTMLButtonElement>('btn-jmeta-submit');
+
+  constructor(bridge: AppBridge, callbacks: JourneyControllerCallbacks) {
+    this.bridge = bridge;
+    this.callbacks = callbacks;
+
+    this.canvas = new SwimlaneCanvas(
+      this.stageEl,
+      {
+        onSelectNode: (node) => {
+          this.selectedNodeId = node?.id ?? null;
+          this.isEditingNode = false;
+          this.renderInspector();
+        },
+        onDoubleClickNode: (node) => {
+          this.selectedNodeId = node.id;
+          this.isEditingNode = true;
+          this.renderInspector();
+        },
+        onContextMenuNode: (node) => {
+          this.attachNodeContext(node);
+        },
+      },
+      'horizontal',
+    );
+
+    this.bindEvents();
+    this.syncHostCapabilities();
+  }
+
+  /** 按当前宿主交互能力同步按钮文案 */
+  syncHostCapabilities(): void {
+    const label = this.bridge.canSendMessage() ? '✨ AI 串联业务路线' : '复制串联指令';
+    this.btnAiDiscover.textContent = label;
+    this.btnEmptyAi.textContent = label;
+  }
+
+  /** 控制业务路线视图左侧边栏折叠态 */
+  setSidebarCollapsed(collapsed: boolean): void {
+    this.workspaceEl.classList.toggle('sidebar-collapsed', collapsed);
+  }
+
+  /** 同步最新功能路线列表（供节点联动渲染、双向跳转与选择器使用） */
+  setFeatureFlows(flows: BusinessFlow[]): void {
+    this.featureFlows = flows;
+    this.flowMap = new Map(flows.map((f) => [f.id, f]));
+    if (this.activeJourney()) {
+      this.renderActiveJourney({ preserveViewport: true });
+    }
+  }
+
+  /** 切换工作区根目录时重置业务路线缓存与视图状态 */
+  setActiveRoot(repoPath: string, activeGroup: WorkspaceGroup | null = null): void {
+    const sameRoot = this.activeRepoPath === repoPath;
+    const sameGroupVer =
+      (this.activeGroup?.updatedAt || '') === (activeGroup?.updatedAt || '') &&
+      (this.activeGroup?.folders.length || 0) === (activeGroup?.folders.length || 0);
+    if (sameRoot && (!activeGroup || sameGroupVer)) return;
+
+    this.activeRepoPath = repoPath;
+    this.activeGroup = activeGroup;
+    this.journeys = [];
+    this.activeJourneyId = null;
+    this.selectedNodeId = null;
+    this.isEditingNode = false;
+    this.editingJourneyMetaId = null;
+    this.pendingFocus = null;
+    this.snippetCache.clear();
+    this.loadSeq += 1;
+    this.canvas.render(null);
+    this.renderList();
+    this.renderInspector();
+  }
+
+  /** 激活「业务路线」Tab 时拉取最新数据并聚焦指定路线或节点 */
+  async activate(options?: { journeyId?: string; nodeId?: string }): Promise<void> {
+    if (options?.journeyId) {
+      this.pendingFocus = { journeyId: options.journeyId, nodeId: options.nodeId };
+    }
+    this.canvas.fitView();
+    await this.loadJourneys();
+  }
+
+  /** 外部直接请求定位到指定业务路线与环节 */
+  focusJourneyNode(journeyId: string, nodeId?: string): void {
+    this.pendingFocus = { journeyId, nodeId };
+    if (this.journeys.some((j) => j.id === journeyId)) {
+      this.applyPendingFocus();
+      this.renderList();
+      this.renderActiveJourney({ preserveViewport: false });
+      if (nodeId) this.canvas.focusNode(nodeId);
+    }
+  }
+
+  /** 切回工作台窗口时静默拉取最新业务路线状态（仅数据确有变更时重绘） */
+  async refreshSilently(): Promise<void> {
+    if (!this.activeRepoPath || this.isEditingNode || this.isRefreshingSilently) return;
+    const targetRepo = this.activeRepoPath;
+    const seq = this.loadSeq;
+    this.isRefreshingSilently = true;
+    try {
+      const res = await this.bridge
+        .callTool<{ journeys: BusinessJourney[] }>('app_list_business_journeys', {
+          repoPath: targetRepo,
+        })
+        .catch(() => null);
+      if (!res || seq !== this.loadSeq || this.isEditingNode) return;
+      if (JSON.stringify(this.journeys) === JSON.stringify(res.journeys)) return;
+
+      this.journeys = res.journeys;
+      this.callbacks.onJourneysUpdated(this.journeys);
+      this.ensureValidSelection();
+      this.renderList();
+      this.renderActiveJourney({ preserveViewport: true });
+    } finally {
+      this.isRefreshingSilently = false;
+    }
+  }
+
+  private async loadJourneys(): Promise<void> {
+    if (!this.activeRepoPath) return;
+    const seq = ++this.loadSeq;
+    const res = await this.bridge
+      .callTool<{ journeys: BusinessJourney[] }>('app_list_business_journeys', {
+        repoPath: this.activeRepoPath,
+      })
+      .catch(() => ({ journeys: [] }));
+    if (seq !== this.loadSeq) return;
+
+    this.journeys = res.journeys;
+    this.callbacks.onJourneysUpdated(this.journeys);
+    this.applyPendingFocus();
+    this.ensureValidSelection();
+    this.renderList();
+    this.renderActiveJourney({ preserveViewport: false });
+    if (this.selectedNodeId) {
+      this.canvas.focusNode(this.selectedNodeId);
+    }
+  }
+
+  private applyPendingFocus(): void {
+    if (!this.pendingFocus) return;
+    const focus = this.pendingFocus;
+    this.pendingFocus = null;
+    const matched = this.journeys.find((j) => j.id === focus.journeyId);
+    if (!matched) return;
+    this.activeJourneyId = matched.id;
+    this.isEditingNode = false;
+    if (focus.nodeId && matched.nodes.some((n) => n.id === focus.nodeId)) {
+      this.selectedNodeId = focus.nodeId;
+    } else {
+      this.selectedNodeId = null;
+    }
+  }
+
+  private ensureValidSelection(): void {
+    if (this.journeys.length === 0) {
+      this.activeJourneyId = null;
+      this.selectedNodeId = null;
+      return;
+    }
+    const current = this.journeys.find((j) => j.id === this.activeJourneyId);
+    if (!current) {
+      this.activeJourneyId = this.journeys[0].id;
+      this.selectedNodeId = null;
+      this.isEditingNode = false;
+      return;
+    }
+    if (this.selectedNodeId && !current.nodes.some((n) => n.id === this.selectedNodeId)) {
+      this.selectedNodeId = null;
+      this.isEditingNode = false;
+    }
+  }
+
+  private activeJourney(): BusinessJourney | null {
+    return this.journeys.find((j) => j.id === this.activeJourneyId) ?? null;
+  }
+
+  private filteredJourneys(): BusinessJourney[] {
+    const kw = this.searchInput.value.trim().toLowerCase();
+    return this.journeys.filter((j) => {
+      if (this.categoryFilter !== 'all' && j.category !== this.categoryFilter) return false;
+      if (!kw) return true;
+      return (
+        j.title.toLowerCase().includes(kw) ||
+        j.description.toLowerCase().includes(kw) ||
+        (j.entityName || '').toLowerCase().includes(kw) ||
+        j.lanes.some((l) => l.label.toLowerCase().includes(kw)) ||
+        j.nodes.some(
+          (n) =>
+            n.title.toLowerCase().includes(kw) ||
+            n.summary.toLowerCase().includes(kw) ||
+            (n.stateChange || '').toLowerCase().includes(kw),
+        )
+      );
+    });
+  }
+
+  private renderList(): void {
+    const staleJourneys = this.journeys.filter((j) => j.stale);
+    this.btnSyncStale.hidden = staleJourneys.length === 0;
+    if (staleJourneys.length > 0) {
+      this.btnSyncStale.textContent = `🔄 同步变更 (${staleJourneys.length})`;
+    }
+
+    const filtered = this.filteredJourneys();
+    this.listEl.replaceChildren();
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'atlas-empty-hint';
+      empty.textContent =
+        this.journeys.length === 0
+          ? '尚未创建跨角色业务路线'
+          : '没有匹配当前筛选条件的业务路线';
+      this.listEl.appendChild(empty);
+      return;
+    }
+
+    for (const j of filtered) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = `journey-list-item${j.id === this.activeJourneyId ? ' active' : ''}`;
+
+      const head = document.createElement('div');
+      head.className = 'journey-item-head';
+      const title = document.createElement('span');
+      title.className = 'journey-item-title';
+      title.textContent = j.title;
+      head.appendChild(title);
+
+      if (j.stale) {
+        const dot = document.createElement('span');
+        dot.className = 'journey-stale-pill';
+        dot.textContent = '变更';
+        dot.title = j.staleReason || '关联功能或直挂源码已变动';
+        head.appendChild(dot);
+      }
+      item.appendChild(head);
+
+      const meta = document.createElement('div');
+      meta.className = 'journey-item-meta';
+      const catSpan = document.createElement('span');
+      catSpan.className = `journey-cat-badge cat-${j.category}`;
+      catSpan.textContent = CATEGORY_LABELS[j.category];
+      meta.appendChild(catSpan);
+
+      if (j.entityName) {
+        const entSpan = document.createElement('span');
+        entSpan.className = 'journey-meta-chip';
+        entSpan.textContent = j.entityName;
+        meta.appendChild(entSpan);
+      }
+
+      const countSpan = document.createElement('span');
+      countSpan.className = 'journey-meta-count';
+      countSpan.textContent = `${j.lanes.length}泳道 · ${j.nodes.length}环节`;
+      meta.appendChild(countSpan);
+
+      item.appendChild(meta);
+      item.addEventListener('click', () => {
+        this.activeJourneyId = j.id;
+        this.selectedNodeId = null;
+        this.isEditingNode = false;
+        this.renderList();
+        this.renderActiveJourney({ preserveViewport: false });
+      });
+      this.listEl.appendChild(item);
+    }
+  }
+
+  private renderActiveJourney(opts: { preserveViewport: boolean }): void {
+    const journey = this.activeJourney();
+    if (!journey) {
+      this.emptyEl.hidden = false;
+      this.graphTitle.textContent = '业务路线（跨角色泳道图）';
+      this.graphSub.textContent = '串联跨模块与跨角色端到端主线、实体生命周期与角色旅程';
+      this.canvas.render(null);
+      this.renderInspector();
+      return;
+    }
+
+    this.emptyEl.hidden = true;
+    this.graphTitle.textContent = journey.title;
+    const catText = CATEGORY_LABELS[journey.category];
+    const entityText = journey.entityName ? ` · 核心实体：${journey.entityName}` : '';
+    this.graphSub.textContent = `${catText}${entityText} · ${journey.lanes.length} 条泳道 · ${journey.nodes.length} 个环节`;
+
+    this.canvas.render(
+      journey,
+      this.flowMap,
+      this.selectedNodeId,
+      opts.preserveViewport,
+    );
+    this.renderInspector();
+  }
+
+  private setLayout(layout: SwimlaneLayout): void {
+    this.btnHorizontal.setAttribute('aria-pressed', String(layout === 'horizontal'));
+    this.btnVertical.setAttribute('aria-pressed', String(layout === 'vertical'));
+    this.canvas.setLayout(layout);
+  }
+
+  private renderInspector(): void {
+    const journey = this.activeJourney();
+    this.readPane.replaceChildren();
+
+    if (!journey) {
+      this.readPane.hidden = false;
+      this.nodeForm.hidden = true;
+      const card = document.createElement('div');
+      card.className = 'biz-read-card';
+      card.innerHTML =
+        '<div class="biz-read-crumb">跨角色业务路线</div><h3 class="biz-read-title">选择或新建一条业务主线</h3><p class="biz-read-desc">这里把分散在各个模块的「功能路线」按角色/端泳道串成端到端主流程、实体生命周期或角色旅程。</p>';
+      this.readPane.appendChild(card);
+      return;
+    }
+
+    const selectedNode = this.selectedNodeId
+      ? (journey.nodes.find((n) => n.id === this.selectedNodeId) ?? null)
+      : null;
+
+    if (this.isEditingNode && selectedNode) {
+      this.readPane.hidden = true;
+      this.nodeForm.hidden = false;
+      this.populateNodeEditForm(journey, selectedNode);
+      return;
+    }
+
+    this.readPane.hidden = false;
+    this.nodeForm.hidden = true;
+
+    if (!selectedNode) {
+      this.renderJourneyOverviewCard(journey);
+      return;
+    }
+
+    this.renderJourneyNodeCard(journey, selectedNode);
+  }
+
+  /** 渲染路线总览检查卡（未选中具体节点时显示） */
+  private renderJourneyOverviewCard(journey: BusinessJourney): void {
+    const card = document.createElement('div');
+    card.className = 'biz-read-card';
+
+    const head = document.createElement('div');
+    head.className = 'biz-read-head';
+    const titleBox = document.createElement('div');
+    const crumb = document.createElement('div');
+    crumb.className = 'biz-read-crumb';
+    crumb.textContent = CATEGORY_LABELS[journey.category];
+    const title = document.createElement('h3');
+    title.className = 'biz-read-title';
+    title.textContent = journey.title;
+    titleBox.append(crumb, title);
+
+    const actions = document.createElement('div');
+    actions.className = 'biz-read-actions';
+
+    const addNodeBtn = document.createElement('button');
+    addNodeBtn.type = 'button';
+    addNodeBtn.className = 'btn-xs btn-primary';
+    addNodeBtn.textContent = '+ 添加环节';
+    addNodeBtn.addEventListener('click', () => void this.addNewNodeToJourney(journey));
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'btn-xs';
+    editBtn.textContent = '编辑';
+    editBtn.addEventListener('click', () => this.openJourneyMetaModal(journey));
+
+    const exportBtn = document.createElement('button');
+    exportBtn.type = 'button';
+    exportBtn.className = 'btn-xs';
+    exportBtn.textContent = '导出';
+    exportBtn.addEventListener('click', () => void this.exportJourney(journey.id));
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn-xs btn-text-danger';
+    delBtn.textContent = '删除';
+    delBtn.addEventListener('click', () => void this.deleteJourney(journey.id));
+
+    actions.append(addNodeBtn, editBtn, exportBtn, delBtn);
+    head.append(titleBox, actions);
+    card.appendChild(head);
+
+    const badgeRow = document.createElement('div');
+    badgeRow.className = 'biz-badge-row';
+    if (journey.entityName) {
+      badgeRow.appendChild(this.createBadge(`核心实体：${journey.entityName}`, 'is-info'));
+    }
+    badgeRow.appendChild(this.createBadge(`${journey.lanes.length} 条泳道`));
+    badgeRow.appendChild(this.createBadge(`${journey.nodes.length} 个环节`));
+    if (journey.stale) {
+      badgeRow.appendChild(this.createBadge('⚠️ 关联内容已变动', 'is-stale'));
+    }
+    card.appendChild(badgeRow);
+
+    const desc = document.createElement('p');
+    desc.className = 'biz-read-desc';
+    desc.textContent = journey.description;
+    card.appendChild(desc);
+
+    if (journey.trigger || journey.outcome) {
+      const metaList = document.createElement('div');
+      metaList.className = 'journey-kv-box';
+      if (journey.trigger) {
+        const row = document.createElement('div');
+        row.className = 'journey-kv-row';
+        row.innerHTML = `<strong>触发起点：</strong>`;
+        const val = document.createElement('span');
+        val.textContent = journey.trigger;
+        row.appendChild(val);
+        metaList.appendChild(row);
+      }
+      if (journey.outcome) {
+        const row = document.createElement('div');
+        row.className = 'journey-kv-row';
+        row.innerHTML = `<strong>预期终态：</strong>`;
+        const val = document.createElement('span');
+        val.textContent = journey.outcome;
+        row.appendChild(val);
+        metaList.appendChild(row);
+      }
+      card.appendChild(metaList);
+    }
+
+    if (journey.stale) {
+      const banner = document.createElement('div');
+      banner.className = 'biz-stale-banner';
+      const msg = document.createElement('div');
+      msg.className = 'biz-stale-msg';
+      msg.textContent = journey.staleReason || '关联功能或直挂源码有更新，建议核对。';
+      const btns = document.createElement('div');
+      btns.className = 'biz-stale-actions';
+
+      const syncBtn = document.createElement('button');
+      syncBtn.type = 'button';
+      syncBtn.className = 'btn-xs btn-primary';
+      syncBtn.textContent = '✨ AI 增量同步';
+      syncBtn.addEventListener('click', () => void this.dispatchSyncJourneys([journey]));
+      btns.appendChild(syncBtn);
+
+      if (journey.changedFiles && journey.changedFiles.length > 0) {
+        const ackBtn = document.createElement('button');
+        ackBtn.type = 'button';
+        ackBtn.className = 'btn-xs btn-secondary';
+        ackBtn.textContent = '刷新直挂指纹';
+        ackBtn.addEventListener('click', () => void this.acknowledgeJourneyClean(journey.id));
+        btns.appendChild(ackBtn);
+      }
+      banner.append(msg, btns);
+      card.appendChild(banner);
+    }
+
+    // 泳道列表
+    const laneSec = document.createElement('div');
+    laneSec.className = 'biz-read-section';
+    const lTitle = document.createElement('div');
+    lTitle.className = 'inspector-section-title';
+    lTitle.textContent = `参与角色 / 泳道（${journey.lanes.length}）`;
+    laneSec.appendChild(lTitle);
+    const laneList = document.createElement('div');
+    laneList.className = 'journey-lane-chips';
+    for (const lane of journey.lanes) {
+      const chip = document.createElement('div');
+      chip.className = `journey-lane-chip lane-kind-${lane.kind || 'backend'}`;
+      const nameSpan = document.createElement('strong');
+      nameSpan.textContent = lane.label;
+      const kindSpan = document.createElement('span');
+      kindSpan.textContent = lane.kind ? LANE_KIND_LABELS[lane.kind] : '业务泳道';
+      chip.append(nameSpan, kindSpan);
+      if (lane.description) chip.title = lane.description;
+      laneList.appendChild(chip);
+    }
+    laneSec.appendChild(laneList);
+    card.appendChild(laneSec);
+
+    // 环节快速目录
+    const nodeSec = document.createElement('div');
+    nodeSec.className = 'biz-read-section';
+    const nTitle = document.createElement('div');
+    nTitle.className = 'inspector-section-title';
+    nTitle.textContent = `业务环节清单（${journey.nodes.length}）`;
+    nodeSec.appendChild(nTitle);
+
+    const laneLabelMap = new Map(journey.lanes.map((l) => [l.id, l.label]));
+    const changedSet = new Set(journey.changedNodeIds || []);
+    journey.nodes.forEach((n, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'biz-step-summary-item';
+
+      const t = document.createElement('div');
+      t.className = 'biz-step-summary-title';
+      t.textContent = `${idx + 1}. ${n.title}`;
+      const d = document.createElement('div');
+      d.className = 'biz-step-summary-desc';
+      d.textContent = n.summary;
+      btn.append(t, d);
+
+      const tags = document.createElement('div');
+      tags.className = 'biz-mini-tags';
+      const addTag = (txt: string, cls = '') => {
+        const s = document.createElement('span');
+        s.className = `biz-mini-tag${cls ? ` ${cls}` : ''}`;
+        s.textContent = txt;
+        tags.appendChild(s);
+      };
+      addTag(laneLabelMap.get(n.laneId) || n.laneId);
+      if (n.stateChange) addTag(n.stateChange);
+      if (n.linkedFlowIds?.length) addTag(`🔗 ${n.linkedFlowIds.length} 功能`);
+      if (changedSet.has(n.id)) addTag('变更', 'is-warn');
+      btn.appendChild(tags);
+
+      btn.addEventListener('click', () => {
+        this.canvas.selectNode(n.id, true);
+        this.canvas.focusNode(n.id);
+      });
+      nodeSec.appendChild(btn);
+    });
+
+    card.appendChild(nodeSec);
+    this.readPane.appendChild(card);
+  }
+
+  /** 渲染单个业务环节的详情卡（含状态变化、关联功能卡跳转、直挂源码与上下游导航） */
+  private renderJourneyNodeCard(journey: BusinessJourney, node: BusinessJourneyNode): void {
+    const token = ++this.snippetRenderToken;
+    const lane = journey.lanes.find((l) => l.id === node.laneId);
+    const isStale = Boolean(journey.changedNodeIds?.includes(node.id));
+    const card = document.createElement('div');
+    card.className = 'biz-read-card';
+
+    const head = document.createElement('div');
+    head.className = 'biz-read-head';
+    const titleBox = document.createElement('div');
+    const crumb = document.createElement('div');
+    crumb.className = 'biz-read-crumb';
+    crumb.textContent = `${journey.title} · ${lane?.label || node.laneId}`;
+    const title = document.createElement('h3');
+    title.className = 'biz-read-title';
+    title.textContent = node.title;
+    titleBox.append(crumb, title);
+
+    const actions = document.createElement('div');
+    actions.className = 'biz-read-actions';
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'btn-xs';
+    editBtn.textContent = '编辑';
+    editBtn.addEventListener('click', () => {
+      this.isEditingNode = true;
+      this.renderInspector();
+    });
+
+    const attachBtn = document.createElement('button');
+    attachBtn.type = 'button';
+    attachBtn.className = 'btn-xs';
+    attachBtn.textContent = '附带对话';
+    attachBtn.addEventListener('click', () => this.attachNodeContext(node));
+
+    actions.append(editBtn, attachBtn);
+    if (journey.nodes.length > 1) {
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-xs btn-text-danger';
+      delBtn.textContent = '删除';
+      delBtn.addEventListener('click', () => void this.deleteNodeFromJourney(journey, node.id));
+      actions.appendChild(delBtn);
+    }
+    head.append(titleBox, actions);
+    card.appendChild(head);
+
+    const badgeRow = document.createElement('div');
+    badgeRow.className = 'biz-badge-row';
+    const kindLabel = node.nodeKind ? NODE_KIND_LABELS[node.nodeKind] : '业务环节';
+    badgeRow.appendChild(this.createBadge(kindLabel, 'is-info'));
+    if (node.stage) badgeRow.appendChild(this.createBadge(`阶段：${node.stage}`));
+    if (node.confidence && CONFIDENCE_LABELS[node.confidence]) {
+      const meta = CONFIDENCE_LABELS[node.confidence];
+      badgeRow.appendChild(this.createBadge(meta.label, meta.cls));
+    }
+    if (isStale) {
+      badgeRow.appendChild(this.createBadge('⚠️ 受源码变更影响', 'is-stale'));
+    }
+    card.appendChild(badgeRow);
+
+    const desc = document.createElement('p');
+    desc.className = 'biz-read-desc';
+    desc.textContent = node.summary;
+    card.appendChild(desc);
+
+    if (node.stateChange) {
+      const stateSec = document.createElement('div');
+      stateSec.className = 'biz-read-section';
+      const stTitle = document.createElement('div');
+      stTitle.className = 'inspector-section-title';
+      stTitle.textContent = '状态变化';
+      const stBox = document.createElement('div');
+      stBox.className = 'journey-state-box';
+      stBox.textContent = node.stateChange;
+      stateSec.append(stTitle, stBox);
+      card.appendChild(stateSec);
+    }
+
+    if (node.rules && node.rules.length > 0) {
+      const rSec = document.createElement('div');
+      rSec.className = 'biz-detail-block';
+      const rTitle = document.createElement('div');
+      rTitle.className = 'inspector-section-title';
+      rTitle.textContent = '流转规则与约束';
+      const ul = document.createElement('ul');
+      ul.className = 'biz-rules-list';
+      for (const rule of node.rules) {
+        const li = document.createElement('li');
+        li.textContent = rule;
+        ul.appendChild(li);
+      }
+      rSec.append(rTitle, ul);
+      card.appendChild(rSec);
+    }
+
+    if (node.evidenceNote) {
+      const note = document.createElement('div');
+      note.className = 'biz-evidence-note';
+      note.textContent = `证据备注：${node.evidenceNote}`;
+      card.appendChild(note);
+    }
+
+    // 关联的功能路线卡片（点击直达功能路线视图定位）
+    if (node.linkedFlowIds && node.linkedFlowIds.length > 0) {
+      const linkSec = document.createElement('div');
+      linkSec.className = 'biz-read-section';
+      const lTitle = document.createElement('div');
+      lTitle.className = 'inspector-section-title';
+      lTitle.textContent = `关联功能路线（${node.linkedFlowIds.length}）`;
+      linkSec.appendChild(lTitle);
+
+      for (const fid of node.linkedFlowIds) {
+        const flow = this.flowMap.get(fid);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'journey-linked-flow-btn';
+        if (flow) {
+          const domainStr = flow.domainPath?.length ? flow.domainPath.join(' / ') : '未分组功能';
+          const top = document.createElement('div');
+          top.className = 'journey-linked-flow-top';
+          const nameEl = document.createElement('strong');
+          nameEl.textContent = flow.title;
+          const jumpEl = document.createElement('span');
+          jumpEl.className = 'journey-linked-jump';
+          jumpEl.textContent = '查看功能 →';
+          top.append(nameEl, jumpEl);
+
+          const sub = document.createElement('div');
+          sub.className = 'journey-linked-flow-sub';
+          const status = flow.stale ? '⚠️ 源码已变 · ' : '';
+          sub.textContent = `${status}${domainStr} · ${flow.steps.length} 步`;
+          btn.append(top, sub);
+          btn.addEventListener('click', () => this.callbacks.onJumpToFeatureFlow(flow.id));
+        } else {
+          btn.classList.add('is-missing');
+          btn.textContent = `⚠️ 关联功能卡片缺失 (${fid})`;
+          btn.disabled = true;
+        }
+        linkSec.appendChild(btn);
+      }
+      card.appendChild(linkSec);
+    }
+
+    // 直挂源码锚点与内联代码预览
+    if (node.codeRefs && node.codeRefs.length > 0) {
+      const codeSec = document.createElement('div');
+      codeSec.className = 'biz-read-section';
+      const cTitle = document.createElement('div');
+      cTitle.className = 'inspector-section-title';
+      cTitle.textContent = `直挂源码锚点（${node.codeRefs.length}）`;
+      codeSec.appendChild(cTitle);
+      for (const ref of node.codeRefs) {
+        codeSec.appendChild(this.createCodeRefCard(ref, token));
+      }
+      card.appendChild(codeSec);
+    }
+
+    // 上下游流转跳转
+    const incoming = journey.edges.filter((e) => e.to === node.id);
+    const outgoing = journey.edges.filter((e) => e.from === node.id);
+    if (incoming.length > 0 || outgoing.length > 0) {
+      const navSec = document.createElement('div');
+      navSec.className = 'biz-read-section';
+      const nTitle = document.createElement('div');
+      nTitle.className = 'inspector-section-title';
+      nTitle.textContent = '上下游流转';
+      navSec.appendChild(nTitle);
+
+      const navList = document.createElement('div');
+      navList.className = 'journey-nav-list';
+      const nodeMap = new Map(journey.nodes.map((n) => [n.id, n]));
+
+      for (const edge of incoming) {
+        const src = nodeMap.get(edge.from);
+        if (!src) continue;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'journey-nav-btn';
+        btn.textContent = `← 来自：${src.title}${edge.label ? `（${edge.label}）` : ''}`;
+        btn.addEventListener('click', () => {
+          this.canvas.selectNode(src.id, true);
+          this.canvas.focusNode(src.id);
+        });
+        navList.appendChild(btn);
+      }
+      for (const edge of outgoing) {
+        const dst = nodeMap.get(edge.to);
+        if (!dst) continue;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `journey-nav-btn${edge.kind === 'error' ? ' is-error' : ''}`;
+        btn.textContent = `→ 流向：${dst.title}${edge.label ? `（${edge.label}）` : ''}`;
+        btn.addEventListener('click', () => {
+          this.canvas.selectNode(dst.id, true);
+          this.canvas.focusNode(dst.id);
+        });
+        navList.appendChild(btn);
+      }
+
+      navSec.appendChild(navList);
+      card.appendChild(navSec);
+    }
+
+    this.readPane.appendChild(card);
+  }
+
+  private createBadge(text: string, extraCls = ''): HTMLSpanElement {
+    const span = document.createElement('span');
+    span.className = `biz-badge${extraCls ? ` ${extraCls}` : ''}`;
+    span.textContent = text;
+    return span;
+  }
+
+  private createCodeRefCard(ref: BusinessCodeRef, renderToken: number): HTMLElement {
+    const card = document.createElement('div');
+    card.className = 'biz-code-card';
+
+    const topRow = document.createElement('div');
+    topRow.className = 'biz-code-top';
+    const info = document.createElement('div');
+    info.className = 'biz-code-info';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'biz-code-name';
+    nameEl.textContent = ref.symbolName;
+    const locEl = document.createElement('div');
+    locEl.className = 'biz-code-loc';
+    locEl.textContent = `${ref.filePath}${ref.line ? `:${ref.line}` : ''}`;
+    info.append(nameEl, locEl);
+
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'btn-xs btn-primary';
+    openBtn.textContent = '打开源码';
+    openBtn.addEventListener('click', () => {
+      void this.callbacks.onOpenFileInEditor(ref.filePath, ref.line);
+    });
+    topRow.append(info, openBtn);
+    card.appendChild(topRow);
+
+    const previewBox = document.createElement('div');
+    previewBox.className = 'biz-inline-snippet';
+    previewBox.textContent = '正在加载源码片段…';
+    card.appendChild(previewBox);
+
+    const cacheKey = `${this.activeRepoPath}::${ref.filePath}:${ref.line || 0}`;
+    const cached = this.snippetCache.get(cacheKey);
+    if (cached) {
+      renderHighlightedSnippet(previewBox, cached);
+    } else if (this.activeRepoPath) {
+      void this.bridge
+        .callTool<CodeSnippetResult>('app_read_code_snippet', {
+          repoPath: this.activeRepoPath,
+          filePath: ref.filePath,
+          ...(ref.line ? { targetLine: ref.line } : {}),
+        })
+        .then((snippet) => {
+          this.snippetCache.set(cacheKey, snippet);
+          if (renderToken === this.snippetRenderToken && previewBox.isConnected) {
+            renderHighlightedSnippet(previewBox, snippet);
+          }
+        })
+        .catch(() => {
+          if (renderToken === this.snippetRenderToken && previewBox.isConnected) {
+            previewBox.textContent = '无法加载该片段，点击上方「打开源码」查看';
+          }
+        });
+    }
+
+    return card;
+  }
+
+  /** 填充右侧节点编辑表单（含关联功能路线多选与下游出边编辑） */
+  private populateNodeEditForm(journey: BusinessJourney, node: BusinessJourneyNode): void {
+    this.editTitle.value = node.title;
+    this.editKind.value = node.nodeKind || 'action';
+    this.editState.value = node.stateChange || '';
+    this.editSummary.value = node.summary;
+    this.editRules.value = (node.rules || []).join('\n');
+    this.editCodeRefs.value = formatCodeRefsText(node.codeRefs);
+
+    this.editLane.replaceChildren();
+    for (const lane of journey.lanes) {
+      const opt = document.createElement('option');
+      opt.value = lane.id;
+      opt.textContent = lane.label;
+      this.editLane.appendChild(opt);
+    }
+    this.editLane.value = node.laneId;
+
+    this.draftLinkedFlowIds = new Set(node.linkedFlowIds || []);
+    this.editFlowFilter.value = '';
+    this.renderFlowPickerList();
+
+    this.editEdgesList.replaceChildren();
+    const outgoing = journey.edges.filter((e) => e.from === node.id);
+    for (const edge of outgoing) {
+      this.appendEdgeEditorRow(journey, node.id, edge);
+    }
+  }
+
+  private renderFlowPickerList(): void {
+    const kw = this.editFlowFilter.value.trim().toLowerCase();
+    this.editFlowPicker.replaceChildren();
+
+    const matched = this.featureFlows.filter((f) => {
+      if (!kw) return true;
+      const domain = (f.domainPath || []).join('/');
+      return (
+        f.title.toLowerCase().includes(kw) ||
+        domain.toLowerCase().includes(kw) ||
+        f.description.toLowerCase().includes(kw)
+      );
+    });
+
+    if (matched.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'journey-picker-empty';
+      empty.textContent =
+        this.featureFlows.length === 0
+          ? '当前项目暂无已梳理的「功能路线」卡片，可直接挂源码锚点'
+          : '没有匹配的功能路线';
+      this.editFlowPicker.appendChild(empty);
+      return;
+    }
+
+    for (const flow of matched.slice(0, 60)) {
+      const label = document.createElement('label');
+      label.className = 'journey-flow-pick-row';
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = this.draftLinkedFlowIds.has(flow.id);
+      chk.addEventListener('change', () => {
+        if (chk.checked) this.draftLinkedFlowIds.add(flow.id);
+        else this.draftLinkedFlowIds.delete(flow.id);
+      });
+      const textWrap = document.createElement('span');
+      textWrap.className = 'journey-flow-pick-text';
+      const domainStr = flow.domainPath?.length ? `${flow.domainPath.join('/')} · ` : '';
+      textWrap.textContent = `${domainStr}${flow.title}`;
+      label.append(chk, textWrap);
+      this.editFlowPicker.appendChild(label);
+    }
+  }
+
+  private appendEdgeEditorRow(
+    journey: BusinessJourney,
+    sourceNodeId: string,
+    edge?: BusinessJourneyEdge,
+  ): void {
+    const row = document.createElement('div');
+    row.className = 'journey-edge-edit-row';
+
+    const targetSelect = document.createElement('select');
+    targetSelect.className = 'journey-edge-target';
+    for (const n of journey.nodes) {
+      if (n.id === sourceNodeId) continue;
+      const opt = document.createElement('option');
+      opt.value = n.id;
+      opt.textContent = n.title;
+      targetSelect.appendChild(opt);
+    }
+    if (edge?.to) targetSelect.value = edge.to;
+
+    const labelInput = document.createElement('input');
+    labelInput.type = 'text';
+    labelInput.className = 'journey-edge-label';
+    labelInput.placeholder = '流转条件（可选）';
+    labelInput.value = edge?.label || '';
+
+    const kindSelect = document.createElement('select');
+    kindSelect.className = 'journey-edge-kind';
+    for (const [k, txt] of Object.entries(EDGE_KIND_LABELS)) {
+      const opt = document.createElement('option');
+      opt.value = k;
+      opt.textContent = txt;
+      kindSelect.appendChild(opt);
+    }
+    kindSelect.value = edge?.kind || 'normal';
+
+    const rmBtn = document.createElement('button');
+    rmBtn.type = 'button';
+    rmBtn.className = 'btn-xs btn-text-danger';
+    rmBtn.textContent = '×';
+    rmBtn.title = '移除此连线';
+    rmBtn.addEventListener('click', () => row.remove());
+
+    row.append(targetSelect, labelInput, kindSelect, rmBtn);
+    this.editEdgesList.appendChild(row);
+  }
+
+  private openJourneyMetaModal(existing?: BusinessJourney): void {
+    if (!this.activeRepoPath) {
+      this.callbacks.showToast('请先选择或打开一个项目', 'error');
+      return;
+    }
+    this.editingJourneyMetaId = existing?.id ?? null;
+    this.modalMetaTitle.textContent = existing ? '编辑业务路线与泳道' : '新建跨角色业务路线';
+    this.btnMetaSubmit.textContent = existing ? '保存修改' : '创建业务路线';
+
+    this.metaTitle.value = existing?.title || '';
+    const targetCat: BusinessJourneyCategory = existing?.category || 'main_flow';
+    for (const radio of this.metaCategoryRadios) {
+      radio.checked = radio.value === targetCat;
+    }
+    this.metaEntity.value = existing?.entityName || '';
+    this.metaTrigger.value = existing?.trigger || '';
+    this.metaOutcome.value = existing?.outcome || '';
+    this.metaDesc.value = existing?.description || '';
+    this.metaLanes.value = existing
+      ? existing.lanes
+          .map(
+            (l) => `${l.label} | ${l.kind || 'backend'}${l.description ? ` | ${l.description}` : ''}`,
+          )
+          .join('\n')
+      : DEFAULT_LANES_TEMPLATE;
+
+    this.modalMeta.showModal();
+  }
+
+  private async persistJourney(
+    journey: BusinessJourney,
+    overrides: Partial<{
+      title: string;
+      description: string;
+      category: BusinessJourneyCategory;
+      entityName?: string;
+      trigger?: string;
+      outcome?: string;
+      lanes: BusinessJourneyLane[];
+      nodes: BusinessJourneyNode[];
+      edges: BusinessJourneyEdge[];
+    }> = {},
+  ): Promise<BusinessJourney> {
+    const res = await this.bridge.callTool<{ journey: BusinessJourney }>(
+      'app_save_business_journey',
+      {
+        id: journey.id,
+        repoPath: this.activeRepoPath,
+        title: overrides.title ?? journey.title,
+        description: overrides.description ?? journey.description,
+        category: overrides.category ?? journey.category,
+        ...(overrides.entityName !== undefined
+          ? overrides.entityName
+            ? { entityName: overrides.entityName }
+            : {}
+          : journey.entityName
+            ? { entityName: journey.entityName }
+            : {}),
+        ...(overrides.trigger !== undefined
+          ? overrides.trigger
+            ? { trigger: overrides.trigger }
+            : {}
+          : journey.trigger
+            ? { trigger: journey.trigger }
+            : {}),
+        ...(overrides.outcome !== undefined
+          ? overrides.outcome
+            ? { outcome: overrides.outcome }
+            : {}
+          : journey.outcome
+            ? { outcome: journey.outcome }
+            : {}),
+        tags: journey.tags,
+        lanes: overrides.lanes ?? journey.lanes,
+        nodes: overrides.nodes ?? journey.nodes,
+        edges: overrides.edges ?? journey.edges,
+      },
+    );
+    this.journeys = this.journeys.some((j) => j.id === res.journey.id)
+      ? this.journeys.map((j) => (j.id === res.journey.id ? res.journey : j))
+      : [res.journey, ...this.journeys];
+    this.callbacks.onJourneysUpdated(this.journeys);
+    return res.journey;
+  }
+
+  private async addNewNodeToJourney(journey: BusinessJourney): Promise<void> {
+    const newId = `node-${Date.now().toString(36)}`;
+    const newNode: BusinessJourneyNode = {
+      id: newId,
+      laneId: journey.lanes[0]?.id || 'lane-1',
+      title: `环节 ${journey.nodes.length + 1}`,
+      summary: '请补充该业务环节的处理说明、关联功能卡片或代码锚点',
+      nodeKind: 'action',
+    };
+    const nextNodes = [...journey.nodes, newNode];
+    const nextEdges = [...journey.edges];
+    const prevLast = journey.nodes[journey.nodes.length - 1];
+    if (prevLast) {
+      nextEdges.push({ from: prevLast.id, to: newId, kind: 'normal' });
+    }
+    try {
+      await this.persistJourney(journey, { nodes: nextNodes, edges: nextEdges });
+      this.selectedNodeId = newId;
+      this.isEditingNode = true;
+      this.renderList();
+      this.renderActiveJourney({ preserveViewport: true });
+      this.canvas.focusNode(newId);
+    } catch (err) {
+      this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private async deleteNodeFromJourney(journey: BusinessJourney, nodeId: string): Promise<void> {
+    const nextNodes = journey.nodes.filter((n) => n.id !== nodeId);
+    if (nextNodes.length === 0) return;
+    const nextEdges = journey.edges.filter((e) => e.from !== nodeId && e.to !== nodeId);
+    try {
+      await this.persistJourney(journey, { nodes: nextNodes, edges: nextEdges });
+      this.selectedNodeId = null;
+      this.isEditingNode = false;
+      this.renderList();
+      this.renderActiveJourney({ preserveViewport: true });
+      this.callbacks.showToast('已删除该环节', 'info');
+    } catch (err) {
+      this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private async deleteJourney(journeyId: string): Promise<void> {
+    try {
+      await this.bridge.callTool('app_delete_business_journey', {
+        repoPath: this.activeRepoPath,
+        journeyId,
+      });
+      this.journeys = this.journeys.filter((j) => j.id !== journeyId);
+      this.callbacks.onJourneysUpdated(this.journeys);
+      this.selectedNodeId = null;
+      this.isEditingNode = false;
+      this.ensureValidSelection();
+      this.renderList();
+      this.renderActiveJourney({ preserveViewport: false });
+      this.callbacks.showToast('已删除该条业务路线', 'info');
+    } catch (err) {
+      this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private async exportJourney(journeyId: string): Promise<void> {
+    try {
+      const res = await this.bridge.callTool<{ markdown: string; title: string }>(
+        'app_export_business_journey_md',
+        { repoPath: this.activeRepoPath, journeyId },
+      );
+      this.callbacks.onOpenExportModal(`导出业务路线 · ${res.title}`, res.markdown);
+    } catch (err) {
+      this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private async acknowledgeJourneyClean(journeyId: string): Promise<void> {
+    try {
+      const res = await this.bridge.callTool<AcknowledgeJourneysResult>(
+        'app_ack_business_journeys',
+        { repoPath: this.activeRepoPath, journeyIds: [journeyId] },
+      );
+      const item = res.acknowledged[0];
+      await this.loadJourneys();
+      if (item && item.stillStaleFlowIds.length > 0) {
+        this.callbacks.showToast(
+          '已刷新直挂源码指纹，但关联的功能路线仍有变更待同步',
+          'info',
+        );
+      } else {
+        this.callbacks.showToast('已刷新直挂源码指纹', 'success');
+      }
+    } catch (err) {
+      this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private attachNodeContext(node: BusinessJourneyNode): void {
+    const journey = this.activeJourney();
+    if (!journey) return;
+    const laneLabel = journey.lanes.find((l) => l.id === node.laneId)?.label || node.laneId;
+    const flowTitles = (node.linkedFlowIds || [])
+      .map((fid) => this.flowMap.get(fid)?.title)
+      .filter(Boolean);
+    const contextLines = [
+      `[Dev Atlas 业务路线环节]`,
+      `项目：${this.activeRepoPath}`,
+      `路线：${journey.title} (${CATEGORY_LABELS[journey.category]})`,
+      `泳道：${laneLabel}`,
+      `环节：${node.title}`,
+      ...(node.stateChange ? [`状态变化：${node.stateChange}`] : []),
+      `说明：${node.summary}`,
+      ...(flowTitles.length > 0 ? [`关联功能：${flowTitles.join('、')}`] : []),
+    ];
+    this.callbacks.onAttachReference({
+      label: `业务环节: ${node.title}`,
+      text: node.summary,
+      context: contextLines.join('\n'),
+    });
+  }
+
+  /** 派发 AI 串联生成跨角色泳道图业务路线指令 */
+  private async triggerAiDiscoverJourneys(): Promise<void> {
+    if (!this.activeRepoPath) {
+      this.callbacks.showToast('请先选择或打开一个项目', 'error');
+      return;
+    }
+    const groupHint = this.activeGroup
+      ? `（多文件夹组合「${this.activeGroup.name}」，成员：${this.activeGroup.folders.map((f) => `${f.alias} -> ${f.path}`).join('；')}）`
+      : '';
+    const hasFlows = this.featureFlows.length > 0;
+    const prompt = [
+      `请用 Dev Atlas 为项目 \`${this.activeRepoPath}\`${groupHint} 梳理并保存端到端「业务路线（跨角色泳道图）」：`,
+      '',
+      ...(hasFlows
+        ? [
+            `1. 当前项目已沉淀 ${this.featureFlows.length} 条功能路线，请先调用 \`atlas_list_business_flows(repoPath="${this.activeRepoPath}", compact=true)\` 与 \`atlas_project_overview(repoPath="${this.activeRepoPath}", includeRouteDetails=false)\` 读取功能清单、发起角色与跨端入口（无需重读全仓源码，仅对跨模块事件/状态流转疑点按需核对源码）；`,
+            '2. 提炼出核心端到端主流程（`category: "main_flow"`）、关键业务实体状态流转（`category: "entity_lifecycle"`）或典型角色旅程（`category: "role_journey"`）；',
+            '3. 为每条主线规划清晰的角色/端泳道 `lanes`（`actor`/`frontend`/`backend`/`async`/`external`/`data`），每个业务环节节点 `nodes` **务必通过 `linkedFlowIds` 关联对应的功能卡片 ID**（纯人工等待或外部回调可用 `nodeKind: "manual"`/`"async"`，未入树的功能可直接填 `codeRefs`），标注 `stateChange` 状态跃迁与异常回退分支 `edges`；',
+          ]
+        : [
+            `1. 先调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}", includeRouteDetails=false)\` 与关键入口源码/调用链（\`atlas_inspect_route\`），弄清系统核心角色、业务实体与跨模块联动主线；`,
+            '2. 提炼核心端到端主流程（`main_flow`）、实体生命周期（`entity_lifecycle`）与角色旅程（`role_journey`），规划角色/端泳道 `lanes`，为可锚定代码的环节填写 `codeRefs`（纯人工/外部步骤可标 `nodeKind: "manual"`），写清 `stateChange` 与分支回环 `edges`；',
+          ]),
+      `4. 调用 \`atlas_save_business_journeys(repoPath="${this.activeRepoPath}", journeys=[...])\` 批量落盘（严禁覆盖未提及的已有路线时请先调 \`atlas_list_business_journeys\` 核对），完成后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 展示。`,
+    ].join('\n');
+
+    await this.sendOrCopyPrompt(
+      prompt,
+      '已派发 AI 业务路线串联指令',
+      '复制下方指令发给对话即可生成跨角色业务路线泳道图',
+    );
+  }
+
+  /** 派发 AI 增量同步受变更影响的业务路线 */
+  private async dispatchSyncJourneys(targetJourneys: BusinessJourney[]): Promise<void> {
+    if (!this.activeRepoPath || targetJourneys.length === 0) return;
+    const lines = targetJourneys.map(
+      (j, idx) =>
+        `${idx + 1}. id: "${j.id}"｜「${j.title}」｜原因：${j.staleReason || '关联内容有变更'}`,
+    );
+    const prompt = [
+      `请对项目 \`${this.activeRepoPath}\` 中受变更影响的 ${targetJourneys.length} 条「业务路线」执行局部增量核对：`,
+      ...lines,
+      '',
+      '执行要求：',
+      '1. 先调用 `atlas_list_business_journeys` 读取明细；若 `staleFlowIds` 非空，请同步检查对应功能路线（`atlas_list_business_flows`）并按需更新受影响功能卡与业务环节状态跃迁；',
+      '2. 若流转逻辑或关联关系确有变化，务必携带原 `id` 调用 `atlas_save_business_journey` 原地修订；',
+      '3. 若仅直挂源码调整且业务流转未变，在确认关联功能均为最新后调用 `atlas_ack_business_journeys` 刷新指纹。',
+    ].join('\n');
+
+    await this.sendOrCopyPrompt(
+      prompt,
+      `已派发 ${targetJourneys.length} 条业务路线增量核对任务`,
+      '复制下方增量核对指令发给对话即可同步业务路线',
+    );
+  }
+
+  private async sendOrCopyPrompt(
+    prompt: string,
+    toastMsg: string,
+    fallbackTitle: string,
+  ): Promise<void> {
+    if (this.bridge.canSendMessage()) {
+      const sent = await this.bridge.sendMessage(prompt);
+      if (sent) {
+        this.callbacks.showToast(toastMsg, 'success');
+        return;
+      }
+    }
+    this.callbacks.onOpenExportModal(fallbackTitle, prompt);
+  }
+
+  private bindEvents(): void {
+    this.catButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cat = (btn.dataset.journeyCat || 'all') as CategoryFilter;
+        this.categoryFilter = cat;
+        this.catButtons.forEach((b) =>
+          b.setAttribute('aria-pressed', String(b.dataset.journeyCat === cat)),
+        );
+        this.renderList();
+      });
+    });
+
+    this.searchInput.addEventListener('input', () => this.renderList());
+
+    this.btnHorizontal.addEventListener('click', () => this.setLayout('horizontal'));
+    this.btnVertical.addEventListener('click', () => this.setLayout('vertical'));
+    this.btnZoomIn.addEventListener('click', () => this.canvas.zoomBy(1.2));
+    this.btnZoomOut.addEventListener('click', () => this.canvas.zoomBy(0.82));
+    this.btnFit.addEventListener('click', () => this.canvas.fitView());
+
+    this.btnAiDiscover.addEventListener('click', () => void this.triggerAiDiscoverJourneys());
+    this.btnEmptyAi.addEventListener('click', () => void this.triggerAiDiscoverJourneys());
+
+    this.btnSyncStale.addEventListener('click', () => {
+      const staleList = this.journeys.filter((j) => j.stale);
+      void this.dispatchSyncJourneys(staleList);
+    });
+
+    this.btnExport.addEventListener('click', () => {
+      const journey = this.activeJourney();
+      if (!journey) {
+        this.callbacks.showToast('请先选择一条业务路线', 'error');
+        return;
+      }
+      void this.exportJourney(journey.id);
+    });
+
+    this.btnNew.addEventListener('click', () => this.openJourneyMetaModal());
+    this.btnEmptyNew.addEventListener('click', () => this.openJourneyMetaModal());
+
+    this.btnMetaCancel.addEventListener('click', () => this.modalMeta.close());
+    this.metaForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!this.activeRepoPath) return;
+      const existing = this.editingJourneyMetaId
+        ? this.journeys.find((j) => j.id === this.editingJourneyMetaId)
+        : undefined;
+      const checkedRadio = this.metaCategoryRadios.find((r) => r.checked);
+      const category = (checkedRadio?.value || 'main_flow') as BusinessJourneyCategory;
+      const lanes = parseLanesText(this.metaLanes.value, existing?.lanes);
+      const laneIds = new Set(lanes.map((l) => l.id));
+
+      const nextNodes: BusinessJourneyNode[] = existing
+        ? existing.nodes.map((n) => ({
+            ...n,
+            laneId: laneIds.has(n.laneId) ? n.laneId : lanes[0].id,
+          }))
+        : [
+            {
+              id: 'node-1',
+              laneId: lanes[0].id,
+              title: '发起业务',
+              summary: '请补充起始环节说明并关联功能卡片',
+              nodeKind: 'start',
+            },
+            ...(lanes.length > 1
+              ? [
+                  {
+                    id: 'node-2',
+                    laneId: lanes[Math.min(2, lanes.length - 1)].id,
+                    title: '核心处理与流转',
+                    summary: '请补充后端处理规则与状态变化',
+                    nodeKind: 'action' as const,
+                  },
+                ]
+              : []),
+          ];
+
+      const nextEdges: BusinessJourneyEdge[] = existing
+        ? existing.edges
+        : nextNodes.length > 1
+          ? [{ from: nextNodes[0].id, to: nextNodes[1].id, kind: 'normal' }]
+          : [];
+
+      try {
+        const res = await this.bridge.callTool<{ journey: BusinessJourney }>(
+          'app_save_business_journey',
+          {
+            ...(existing ? { id: existing.id } : {}),
+            repoPath: this.activeRepoPath,
+            title: this.metaTitle.value.trim(),
+            description: this.metaDesc.value.trim() || '端到端跨角色业务路线',
+            category,
+            ...(this.metaEntity.value.trim() ? { entityName: this.metaEntity.value.trim() } : {}),
+            ...(this.metaTrigger.value.trim() ? { trigger: this.metaTrigger.value.trim() } : {}),
+            ...(this.metaOutcome.value.trim() ? { outcome: this.metaOutcome.value.trim() } : {}),
+            lanes,
+            nodes: nextNodes,
+            edges: nextEdges,
+          },
+        );
+        this.journeys = existing
+          ? this.journeys.map((j) => (j.id === res.journey.id ? res.journey : j))
+          : [res.journey, ...this.journeys];
+        this.activeJourneyId = res.journey.id;
+        this.selectedNodeId = null;
+        this.isEditingNode = false;
+        this.modalMeta.close();
+        this.callbacks.onJourneysUpdated(this.journeys);
+        this.renderList();
+        this.renderActiveJourney({ preserveViewport: false });
+        this.callbacks.showToast(
+          existing ? '业务路线设置已更新' : '已创建跨角色业务路线',
+          'success',
+        );
+      } catch (err) {
+        this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+    });
+
+    this.editFlowFilter.addEventListener('input', () => this.renderFlowPickerList());
+
+    this.btnAddEdge.addEventListener('click', () => {
+      const journey = this.activeJourney();
+      if (!journey || !this.selectedNodeId) return;
+      if (journey.nodes.length < 2) {
+        this.callbacks.showToast('当前路线只有一个环节，先添加新环节后再连线', 'info');
+        return;
+      }
+      this.appendEdgeEditorRow(journey, this.selectedNodeId);
+    });
+
+    this.btnCancelNodeEdit.addEventListener('click', () => {
+      this.isEditingNode = false;
+      this.renderInspector();
+    });
+
+    this.nodeForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const journey = this.activeJourney();
+      if (!journey || !this.selectedNodeId) return;
+      const targetId = this.selectedNodeId;
+
+      const rules = this.editRules.value
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const linkedFlowIds = Array.from(this.draftLinkedFlowIds);
+      const codeRefs = parseCodeRefsText(this.editCodeRefs.value);
+
+      const nextNodes = journey.nodes.map((n) =>
+        n.id === targetId
+          ? {
+              ...n,
+              title: this.editTitle.value.trim() || n.title,
+              laneId: this.editLane.value || n.laneId,
+              nodeKind: (this.editKind.value || 'action') as BusinessJourneyNodeKind,
+              stateChange: this.editState.value.trim() || undefined,
+              summary: this.editSummary.value.trim() || n.summary,
+              rules: rules.length > 0 ? rules : undefined,
+              linkedFlowIds: linkedFlowIds.length > 0 ? linkedFlowIds : undefined,
+              codeRefs: codeRefs.length > 0 ? codeRefs : undefined,
+            }
+          : n,
+      );
+
+      const editedOutgoing: BusinessJourneyEdge[] = [];
+      this.editEdgesList.querySelectorAll('.journey-edge-edit-row').forEach((row) => {
+        const to = (row.querySelector('.journey-edge-target') as HTMLSelectElement | null)?.value;
+        const label = (
+          row.querySelector('.journey-edge-label') as HTMLInputElement | null
+        )?.value.trim();
+        const kind = ((row.querySelector('.journey-edge-kind') as HTMLSelectElement | null)?.value ||
+          'normal') as BusinessJourneyEdge['kind'];
+        if (to) {
+          editedOutgoing.push({
+            from: targetId,
+            to,
+            ...(label ? { label } : {}),
+            kind,
+          });
+        }
+      });
+
+      const preservedOtherEdges = journey.edges.filter((e) => e.from !== targetId);
+      const nextEdges = [...preservedOtherEdges, ...editedOutgoing];
+
+      try {
+        await this.persistJourney(journey, { nodes: nextNodes, edges: nextEdges });
+        this.isEditingNode = false;
+        this.renderList();
+        this.renderActiveJourney({ preserveViewport: true });
+        this.callbacks.showToast('业务环节已保存', 'success');
+      } catch (err) {
+        this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+    });
+  }
+}

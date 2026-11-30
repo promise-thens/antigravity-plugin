@@ -22,9 +22,12 @@ import { EngineService } from './engine-service.js';
 import {
   FlowStore,
   filterFlowsByQuery,
+  filterJourneysByQuery,
   isOutlineFlow,
   summarizeFlowStats,
+  summarizeJourneyStats,
   toCompactFlow,
+  toCompactJourney,
 } from './flow-store.js';
 import {
   copyEntryPath,
@@ -317,7 +320,7 @@ async function resolveGroupMembersIfNeeded(
 const OpenSchema = z.object({
   rootPath: z.string().optional(),
   filePath: z.string().optional(),
-  tab: z.enum(['editor', 'code', 'business']).optional(),
+  tab: z.enum(['editor', 'code', 'feature', 'business']).optional(),
   mode: z.enum(['files', 'processes', 'routes', 'symbols']).optional(),
   target: z.string().optional(),
 });
@@ -580,6 +583,71 @@ const FlowIdSchema = z.object({
   repoPath: z.string().min(1),
   flowId: z.string().min(1),
 });
+// 跨角色泳道图「业务路线」入参校验定义
+const BusinessJourneyLaneSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  kind: z.enum(['actor', 'frontend', 'backend', 'async', 'external', 'data']).optional(),
+  description: z.string().optional(),
+});
+const BusinessJourneyNodeSchema = z.object({
+  id: z.string().min(1),
+  laneId: z.string().min(1),
+  title: z.string().min(1),
+  summary: z.string().min(1),
+  nodeKind: z.enum(['start', 'action', 'decision', 'manual', 'async', 'end', 'error']).optional(),
+  stage: z.string().optional(),
+  stateChange: z.string().optional(),
+  rules: z.array(z.string()).optional(),
+  linkedFlowIds: z.array(z.string()).optional(),
+  codeRefs: z.array(BusinessCodeRefSchema).optional(),
+  confidence: z.enum(['verified', 'inferred', 'unconfirmed']).optional(),
+  evidenceNote: z.string().optional(),
+});
+const BusinessJourneyEdgeSchema = z.object({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  label: z.string().optional(),
+  kind: z.enum(['normal', 'branch', 'error', 'async']).optional(),
+});
+const SaveBusinessJourneyBaseSchema = z.object({
+  id: z.string().optional(),
+  repoPath: z.string().optional(),
+  title: z.string().min(1),
+  description: z.string().min(1),
+  category: z.enum(['main_flow', 'entity_lifecycle', 'role_journey']).default('main_flow'),
+  entityName: z.string().optional(),
+  trigger: z.string().optional(),
+  outcome: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  lanes: z.array(BusinessJourneyLaneSchema).min(1),
+  nodes: z.array(BusinessJourneyNodeSchema).min(1),
+  edges: z.array(BusinessJourneyEdgeSchema).optional(),
+});
+const SaveBusinessJourneyBatchItemSchema = SaveBusinessJourneyBaseSchema.omit({
+  repoPath: true,
+});
+const SaveBusinessJourneysBatchSchema = z.object({
+  repoPath: z.string().optional(),
+  journeys: z.array(SaveBusinessJourneyBatchItemSchema).min(1).max(20),
+});
+const ListBusinessJourneysSchema = z.object({
+  repoPath: z.string().optional(),
+  category: z.enum(['main_flow', 'entity_lifecycle', 'role_journey']).optional(),
+  query: z.string().optional(),
+  compact: z.boolean().optional().default(false),
+});
+const AckBusinessJourneysSchema = z.object({
+  repoPath: z.string().optional(),
+  journeyIds: z.array(z.string().min(1)).min(1),
+});
+const AppSaveBusinessJourneySchema = SaveBusinessJourneyBaseSchema.extend({
+  repoPath: z.string().min(1),
+});
+const JourneyIdSchema = z.object({
+  repoPath: z.string().min(1),
+  journeyId: z.string().min(1),
+});
 const InspectRouteSchema = z.object({
   repoPath: z.string().optional(),
   sourceKind: z.enum(['process', 'route', 'symbol']),
@@ -735,13 +803,112 @@ const BUSINESS_FLOW_ITEM_PROPERTIES = {
   },
 };
 
-/** 工具定义清单：仅开放入口与业务路线协同工具给模型，其余高频内部操作设为 visibility: ["app"] */
+/** 跨角色泳道图「业务路线」单条与批量保存工具共用的核心字段 JSON Schema */
+const BUSINESS_JOURNEY_ITEM_PROPERTIES = {
+  id: {
+    type: 'string',
+    description: '可选：更新已有业务路线时传入原 id（自动保留创建时间并重算直挂源码指纹）',
+  },
+  title: { type: 'string', description: '业务路线标题，如「订单下单、审核与履约闭环」' },
+  description: { type: 'string', description: '一句话说明这条业务主线解决的端到端目标' },
+  category: {
+    type: 'string',
+    enum: ['main_flow', 'entity_lifecycle', 'role_journey'],
+    description: '视角分类：main_flow=端到端主流程，entity_lifecycle=实体生命周期，role_journey=角色旅程',
+  },
+  entityName: { type: 'string', description: '可选：围绕的核心业务实体，如「订单」「审批单」' },
+  trigger: { type: 'string', description: '可选：业务起点触发条件' },
+  outcome: { type: 'string', description: '可选：预期终态结果' },
+  tags: { type: 'array', items: { type: 'string' }, description: '可选业务标签' },
+  lanes: {
+    type: 'array',
+    minItems: 1,
+    description: '角色/系统泳道定义（按从上到下或从左到右顺序排列）',
+    items: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        label: { type: 'string', description: '泳道名称，如「用户」「前端页面」「订单服务」「定时任务」' },
+        kind: {
+          type: 'string',
+          enum: ['actor', 'frontend', 'backend', 'async', 'external', 'data'],
+          description: '泳道角色类型',
+        },
+        description: { type: 'string', description: '可选泳道职责说明' },
+      },
+      required: ['id', 'label'],
+    },
+  },
+  nodes: {
+    type: 'array',
+    minItems: 1,
+    description: '泳道上的业务环节节点（支持关联功能卡片、直挂代码锚点或纯人工/外部节点）',
+    items: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        laneId: { type: 'string', description: '所属泳道 ID' },
+        title: { type: 'string', description: '环节名称' },
+        summary: { type: 'string', description: '环节业务说明' },
+        nodeKind: {
+          type: 'string',
+          enum: ['start', 'action', 'decision', 'manual', 'async', 'end', 'error'],
+        },
+        stage: { type: 'string', description: '可选阶段名' },
+        stateChange: { type: 'string', description: '可选状态跃迁，如「待付款 → 已支付」' },
+        rules: { type: 'array', items: { type: 'string' }, description: '关键流转规则或异常条件' },
+        linkedFlowIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '关联的功能路线 ID 列表（强联动标脏并支持双向跳转）',
+        },
+        codeRefs: {
+          type: 'array',
+          description: '可选：未关联功能路线时直接挂载的源码锚点',
+          items: {
+            type: 'object',
+            properties: {
+              symbolUid: { type: 'string' },
+              symbolName: { type: 'string' },
+              filePath: { type: 'string' },
+              line: { type: 'number' },
+              role: { type: 'string' },
+            },
+            required: ['symbolName', 'filePath'],
+          },
+        },
+        confidence: {
+          type: 'string',
+          enum: ['verified', 'inferred', 'unconfirmed'],
+        },
+        evidenceNote: { type: 'string' },
+      },
+      required: ['id', 'laneId', 'title', 'summary'],
+    },
+  },
+  edges: {
+    type: 'array',
+    description: '环节间有向流转边（支持分支、异常回退、异步触发）',
+    items: {
+      type: 'object',
+      properties: {
+        from: { type: 'string' },
+        to: { type: 'string' },
+        label: { type: 'string' },
+        kind: { type: 'string', enum: ['normal', 'branch', 'error', 'async'] },
+      },
+      required: ['from', 'to'],
+    },
+  },
+};
+
+/** 工具定义清单：仅开放入口与功能/业务路线协同工具给模型，其余高频内部操作设为 visibility: ["app"] */
 const TOOLS = [
   {
     name: 'open_dev_atlas',
     title: 'Dev Atlas',
     description:
-      '打开 Dev Atlas 一体化研发工作台（目录树文件编辑、Markdown 预览、代码调用路线图谱与业务路线视图）；可指定项目根目录、文件或直接定位到某条调用路线。',
+      '打开 Dev Atlas 一体化研发工作台（目录树文件编辑、Markdown 预览、代码调用路线图谱、功能路线思维导图与业务路线跨角色泳道图）；可指定项目根目录、文件或直接定位到某条调用路线。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -749,8 +916,8 @@ const TOOLS = [
         filePath: { type: 'string', description: '可选：在文件编辑视图中立即打开的文件路径' },
         tab: {
           type: 'string',
-          enum: ['editor', 'code', 'business'],
-          description: '可选：初始视图页签（editor=文件编辑, code=代码路线, business=业务路线）',
+          enum: ['editor', 'code', 'feature', 'business'],
+          description: '可选：初始视图页签（editor=文件编辑, code=代码路线, feature=功能路线, business=业务路线）',
         },
         mode: {
           type: 'string',
@@ -840,7 +1007,7 @@ const TOOLS = [
     name: 'atlas_save_project_overview',
     title: '保存项目业务概览',
     description:
-      '保存项目一句话定位、解决的核心问题、主要角色以及前后端子模块职责说明，展示在 Dev Atlas「业务路线」顶部供新成员快速了解项目。',
+      '保存项目一句话定位、解决的核心问题、主要角色以及前后端子模块职责说明，展示在 Dev Atlas「功能路线」顶部供新成员快速了解项目。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -870,9 +1037,9 @@ const TOOLS = [
   },
   {
     name: 'atlas_save_business_flow',
-    title: '保存业务路线到 Dev Atlas',
+    title: '保存功能路线到 Dev Atlas',
     description:
-      '将深挖完成的业务动作（归属业务域路径、发起人、触发方式、前后端步骤、证据可信度与源码锚点）持久化保存，供 Dev Atlas「业务路线」展示与双向反查。将「待深挖骨架（outline）」升级为「已深挖（detailed）」或局部增量同步时，务必传入原有 id。',
+      '将深挖完成的原子功能动作（归属业务域路径、发起人、触发方式、前后端步骤、证据可信度与源码锚点）持久化保存，供 Dev Atlas「功能路线」思维导图展示与双向反查。将「待深挖骨架（outline）」升级为「已深挖（detailed）」或局部增量同步时，务必传入原有 id。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -885,9 +1052,9 @@ const TOOLS = [
   },
   {
     name: 'atlas_save_business_flows',
-    title: '批量保存已深挖的业务路线',
+    title: '批量保存已深挖的功能路线',
     description:
-      '面向模块级深挖与并发子代理，在跨进程文件锁保护下一次性批量保存多条带完整源码步骤的业务路线并原地升级骨架，仅返回极简进度回执（不回显整份 steps JSON），避免刷爆上下文。',
+      '面向「功能路线」模块级深挖与并发子代理，在跨进程文件锁保护下一次性批量保存多条带完整源码步骤的功能卡片并原地升级骨架，仅返回极简进度回执（不回显整份 steps JSON），避免刷爆上下文。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -896,7 +1063,7 @@ const TOOLS = [
           type: 'array',
           minItems: 1,
           maxItems: 40,
-          description: '待批量保存的完整业务路线清单（每批最多 40 条）',
+          description: '待批量保存的完整功能路线清单（每批最多 40 条）',
           items: {
             type: 'object',
             properties: BUSINESS_FLOW_ITEM_PROPERTIES,
@@ -913,7 +1080,7 @@ const TOOLS = [
     name: 'atlas_get_module_workpack',
     title: '获取单模块待深挖工作包',
     description:
-      '为干净上下文子代理或无状态串行续挖提供单个业务模块的极简任务包（含待深挖骨架 ID、按共享频次聚类排序的核心文件列表 clusteredFiles、同域已深挖标题与全仓剩余模块队列 pendingDomains）；省略 domain 时自动领取待挖最多的下一个模块。',
+      '为干净上下文子代理或无状态串行续挖提供单个功能模块的极简任务包（含待深挖骨架 ID、按共享频次聚类排序的核心文件列表 clusteredFiles、同域已深挖标题与全仓剩余模块队列 pendingDomains）；省略 domain 时自动领取待挖最多的下一个模块。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -938,9 +1105,9 @@ const TOOLS = [
   },
   {
     name: 'atlas_save_business_outlines',
-    title: '批量登记业务目录骨架',
+    title: '批量登记功能目录骨架',
     description:
-      '全仓业务梳理阶段 1 专用：一次性批量把全部业务模块的功能清单登记为「待深挖骨架（detailLevel: "outline"）」，确保大系统 100% 挂上导图不遗漏。内置幂等去重并严格跳过已深挖（detailed）路线，绝不覆盖已有详细步骤。',
+      '全仓「功能路线」梳理阶段 1 专用：一次性批量把全部业务模块的功能清单登记为「待深挖骨架（detailLevel: "outline"）」，确保大系统 100% 挂上导图不遗漏。内置幂等去重并严格跳过已深挖（detailed）路线，绝不覆盖已有详细步骤。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -954,8 +1121,8 @@ const TOOLS = [
             type: 'object',
             properties: {
               id: { type: 'string', description: '可选：更新已有骨架时传入原 id' },
-              title: { type: 'string', description: '业务动作标题，如「新增设备台账」' },
-              description: { type: 'string', description: '一句话业务用途说明' },
+              title: { type: 'string', description: '功能动作标题，如「新增设备台账」' },
+              description: { type: 'string', description: '一句话功能用途说明' },
               domainPath: {
                 type: 'array',
                 minItems: 1,
@@ -1002,16 +1169,16 @@ const TOOLS = [
   },
   {
     name: 'atlas_list_business_flows',
-    title: '列出已保存的业务路线',
+    title: '列出已保存的功能路线',
     description:
-      '读取指定项目在 Dev Atlas 中已沉淀的项目概览、全仓统计与业务路线（含取数表字段、计算公式、页面联动口径、源码锚点以及文件级精准标脏信息 stale/changedFiles/changedStepIds）。支持按 query、domain 或 detailLevel（outline/detailed）过滤，并支持 compact=true 仅返回轻量摘要以节省上下文。',
+      '读取指定项目在 Dev Atlas「功能路线」中已沉淀的项目概览、全仓统计与功能卡片（含取数表字段、计算公式、页面联动口径、源码锚点以及文件级精准标脏信息 stale/changedFiles/changedStepIds）。支持按 query、domain 或 detailLevel（outline/detailed）过滤，并支持 compact=true 仅返回轻量摘要以节省上下文。',
     inputSchema: {
       type: 'object',
       properties: {
         repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
         query: {
           type: 'string',
-          description: '可选：按业务名称、模块、表名、字段名或公式关键词过滤已保存的业务路线',
+          description: '可选：按功能名称、模块、表名、字段名或公式关键词过滤已保存的功能路线',
         },
         domain: {
           type: 'string',
@@ -1020,11 +1187,11 @@ const TOOLS = [
         detailLevel: {
           type: 'string',
           enum: ['outline', 'detailed'],
-          description: '可选：仅列出待深挖骨架（outline）或已深挖路线（detailed）',
+          description: '可选：仅列出待深挖骨架（outline）或已深挖功能（detailed）',
         },
         compact: {
           type: 'boolean',
-          description: '可选：设为 true 时仅返回轻量摘要（省略 steps/edges/fileHashes），用于全仓盘点、进度核验与查找 stale 路线，大幅节省上下文',
+          description: '可选：设为 true 时仅返回轻量摘要（省略 steps/edges/fileHashes），用于全仓盘点、进度核验、串联业务路线及查找 stale 路线，大幅节省上下文',
         },
       },
       additionalProperties: false,
@@ -1032,9 +1199,9 @@ const TOOLS = [
   },
   {
     name: 'atlas_ack_business_flows',
-    title: '确认业务路线无变更并刷新指纹',
+    title: '确认功能路线无变更并刷新指纹',
     description:
-      '核对确认业务口径未变化（如仅修改注释、日志、纯样式或无关重构）后，按 flowIds 批量重算并刷新锚定源码文件的 SHA-256 指纹（fileHashes），直接清除「源码已变更」黄标；绝对不修改任何业务步骤、公式、取数口径或说明内容。若锚定文件缺失会如实标记 stillStale: true，提示改用 atlas_save_business_flow 更新代码锚点。',
+      '核对确认功能口径未变化（如仅修改注释、日志、纯样式或无关重构）后，按 flowIds 批量重算并刷新锚定源码文件的 SHA-256 指纹（fileHashes），直接清除「源码已变更」黄标；绝对不修改任何功能步骤、公式、取数口径或说明内容。若锚定文件缺失会如实标记 stillStale: true，提示改用 atlas_save_business_flow 更新代码锚点。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1043,10 +1210,99 @@ const TOOLS = [
           type: 'array',
           minItems: 1,
           items: { type: 'string' },
-          description: '需要刷新指纹并清除变更标记的业务路线 id 列表',
+          description: '需要刷新指纹并清除变更标记的功能路线 id 列表',
         },
       },
       required: ['flowIds'],
+      additionalProperties: false,
+    },
+  },
+  // -------------------- 跨角色泳道图「业务路线」模型可见工具 --------------------
+  {
+    name: 'atlas_list_business_journeys',
+    title: '列出已保存的业务路线（跨角色泳道图）',
+    description:
+      '读取指定项目在 Dev Atlas「业务路线」中沉淀的跨角色泳道图主线（兼容端到端主流程 main_flow / 实体生命周期 entity_lifecycle / 角色旅程 role_journey），含关联功能联动标脏状态与直挂源码指纹检测；支持 compact=true 仅返回轻量摘要。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
+        category: {
+          type: 'string',
+          enum: ['main_flow', 'entity_lifecycle', 'role_journey'],
+          description: '可选：按视角分类过滤',
+        },
+        query: {
+          type: 'string',
+          description: '可选：按标题、实体名、泳道、环节或规则关键词过滤',
+        },
+        compact: {
+          type: 'boolean',
+          description: '可选：设为 true 时仅返回轻量摘要（省略 nodes/edges/fileHashes）',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'atlas_save_business_journey',
+    title: '保存单条业务路线（跨角色泳道图）',
+    description:
+      '将端到端跨角色泳道图业务路线保存到 Dev Atlas「业务路线」视图；节点支持通过 linkedFlowIds 挂载功能路线卡片、通过 codeRefs 直挂源码或作为纯人工/外部节点。更新已有路线时传入原 id。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：所属项目根目录，省略则自动识别当前项目' },
+        ...BUSINESS_JOURNEY_ITEM_PROPERTIES,
+      },
+      required: ['title', 'description', 'lanes', 'nodes'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'atlas_save_business_journeys',
+    title: '批量保存业务路线（跨角色泳道图）',
+    description:
+      '在跨进程文件锁保护下一次性批量保存多条跨角色泳道图业务路线（最多 20 条），并返回极简进度回执与统计，适合全仓梳理业务主线与实体生命周期。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：所属项目根目录，省略则自动识别当前项目' },
+        journeys: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          description: '待保存的跨角色业务路线清单（每批最多 20 条）',
+          items: {
+            type: 'object',
+            properties: BUSINESS_JOURNEY_ITEM_PROPERTIES,
+            required: ['title', 'description', 'lanes', 'nodes'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['journeys'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'atlas_ack_business_journeys',
+    title: '确认业务路线直挂源码无变更并刷新指纹',
+    description:
+      '核对确认业务路线节点直挂的 codeRefs 源码未影响流转逻辑后，批量刷新其 SHA-256 指纹；若节点关联的功能路线卡片本身仍处于 stale 状态，会在 stillStaleFlowIds 中如实保留并提示同步对应功能路线。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: '可选：项目根目录，省略则自动识别当前项目' },
+        journeyIds: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string' },
+          description: '需要刷新直挂源码指纹的业务路线 id 列表',
+        },
+      },
+      required: ['journeyIds'],
       additionalProperties: false,
     },
   },
@@ -1521,12 +1777,79 @@ const TOOLS = [
   },
   {
     name: 'app_export_business_flow_md',
-    title: '导出业务路线文档',
-    description: '将业务路线生成为 Markdown + Mermaid 文本（仅 UI 内部调用）',
+    title: '导出功能路线文档',
+    description: '将功能路线生成为 Markdown + Mermaid 文本（仅 UI 内部调用）',
     inputSchema: {
       type: 'object',
       properties: { repoPath: { type: 'string' }, flowId: { type: 'string' } },
       required: ['repoPath', 'flowId'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  // ---------- 跨角色泳道图「业务路线」UI 内部工具 ----------
+  {
+    name: 'app_list_business_journeys',
+    title: '读取业务路线清单',
+    description: '列出当前项目所有跨角色泳道图业务路线及联动标脏状态（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { repoPath: { type: 'string' } },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_save_business_journey',
+    title: '保存业务路线',
+    description: '在界面内创建或更新跨角色泳道图业务路线（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string' },
+        ...BUSINESS_JOURNEY_ITEM_PROPERTIES,
+      },
+      required: ['repoPath', 'title', 'description', 'lanes', 'nodes'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_delete_business_journey',
+    title: '删除业务路线',
+    description: '删除指定跨角色业务路线（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { repoPath: { type: 'string' }, journeyId: { type: 'string' } },
+      required: ['repoPath', 'journeyId'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_export_business_journey_md',
+    title: '导出业务路线文档',
+    description: '将单条跨角色业务路线生成为 Markdown + Mermaid 泳道图文档（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: { repoPath: { type: 'string' }, journeyId: { type: 'string' } },
+      required: ['repoPath', 'journeyId'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_ack_business_journeys',
+    title: '刷新业务路线直挂源码指纹',
+    description: '在界面内刷新业务路线节点直挂源码的 SHA-256 指纹（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string' },
+        journeyIds: { type: 'array', minItems: 1, items: { type: 'string' } },
+      },
+      required: ['repoPath', 'journeyIds'],
       additionalProperties: false,
     },
     _meta: APP_ONLY_META,
@@ -1707,7 +2030,7 @@ async function main() {
   const engine = new EngineService(flowStore, store);
 
   const server = new Server(
-    { name: 'dev-atlas', version: '1.5.4' },
+    { name: 'dev-atlas', version: '1.5.5' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -2433,9 +2756,10 @@ async function main() {
           const args = RepoPathRequiredSchema.parse(rawArgs);
           const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
           const currentCommit = await engine.getIndexedCommit(canonical);
-          const [overview, flows, grp] = await Promise.all([
+          const [overview, flows, journeys, grp] = await Promise.all([
             flowStore.getOverview(canonical),
             flowStore.listFlows(canonical, currentCommit),
+            flowStore.listJourneys(canonical, currentCommit),
             isGroupRef(canonical) ? store.getGroup(canonical) : Promise.resolve(null),
           ]);
           const displayName = grp?.name || path.basename(canonical) || canonical;
@@ -2444,6 +2768,7 @@ async function main() {
             overview,
             flows,
             displayName,
+            journeys,
           );
           return appJsonResult({ markdown, repoName: displayName });
         }
@@ -2470,9 +2795,163 @@ async function main() {
           const args = FlowIdSchema.parse(rawArgs);
           const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
           const flow = await flowStore.getFlow(canonical, args.flowId);
-          if (!flow) throw new Error(`未找到业务路线：${args.flowId}`);
+          if (!flow) throw new Error(`未找到功能路线：${args.flowId}`);
           const markdown = flowStore.exportMarkdown(flow);
           return appJsonResult({ markdown, title: flow.title });
+        }
+
+        // -------------------- 跨角色泳道图「业务路线」工具处理 --------------------
+        case 'atlas_list_business_journeys': {
+          const args = ListBusinessJourneysSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
+          const currentCommit = await engine.getIndexedCommit(canonical);
+          const allJourneys = await flowStore.listJourneys(canonical, currentCommit);
+          const stats = summarizeJourneyStats(allJourneys);
+          const matched = filterJourneysByQuery(allJourneys, args.query, {
+            category: args.category,
+          });
+          const journeys = args.compact ? matched.map(toCompactJourney) : matched;
+          return appJsonResult(
+            { repoPath: canonical, journeys, stats },
+            JSON.stringify({ repoPath: canonical, journeys, stats }, null, 2),
+          );
+        }
+
+        case 'app_list_business_journeys': {
+          const args = RepoPathRequiredSchema.parse(rawArgs);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
+          const currentCommit = await engine.getIndexedCommit(canonical);
+          const journeys = await flowStore.listJourneys(canonical, currentCommit);
+          return appJsonResult({
+            repoPath: canonical,
+            journeys,
+            stats: summarizeJourneyStats(journeys),
+          });
+        }
+
+        case 'atlas_save_business_journey': {
+          const args = SaveBusinessJourneyBaseSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
+          const anchoredCommit = await engine.getIndexedCommit(canonical);
+          const saved = await flowStore.saveJourney({
+            ...args,
+            repoPath: canonical,
+            anchoredCommit,
+          });
+          const enriched = await flowStore.getJourney(canonical, saved.id, anchoredCommit);
+          return appJsonResult(
+            { journey: enriched ?? saved },
+            `已保存业务路线「${saved.title}」（${saved.lanes.length} 条泳道，${saved.nodes.length} 个环节，id: ${saved.id}）。`,
+          );
+        }
+
+        case 'app_save_business_journey': {
+          const args = AppSaveBusinessJourneySchema.parse(rawArgs);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
+          const anchoredCommit = await engine.getIndexedCommit(canonical);
+          const saved = await flowStore.saveJourney({
+            ...args,
+            repoPath: canonical,
+            anchoredCommit,
+          });
+          const enriched = await flowStore.getJourney(canonical, saved.id, anchoredCommit);
+          return appJsonResult({ journey: enriched ?? saved });
+        }
+
+        case 'atlas_save_business_journeys': {
+          const args = SaveBusinessJourneysBatchSchema.parse(rawArgs);
+          const { rootPath } = await resolveOpenTarget(
+            server,
+            store,
+            args.repoPath,
+            undefined,
+            convId,
+          );
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
+          const anchoredCommit = await engine.getIndexedCommit(canonical);
+          const result = await flowStore.saveJourneysBatch(
+            canonical,
+            args.journeys,
+            anchoredCommit,
+          );
+          const summary = `已批量保存 ${result.saved.length} 条跨角色业务路线（当前总计 ${result.stats.total} 条：主流程 ${result.stats.mainFlow}、实体生命周期 ${result.stats.entityLifecycle}、角色旅程 ${result.stats.roleJourney}）。`;
+          return appJsonResult(result as unknown as Record<string, unknown>, summary);
+        }
+
+        case 'atlas_ack_business_journeys':
+        case 'app_ack_business_journeys': {
+          const args =
+            name === 'app_ack_business_journeys'
+              ? AckBusinessJourneysSchema.extend({ repoPath: z.string().min(1) }).parse(rawArgs)
+              : AckBusinessJourneysSchema.parse(rawArgs);
+          const targetRoot =
+            args.repoPath?.trim() ||
+            (await resolveOpenTarget(server, store, undefined, undefined, convId)).rootPath;
+          const canonical = await resolveRepoOrGroupRef(store, engine, targetRoot);
+          const currentCommit = await engine.getIndexedCommit(canonical);
+          const result = await flowStore.acknowledgeJourneys(
+            canonical,
+            args.journeyIds,
+            currentCommit,
+          );
+          const cleanItems = result.acknowledged.filter((item) => !item.stillStale);
+          const stillStaleItems = result.acknowledged.filter((item) => item.stillStale);
+          const parts: string[] = [];
+          if (cleanItems.length > 0) {
+            parts.push(
+              `已刷新 ${cleanItems.length} 条业务路线指纹并清除变更标记：${cleanItems
+                .map((i) => `「${i.title}」`)
+                .join('、')}`,
+            );
+          }
+          if (stillStaleItems.length > 0) {
+            parts.push(
+              `以下 ${stillStaleItems.length} 条业务路线仍存在缺失直挂文件或关联功能卡片尚未同步：${stillStaleItems
+                .map((i) => `「${i.title}」`)
+                .join('、')}`,
+            );
+          }
+          if (result.notFoundIds.length > 0) {
+            parts.push(`未找到业务路线 ID：${result.notFoundIds.join(', ')}`);
+          }
+          return appJsonResult(
+            result as unknown as Record<string, unknown>,
+            parts.join('；') || '未匹配到需要刷新的业务路线。',
+          );
+        }
+
+        case 'app_delete_business_journey': {
+          const args = JourneyIdSchema.parse(rawArgs);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
+          const deleted = await flowStore.deleteJourney(canonical, args.journeyId);
+          return appJsonResult({ deleted });
+        }
+
+        case 'app_export_business_journey_md': {
+          const args = JourneyIdSchema.parse(rawArgs);
+          const canonical = await resolveRepoOrGroupRef(store, engine, args.repoPath);
+          const currentCommit = await engine.getIndexedCommit(canonical);
+          const [journey, flows] = await Promise.all([
+            flowStore.getJourney(canonical, args.journeyId, currentCommit),
+            flowStore.listFlows(canonical, currentCommit),
+          ]);
+          if (!journey) throw new Error(`未找到业务路线：${args.journeyId}`);
+          const markdown = flowStore.exportJourneyMarkdown(journey, flows);
+          return appJsonResult({ markdown, title: journey.title });
         }
 
         default:

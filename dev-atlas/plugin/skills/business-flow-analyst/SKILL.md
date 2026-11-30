@@ -1,12 +1,16 @@
 ---
 name: business-flow-analyst
 description: >-
-  当用户在 Dev Atlas 中点击「AI 梳理项目业务」「断点续挖」「继续深挖」或右键模块「AI 补全/深挖本模块」，或在对话中要求分析项目全貌、反推前后端业务逻辑树与源码调用链路并保存到 Dev Atlas 时使用。
+  当用户在 Dev Atlas 中点击「AI 梳理功能」「断点续挖」「继续深挖」「AI 串联业务路线」或右键模块「AI 补全/深挖本模块」，或在对话中要求梳理全仓功能目录树、反推前后端调用链路或串联跨角色端到端业务泳道图并保存到 Dev Atlas 时使用。
 ---
 
-# Dev Atlas 全栈业务逻辑树反推指南
+# Dev Atlas 功能路线与业务路线分析指南
 
-**铁律一（反臆测）**：严禁凭函数名或行业常识脑补业务逻辑。必须先通过代码知识图谱与真实源码拿到代码证据，再提炼成“前端看得懂后端取数与计算、后端看得懂前端字段运算与页面联动、后续 AI 也可直接复用”的业务逻辑树与调用链路。
+Dev Atlas 将业务理解拆分为两个互补层级（存储互通、变更自动联动）：
+- **功能路线（`tab="feature"`，对应 `atlas_*_business_flow*` 工具）**：面向「系统有什么功能」，以树形思维导图 100% 盘点所有页面、接口与后台任务，按单个功能深挖前后端取数表字段、计算公式与交互联动；
+- **业务路线（`tab="business"`，对应 `atlas_*_business_journey*` 工具）**：面向「一件事从头到尾怎么跑通」，以**跨角色泳道图（Swimlane）**串联端到端主流程（`main_flow`）、核心实体生命周期（`entity_lifecycle`）与角色旅程（`role_journey`），并直接挂载功能路线卡片 ID（`linkedFlowIds`）实现双向跳转与联动标脏。
+
+**铁律一（反臆测）**：严禁凭函数名或行业常识脑补业务逻辑。必须先通过代码知识图谱与真实源码拿到代码证据，再提炼成“前端看得懂后端取数与计算、后端看得懂前端字段运算与页面联动、后续 AI 也可直接复用”的功能与业务路线。
 
 **铁律二（反偷工减料 / 100% 全量闭环）**：严禁以“核心功能”“代表性流程”为借口在大系统中只梳理 8~12 条草草交差，也**禁止半途留一堆未深挖骨架让用户手工点「继续深挖」**！
 1. **禁止一边全仓读源码一边写明细导致上下文爆掉，也禁止靠“摘要源码”省 token**（摘要会丢失 `if` 边界、计算公式与字段契约差异）。正确解法是**缩短原始源码在上下文中的寿命**：通过「总—分—总」三阶段协议，先建 100% 骨架，再按模块切换干净上下文原汁原味读源码、批量落盘后丢弃该模块源码上下文。
@@ -39,9 +43,9 @@ description: >-
 
 ---
 
-## 模式一：全项目全量业务梳理（「总—分—总」全自动 100% 闭环协议）
+## 模式一：全项目全量功能梳理（「总—分—总」全自动 100% 闭环协议）
 
-当用户要求梳理整个项目（或点击 Dev Atlas「✨ AI 梳理业务」）时，目标是**全自动 100% 完成所有模块深挖（`outline === 0`）**，严禁只挖 1~2 个模块就提前交差。严格按以下三阶段执行：
+当用户要求梳理整个项目的功能目录（或点击 Dev Atlas「✨ AI 梳理功能」）时，目标是**全自动 100% 完成所有模块深挖（`outline === 0`）**，严禁只挖 1~2 个模块就提前交差。严格按以下三阶段执行：
 
 ### 阶段 1（总）：全局测绘 + 100% 骨架入树 + 全局共识卡
 1. **全仓账本侦察**：
@@ -85,7 +89,7 @@ description: >-
      - 把“A 模块触发事件/接口 → B 模块异步消费或状态变更”的跨模块关联补齐衔接说明（必要时局部调用 `atlas_save_business_flow` 或 `atlas_save_business_flows` 修订受影响路线）；
      - 核对是否存在跨模块重复建卡或术语不一致并按原 `id` 归并。
 3. **展示与强制模块覆盖对账表**：
-   - 调用 `open_dev_atlas(rootPath=..., tab="business")` 打开「业务路线」视图；
+   - 调用 `open_dev_atlas(rootPath=..., tab="feature")` 打开「功能路线」视图；
    - 回复结尾必须输出完整【模块覆盖对账表】（全自动完成后「待深挖 (`outline`)」正常应全部为 `0`）与【跨模块联动及待确认风险汇总】：
 
 | 业务模块 | 识别入口/功能总数 | 已入树（骨架+深挖） | 已深挖源码 (`detailed`) | 待深挖 (`outline`) | 排除的基础设施接口及原因 |
@@ -136,7 +140,7 @@ description: >-
 2. **100% 挖透模块内所有待深挖项**：
    - 重新拉取 `atlas_get_module_workpack(repoPath, domain="<业务域路径>")`，按 `clusteredFiles` 聚类读通前后端源码并结合 `atlas_inspect_route` 补齐细节，携带原 `id` 批量调用 `atlas_save_business_flows` 升级为 `detailed`（若模块超过 25 条则分批续领直到 `hasMoreInDomain: false`）。
 3. **汇报模块完成率**：
-   - 调用 `open_dev_atlas(rootPath=..., tab="business")`，汇报本模块新增补全了多少项、已深挖多少条、当前模块完成率（如 `14/14，100%`）以及遗留待确认风险点。
+   - 调用 `open_dev_atlas(rootPath=..., tab="feature")`，汇报本模块新增补全了多少项、已深挖多少条、当前模块完成率（如 `14/14，100%`）以及遗留待确认风险点。
 
 ---
 
@@ -149,8 +153,31 @@ description: >-
 
 ---
 
+## 模式六：端到端业务路线（跨角色泳道图）串联与增量维护
+
+当用户要求梳理跨模块主流程、实体生命周期或角色旅程（或点击 Dev Atlas「业务路线 → ✨ AI 串联业务路线」）时，目标是沉淀出少而精（通常 3~15 条）的**跨角色泳道图**，优先复用「功能路线」积木而非重读全仓源码：
+
+1. **优先基于已有功能目录串联（极省 Token）**：
+   - 先调用 `atlas_list_business_flows(repoPath, compact=true)`、`atlas_list_business_journeys(repoPath, compact=true)` 与 `atlas_project_overview(repoPath, includeRouteDetails=false)`；
+   - 若项目尚未梳理功能路线，再按需通过 `atlas_project_overview`、`atlas_inspect_route` 和关键源码文件摸清核心主线；
+   - 按视角规划路线分类 `category`：
+     - `main_flow`：跨角色端到端主业务闭环（如「下单 → 支付回调 → 发货履约」）；
+     - `entity_lifecycle`：核心业务实体的状态机流转（填好 `entityName`，环节中标明 `stateChange`，如 `待支付 → 已支付 → 已完成`）；
+     - `role_journey`：特定角色的操作旅程与关键断点。
+2. **泳道设计、积木挂载与防断链**：
+   - 为每条主线规划清晰的角色/端泳道 `lanes`（`kind` 支持 `actor` / `frontend` / `backend` / `async` / `external` / `data`）；
+   - 每个环节节点 `nodes` **尽量通过 `linkedFlowIds` 绑定对应的功能路线 ID**（功能卡片改代码标脏时，泳道节点会自动同步标黄）；
+   - 对于未独立建卡的入口可直接填写 `codeRefs`；对于纯人工审批/等待或第三方外部回调节点，可不绑代码并标为 `nodeKind: "manual"` 或 `"async"`（涉及外部未知细节标 `confidence: "unconfirmed"` + `evidenceNote`）；
+   - 用 `edges` 显式画出条件分支（`branch`）、异常/驳回回环（`error`）和异步调度触发（`async`）。
+3. **落盘与增量维护**：
+   - 批量串联调用 `atlas_save_business_journeys`，单条新建或修订（务必传原 `id`）调用 `atlas_save_business_journey`；
+   - 增量核对时先查 `atlas_list_business_journeys(repoPath)` 中 `stale: true` 的条目，若仅直挂源码调整而流转未变（且 `staleFlowIds` 为空），可调用 `atlas_ack_business_journeys` 刷新指纹；
+   - 完成后调用 `open_dev_atlas(rootPath=..., tab="business")` 展示跨角色泳道图。
+
+---
+
 ## AI 改完业务代码后的顺手同步约定
 
-- 日常帮用户修改或新增某个业务功能的代码后，先用改动的**文件名或核心业务关键词**调用 `atlas_list_business_flows(repoPath, query)` 检查是否命中已沉淀的业务路线；
-- 若核心取数表字段、计算公式、校验规则或页面联动口径确实发生了变化，**顺手携带原 `id` 调用 `atlas_save_business_flow` 增量更新受影响的步骤**（不重梳其他业务），并在回复末尾简要说明同步更新了哪条业务、哪一步；
-- 若命中已沉淀路线但确认本次改动未影响其业务口径（且锚定文件未缺失），**顺手调用 `atlas_ack_business_flows(repoPath, flowIds)` 刷新文件指纹**清除变更黄标，并在回复末尾注明已核对无变化。
+- 日常帮用户修改或新增某个业务功能的代码后，先用改动的**文件名或核心业务关键词**调用 `atlas_list_business_flows(repoPath, query)` 检查是否命中已沉淀的功能路线；
+- 若核心取数表字段、计算公式、校验规则或页面联动口径确实发生了变化，**顺手携带原 `id` 调用 `atlas_save_business_flow` 增量更新受影响的步骤**（不重梳其他功能），并在回复末尾简要说明同步更新了哪条功能、哪一步；若该功能被跨角色「业务路线」挂载且状态流转发生变化，一并检查 `atlas_list_business_journeys` 并按需更新；
+- 若命中已沉淀路线但确认本次改动未影响其业务口径（且锚定文件未缺失），**顺手调用 `atlas_ack_business_flows(repoPath, flowIds)` 刷新文件指纹**清除变更黄标（被其挂载的业务路线也会自动解除关联标脏），并在回复末尾注明已核对无变化。
