@@ -2515,6 +2515,9 @@ kbd {
 
 .code-line {
   display: flex;
+  /* 超长代码行横向滚动时保持高亮与方法底色铺满整行 */
+  min-width: 100%;
+  width: max-content;
   padding: 1px 10px 1px 0;
   white-space: pre;
 }
@@ -3723,6 +3726,8 @@ dialog:modal {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  /* 允许嵌套 flex 容器收缩，防止长代码或长路径撑破侧栏 */
+  min-inline-size: 0;
 }
 
 .biz-read-card {
@@ -3733,13 +3738,21 @@ dialog:modal {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-inline-size: 0;
 }
 
 .biz-read-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+/* 允许左侧面包屑与标题区至少保留 140px 宽度，避免长标题被右侧操作按钮挤压成竖排 */
+.biz-read-head > div:first-child {
+  min-inline-size: 140px;
+  flex: 1;
 }
 
 .biz-read-crumb {
@@ -3790,6 +3803,7 @@ dialog:modal {
   display: flex;
   flex-direction: column;
   gap: 7px;
+  min-inline-size: 0;
 }
 
 .biz-step-summary-item {
@@ -3853,6 +3867,7 @@ dialog:modal {
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-chrome);
+  min-inline-size: 0;
 }
 
 .biz-code-top {
@@ -3885,11 +3900,14 @@ dialog:modal {
 .biz-code-snippet-box {
   border-top: 1px solid var(--border-subtle);
   padding-top: 6px;
+  min-inline-size: 0;
 }
 
 .biz-code-snippet-body {
   max-height: 210px;
   overflow: auto;
+  /* 隔离内联代码框与外层详情侧栏的滚动链 */
+  overscroll-behavior: contain;
   border-radius: var(--radius-sm);
   background: var(--bg-editor);
   border: 1px solid var(--border-subtle);

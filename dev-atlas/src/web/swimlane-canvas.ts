@@ -8,8 +8,8 @@ import type {
   BusinessJourneyNodeKind,
 } from '../shared/protocol.js';
 
-/** 泳道画布布局方向：横向泳道（默认） / 纵向泳道 */
-export type SwimlaneLayout = 'horizontal' | 'vertical';
+/** 业务路线画布布局方向：横向整体流程（默认，无泳道分块） / 纵向整体流程 / 横向泳道 / 纵向泳道 */
+export type SwimlaneLayout = 'flow-horizontal' | 'flow-vertical' | 'horizontal' | 'vertical';
 
 interface NodePos {
   x: number;
@@ -26,6 +26,10 @@ const LANE_HEADER_H = 62;
 const LANE_GAP = 10;
 const H_COL_GAP = 64;
 const V_ROW_GAP = 56;
+// 整体无泳道流程图模式下的列/行间距与分支垂直间隔
+const FLOW_COL_GAP = 72;
+const FLOW_ROW_GAP = 64;
+const FLOW_STACK_GAP = 24;
 const CELL_PAD_X = 26;
 const CELL_PAD_Y = 22;
 const STACK_GAP = 16;
@@ -93,7 +97,7 @@ export class SwimlaneCanvas {
 
   private journey: BusinessJourney | null = null;
   private flowMap = new Map<string, BusinessFlow>();
-  private layout: SwimlaneLayout = 'horizontal';
+  private layout: SwimlaneLayout = 'flow-horizontal';
   private selectedNodeId: string | null = null;
   private posMap = new Map<string, NodePos>();
 
@@ -123,7 +127,7 @@ export class SwimlaneCanvas {
       onDoubleClickNode?: (node: BusinessJourneyNode) => void;
       onContextMenuNode?: (node: BusinessJourneyNode, event: MouseEvent) => void;
     },
-    initialLayout: SwimlaneLayout = 'horizontal',
+    initialLayout: SwimlaneLayout = 'flow-horizontal',
   ) {
     this.host = host;
     this.layout = initialLayout;
@@ -412,100 +416,181 @@ export class SwimlaneCanvas {
     }
     const numCols = maxCol + 1;
 
-    // 4. 按 (laneIdx, col) 分桶，统计并发分支最大堆叠数，计算泳道与节点绝对坐标
-    const cellNodes = new Map<string, BusinessJourneyNode[]>();
-    const laneNodeCounts = new Array<number>(lanes.length).fill(0);
-    for (const node of journey.nodes) {
-      const laneIdx = laneIdxById.get(node.laneId) ?? 0;
-      const col = colMap.get(node.id) ?? 0;
-      const key = `${laneIdx}:${col}`;
-      const list = cellNodes.get(key) ?? [];
-      list.push(node);
-      cellNodes.set(key, list);
-      laneNodeCounts[laneIdx] += 1;
-    }
+    const isFlowMode = this.layout === 'flow-horizontal' || this.layout === 'flow-vertical';
+    const isHorizontalAxis =
+      this.layout === 'horizontal' || this.layout === 'flow-horizontal';
 
-    const laneMaxStack = lanes.map((_, lIdx) => {
-      let maxStack = 1;
-      for (let c = 0; c < numCols; c += 1) {
-        const len = cellNodes.get(`${lIdx}:${c}`)?.length ?? 0;
-        if (len > maxStack) maxStack = len;
+    // 4. 根据当前视角布局计算节点坐标（整体流程图不画泳道底框，泳道图按泳道分组排布）
+    if (isFlowMode) {
+      // 构建无向回溯用入边映射，用于重心排序减少分支与汇合连线交叉
+      const dagPreds = new Map<string, string[]>();
+      nodeIds.forEach((id) => dagPreds.set(id, []));
+      for (const edge of journey.edges) {
+        if (!nodeIndex.has(edge.from) || !nodeIndex.has(edge.to) || backEdges.has(edge)) continue;
+        dagPreds.get(edge.to)!.push(edge.from);
       }
-      return maxStack;
-    });
 
-    const isHorizontal = this.layout === 'horizontal';
-    if (isHorizontal) {
-      const laneHeights = laneMaxStack.map(
-        (stack) => CELL_PAD_Y * 2 + stack * CARD_H + Math.max(0, stack - 1) * STACK_GAP,
-      );
-      const laneWidth =
-        LANE_HEADER_W +
-        CELL_PAD_X * 2 +
-        numCols * CARD_W +
-        Math.max(0, numCols - 1) * H_COL_GAP;
+      const colBuckets = Array.from({ length: numCols }, () => [] as BusinessJourneyNode[]);
+      for (const node of journey.nodes) {
+        const c = colMap.get(node.id) ?? 0;
+        colBuckets[c].push(node);
+      }
 
-      let cursorY = PAD_Y;
-      lanes.forEach((lane, lIdx) => {
-        const lh = laneHeights[lIdx];
-        this.drawHorizontalLane(lane, PAD_X, cursorY, laneWidth, lh, laneNodeCounts[lIdx]);
-        for (let c = 0; c < numCols; c += 1) {
-          const list = cellNodes.get(`${lIdx}:${c}`);
-          if (!list || list.length === 0) continue;
-          const groupH = list.length * CARD_H + (list.length - 1) * STACK_GAP;
-          const startY = cursorY + (lh - groupH) / 2;
-          const x = PAD_X + LANE_HEADER_W + CELL_PAD_X + c * (CARD_W + H_COL_GAP);
-          list.forEach((node, idx) => {
+      // 按上一层前驱节点位置重心进行排序，缺失前驱时保持原始顺序兜底
+      const orderInCol = new Map<string, number>();
+      colBuckets[0]?.forEach((n, idx) => orderInCol.set(n.id, idx));
+      for (let c = 1; c < numCols; c += 1) {
+        const bucket = colBuckets[c];
+        bucket.sort((a, b) => {
+          const avgRank = (node: BusinessJourneyNode): number => {
+            const preds = (dagPreds.get(node.id) || []).filter((pid) =>
+              orderInCol.has(pid),
+            );
+            if (preds.length === 0) return nodeIndex.get(node.id) ?? 0;
+            const sum = preds.reduce((acc, pid) => acc + (orderInCol.get(pid) ?? 0), 0);
+            return sum / preds.length;
+          };
+          const diff = avgRank(a) - avgRank(b);
+          if (Math.abs(diff) > 1e-6) return diff;
+          return (nodeIndex.get(a.id) ?? 0) - (nodeIndex.get(b.id) ?? 0);
+        });
+        bucket.forEach((n, idx) => orderInCol.set(n.id, idx));
+      }
+
+      const maxStack = Math.max(1, ...colBuckets.map((b) => b.length));
+      if (isHorizontalAxis) {
+        const maxColH = maxStack * CARD_H + Math.max(0, maxStack - 1) * FLOW_STACK_GAP;
+        colBuckets.forEach((bucket, c) => {
+          const x = PAD_X + c * (CARD_W + FLOW_COL_GAP);
+          const colH =
+            bucket.length * CARD_H + Math.max(0, bucket.length - 1) * FLOW_STACK_GAP;
+          const startY = PAD_Y + (maxColH - colH) / 2;
+          bucket.forEach((node, idx) => {
             this.posMap.set(node.id, {
               x,
-              y: startY + idx * (CARD_H + STACK_GAP),
-              laneIdx: lIdx,
+              y: startY + idx * (CARD_H + FLOW_STACK_GAP),
+              laneIdx: laneIdxById.get(node.laneId) ?? 0,
               col: c,
             });
           });
-        }
-        cursorY += lh + LANE_GAP;
-      });
-
-      this.worldW = PAD_X * 2 + laneWidth;
-      this.worldH = cursorY - LANE_GAP + PAD_Y;
-    } else {
-      const laneWidths = laneMaxStack.map((stack) =>
-        Math.max(
-          CARD_W + CELL_PAD_X * 2,
-          CELL_PAD_X * 2 + stack * CARD_W + Math.max(0, stack - 1) * STACK_GAP,
-        ),
-      );
-      const laneHeight =
-        LANE_HEADER_H +
-        CELL_PAD_Y * 2 +
-        numCols * CARD_H +
-        Math.max(0, numCols - 1) * V_ROW_GAP;
-
-      let cursorX = PAD_X;
-      lanes.forEach((lane, lIdx) => {
-        const lw = laneWidths[lIdx];
-        this.drawVerticalLane(lane, cursorX, PAD_Y, lw, laneHeight, laneNodeCounts[lIdx]);
-        for (let c = 0; c < numCols; c += 1) {
-          const list = cellNodes.get(`${lIdx}:${c}`);
-          if (!list || list.length === 0) continue;
-          const groupW = list.length * CARD_W + (list.length - 1) * STACK_GAP;
-          const startX = cursorX + (lw - groupW) / 2;
-          const y = PAD_Y + LANE_HEADER_H + CELL_PAD_Y + c * (CARD_H + V_ROW_GAP);
-          list.forEach((node, idx) => {
+        });
+        this.worldW =
+          PAD_X * 2 + numCols * CARD_W + Math.max(0, numCols - 1) * FLOW_COL_GAP;
+        this.worldH = PAD_Y * 2 + maxColH;
+      } else {
+        const maxRowW = maxStack * CARD_W + Math.max(0, maxStack - 1) * FLOW_STACK_GAP;
+        colBuckets.forEach((bucket, c) => {
+          const y = PAD_Y + c * (CARD_H + FLOW_ROW_GAP);
+          const rowW =
+            bucket.length * CARD_W + Math.max(0, bucket.length - 1) * FLOW_STACK_GAP;
+          const startX = PAD_X + (maxRowW - rowW) / 2;
+          bucket.forEach((node, idx) => {
             this.posMap.set(node.id, {
-              x: startX + idx * (CARD_W + STACK_GAP),
+              x: startX + idx * (CARD_W + FLOW_STACK_GAP),
               y,
-              laneIdx: lIdx,
+              laneIdx: laneIdxById.get(node.laneId) ?? 0,
               col: c,
             });
           });
+        });
+        this.worldW = PAD_X * 2 + maxRowW;
+        this.worldH =
+          PAD_Y * 2 + numCols * CARD_H + Math.max(0, numCols - 1) * FLOW_ROW_GAP;
+      }
+    } else {
+      const cellNodes = new Map<string, BusinessJourneyNode[]>();
+      const laneNodeCounts = new Array<number>(lanes.length).fill(0);
+      for (const node of journey.nodes) {
+        const laneIdx = laneIdxById.get(node.laneId) ?? 0;
+        const col = colMap.get(node.id) ?? 0;
+        const key = `${laneIdx}:${col}`;
+        const list = cellNodes.get(key) ?? [];
+        list.push(node);
+        cellNodes.set(key, list);
+        laneNodeCounts[laneIdx] += 1;
+      }
+
+      const laneMaxStack = lanes.map((_, lIdx) => {
+        let maxStack = 1;
+        for (let c = 0; c < numCols; c += 1) {
+          const len = cellNodes.get(`${lIdx}:${c}`)?.length ?? 0;
+          if (len > maxStack) maxStack = len;
         }
-        cursorX += lw + LANE_GAP;
+        return maxStack;
       });
 
-      this.worldW = cursorX - LANE_GAP + PAD_X;
-      this.worldH = PAD_Y * 2 + laneHeight;
+      if (isHorizontalAxis) {
+        const laneHeights = laneMaxStack.map(
+          (stack) => CELL_PAD_Y * 2 + stack * CARD_H + Math.max(0, stack - 1) * STACK_GAP,
+        );
+        const laneWidth =
+          LANE_HEADER_W +
+          CELL_PAD_X * 2 +
+          numCols * CARD_W +
+          Math.max(0, numCols - 1) * H_COL_GAP;
+
+        let cursorY = PAD_Y;
+        lanes.forEach((lane, lIdx) => {
+          const lh = laneHeights[lIdx];
+          this.drawHorizontalLane(lane, PAD_X, cursorY, laneWidth, lh, laneNodeCounts[lIdx]);
+          for (let c = 0; c < numCols; c += 1) {
+            const list = cellNodes.get(`${lIdx}:${c}`);
+            if (!list || list.length === 0) continue;
+            const groupH = list.length * CARD_H + (list.length - 1) * STACK_GAP;
+            const startY = cursorY + (lh - groupH) / 2;
+            const x = PAD_X + LANE_HEADER_W + CELL_PAD_X + c * (CARD_W + H_COL_GAP);
+            list.forEach((node, idx) => {
+              this.posMap.set(node.id, {
+                x,
+                y: startY + idx * (CARD_H + STACK_GAP),
+                laneIdx: lIdx,
+                col: c,
+              });
+            });
+          }
+          cursorY += lh + LANE_GAP;
+        });
+
+        this.worldW = PAD_X * 2 + laneWidth;
+        this.worldH = cursorY - LANE_GAP + PAD_Y;
+      } else {
+        const laneWidths = laneMaxStack.map((stack) =>
+          Math.max(
+            CARD_W + CELL_PAD_X * 2,
+            CELL_PAD_X * 2 + stack * CARD_W + Math.max(0, stack - 1) * STACK_GAP,
+          ),
+        );
+        const laneHeight =
+          LANE_HEADER_H +
+          CELL_PAD_Y * 2 +
+          numCols * CARD_H +
+          Math.max(0, numCols - 1) * V_ROW_GAP;
+
+        let cursorX = PAD_X;
+        lanes.forEach((lane, lIdx) => {
+          const lw = laneWidths[lIdx];
+          this.drawVerticalLane(lane, cursorX, PAD_Y, lw, laneHeight, laneNodeCounts[lIdx]);
+          for (let c = 0; c < numCols; c += 1) {
+            const list = cellNodes.get(`${lIdx}:${c}`);
+            if (!list || list.length === 0) continue;
+            const groupW = list.length * CARD_W + (list.length - 1) * STACK_GAP;
+            const startX = cursorX + (lw - groupW) / 2;
+            const y = PAD_Y + LANE_HEADER_H + CELL_PAD_Y + c * (CARD_H + V_ROW_GAP);
+            list.forEach((node, idx) => {
+              this.posMap.set(node.id, {
+                x: startX + idx * (CARD_W + STACK_GAP),
+                y,
+                laneIdx: lIdx,
+                col: c,
+              });
+            });
+          }
+          cursorX += lw + LANE_GAP;
+        });
+
+        this.worldW = cursorX - LANE_GAP + PAD_X;
+        this.worldH = PAD_Y * 2 + laneHeight;
+      }
     }
 
     // 5. 绘制流转连线与端口统计
@@ -523,19 +608,23 @@ export class SwimlaneCanvas {
       const isBack = toPos.col < fromPos.col || (toPos.col === fromPos.col && edge.from === edge.to);
       const loopOffset = isBack ? 34 + (loopArcIndex++ % 4) * 20 : 0;
       maxLoopExpand = Math.max(maxLoopExpand, loopOffset + 24);
-      this.drawEdge(edge, fromPos, toPos, isBack, loopOffset);
+      this.drawEdge(edge, fromPos, toPos, isBack, loopOffset, isHorizontalAxis);
     }
 
     if (maxLoopExpand > 0) {
-      if (isHorizontal) this.worldH += maxLoopExpand;
+      if (isHorizontalAxis) this.worldH += maxLoopExpand;
       else this.worldW += maxLoopExpand;
     }
 
     // 6. 绘制业务环节立体卡片
     const changedSet = new Set(journey.changedNodeIds || []);
+    const laneLabelById = new Map(lanes.map((l) => [l.id, l.label]));
     journey.nodes.forEach((node, idx) => {
       const pos = this.posMap.get(node.id);
       if (!pos) return;
+      const laneLabel = laneLabelById.get(node.laneId);
+      const nonDefaultLaneLabel =
+        lanes.length > 1 && laneLabel && laneLabel !== '核心流程' ? laneLabel : undefined;
       this.drawNode(
         node,
         pos,
@@ -543,6 +632,9 @@ export class SwimlaneCanvas {
         hasIncoming.has(node.id),
         hasOutgoing.has(node.id),
         changedSet.has(node.id),
+        isFlowMode,
+        isHorizontalAxis,
+        nonDefaultLaneLabel,
       );
     });
 
@@ -710,12 +802,13 @@ export class SwimlaneCanvas {
     toPos: NodePos,
     isBack: boolean,
     loopOffset: number,
+    isHorizontalAxis: boolean,
   ): void {
     let d: string;
     let labelX: number;
     let labelY: number;
 
-    if (this.layout === 'horizontal') {
+    if (isHorizontalAxis) {
       if (isBack) {
         const startX = fromPos.x + CARD_W / 2;
         const startY = fromPos.y + CARD_H;
@@ -836,6 +929,9 @@ export class SwimlaneCanvas {
     showInPort: boolean,
     showOutPort: boolean,
     isStale: boolean,
+    isFlowMode: boolean,
+    isHorizontalAxis: boolean,
+    nonDefaultLaneLabel?: string,
   ): void {
     const kind = node.nodeKind || 'action';
     const kindMeta = NODE_KIND_META[kind] || NODE_KIND_META.action;
@@ -890,28 +986,7 @@ export class SwimlaneCanvas {
     numText.textContent = String(stepIndex);
     g.appendChild(numText);
 
-    // 节点类型胶囊
-    const kindW = Math.max(46, kindMeta.label.length * 10.5 + 12);
-    g.appendChild(
-      svgEl('rect', {
-        x: 37,
-        y: 14,
-        width: kindW,
-        height: 18,
-        rx: 9,
-        class: 'atlas-node-pill',
-      }),
-    );
-    const kindText = svgEl('text', {
-      x: 37 + kindW / 2,
-      y: 26.5,
-      class: 'atlas-node-kind',
-      'text-anchor': 'middle',
-    });
-    kindText.textContent = kindMeta.label;
-    g.appendChild(kindText);
-
-    // 右上角联动/告警角标
+    // 先计算右上角联动/告警角标，避免左上胶囊文字与角标相互遮挡
     const linkedCount = node.linkedFlowIds?.length ?? 0;
     const codeRefCount = node.codeRefs?.length ?? 0;
     let rightBadgeLabel = '';
@@ -933,9 +1008,11 @@ export class SwimlaneCanvas {
       rightBadgeCls = 'is-manual';
     }
 
+    const badgeWidth = rightBadgeLabel
+      ? Math.max(38, rightBadgeLabel.length * 9.5 + 12)
+      : 0;
     if (rightBadgeLabel) {
-      const bw = Math.max(38, rightBadgeLabel.length * 9.5 + 12);
-      const bx = CARD_W - bw - 10;
+      const bx = CARD_W - badgeWidth - 10;
       const badgeG = svgEl('g', {
         class: `swim-node-badge ${rightBadgeCls}`,
         transform: `translate(${bx}, 14)`,
@@ -944,14 +1021,14 @@ export class SwimlaneCanvas {
         svgEl('rect', {
           x: 0,
           y: 0,
-          width: bw,
+          width: badgeWidth,
           height: 18,
           rx: 5,
           class: 'swim-node-badge-bg',
         }),
       );
       const bt = svgEl('text', {
-        x: bw / 2,
+        x: badgeWidth / 2,
         y: 12.5,
         'text-anchor': 'middle',
         class: 'swim-node-badge-text',
@@ -960,6 +1037,33 @@ export class SwimlaneCanvas {
       badgeG.appendChild(bt);
       g.appendChild(badgeG);
     }
+
+    // 左上角胶囊：整体流程模式下优先显示所属阶段，其次显示角色泳道，最后回退为节点类型
+    const rawPillText = isFlowMode
+      ? node.stage?.trim() || nonDefaultLaneLabel || kindMeta.label
+      : kindMeta.label;
+    const pillMaxW = Math.max(46, CARD_W - 37 - (badgeWidth > 0 ? badgeWidth + 16 : 12));
+    const pillMaxUnits = Math.max(3, Math.floor((pillMaxW - 12) / 10.5));
+    const pillText = clampDisplayText(rawPillText, pillMaxUnits);
+    const kindW = Math.min(pillMaxW, Math.max(46, pillText.length * 10.5 + 12));
+    g.appendChild(
+      svgEl('rect', {
+        x: 37,
+        y: 14,
+        width: kindW,
+        height: 18,
+        rx: 9,
+        class: 'atlas-node-pill',
+      }),
+    );
+    const kindText = svgEl('text', {
+      x: 37 + kindW / 2,
+      y: 26.5,
+      class: 'atlas-node-kind',
+      'text-anchor': 'middle',
+    });
+    kindText.textContent = pillText;
+    g.appendChild(kindText);
 
     // 节点标题
     const title = svgEl('text', {
@@ -970,15 +1074,23 @@ export class SwimlaneCanvas {
     title.textContent = clampDisplayText(node.title, 15.5);
     g.appendChild(title);
 
-    // 底部副标题：优先显示状态变化，其次显示关联首个功能标题，再次显示业务摘要
+    // 底部副标题：优先展示状态跃迁；在无泳道图下若有额外角色信息则一并紧凑提示
     let subStr = '';
     if (node.stateChange) {
       subStr = `状态：${node.stateChange}`;
-    } else if (linkedCount > 0 && node.linkedFlowIds?.[0]) {
-      const firstFlow = this.flowMap.get(node.linkedFlowIds[0]);
-      subStr = firstFlow ? `功能：${firstFlow.title}` : node.summary;
     } else {
-      subStr = node.summary;
+      let baseText = '';
+      if (linkedCount > 0 && node.linkedFlowIds?.[0]) {
+        const firstFlow = this.flowMap.get(node.linkedFlowIds[0]);
+        baseText = firstFlow ? `功能：${firstFlow.title}` : node.summary;
+      } else {
+        baseText = node.summary;
+      }
+      if (isFlowMode && node.stage?.trim() && nonDefaultLaneLabel) {
+        subStr = `${nonDefaultLaneLabel} · ${baseText}`;
+      } else {
+        subStr = baseText;
+      }
     }
 
     if (subStr) {
@@ -991,17 +1103,17 @@ export class SwimlaneCanvas {
       g.appendChild(sub);
     }
 
-    // 连接端口小圆点
+    // 连接端口小圆点（统一按主轴方向定位）
     if (showInPort) {
-      const inCoords =
-        this.layout === 'horizontal' ? { cx: 0, cy: CARD_H / 2 } : { cx: CARD_W / 2, cy: 0 };
+      const inCoords = isHorizontalAxis
+        ? { cx: 0, cy: CARD_H / 2 }
+        : { cx: CARD_W / 2, cy: 0 };
       g.appendChild(svgEl('circle', { ...inCoords, r: 4, class: 'atlas-node-port' }));
     }
     if (showOutPort) {
-      const outCoords =
-        this.layout === 'horizontal'
-          ? { cx: CARD_W, cy: CARD_H / 2 }
-          : { cx: CARD_W / 2, cy: CARD_H };
+      const outCoords = isHorizontalAxis
+        ? { cx: CARD_W, cy: CARD_H / 2 }
+        : { cx: CARD_W / 2, cy: CARD_H };
       g.appendChild(svgEl('circle', { ...outCoords, r: 4, class: 'atlas-node-port' }));
     }
 
@@ -1102,7 +1214,8 @@ export class SwimlaneCanvas {
     const scaleX = availW / Math.max(1, this.worldW);
     const scaleY = availH / Math.max(1, this.worldH);
     const fitScale = Math.min(scaleX, scaleY);
-    this.scale = Math.max(0.45, Math.min(1.02, fitScale));
+    // 放宽最小缩放比例至 0.28，确保长链条整体流程首次居中即可看全貌
+    this.scale = Math.max(0.28, Math.min(1.02, fitScale));
 
     const contentW = this.worldW * this.scale;
     const contentH = this.worldH * this.scale;

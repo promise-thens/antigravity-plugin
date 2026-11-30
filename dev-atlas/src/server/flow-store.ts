@@ -136,7 +136,7 @@ export interface AcknowledgeFlowsResult {
   notFoundIds: string[];
 }
 
-/** 业务路线（跨角色泳道图）保存入参 */
+/** 业务路线（整体端到端流程 / 可选泳道）保存入参 */
 export interface SaveBusinessJourneyInput {
   id?: string;
   repoPath: string;
@@ -147,8 +147,10 @@ export interface SaveBusinessJourneyInput {
   trigger?: string;
   outcome?: string;
   tags?: string[];
-  lanes: BusinessJourneyLane[];
-  nodes: BusinessJourneyNode[];
+  // 泳道定义改为可选；省略时自动归入单一默认整体流程通道
+  lanes?: BusinessJourneyLane[];
+  // 节点所属泳道改为可选；省略时自动归入默认泳道
+  nodes: Array<Omit<BusinessJourneyNode, 'laneId'> & { laneId?: string }>;
   edges?: BusinessJourneyEdge[];
   anchoredCommit?: string;
 }
@@ -608,7 +610,7 @@ function formatStepMarkdownCell(step: BusinessFlowStep, includeNoise: boolean): 
   return parts.join('<br>');
 }
 
-/** 生成单条跨角色业务路线的 Mermaid 泳道流程图代码行 */
+/** 生成单条业务路线的 Mermaid 流程图代码行（单泳道时直接输出扁平流程，不包多余 subgraph） */
 function buildJourneyMermaidLines(journey: BusinessJourney): string[] {
   const lines: string[] = ['```mermaid', 'flowchart LR'];
   const nodeIdMap = new Map<string, string>();
@@ -616,25 +618,36 @@ function buildJourneyMermaidLines(journey: BusinessJourney): string[] {
     nodeIdMap.set(node.id, `N${idx + 1}`);
   });
 
-  const nodesByLane = new Map<string, BusinessJourneyNode[]>();
-  for (const node of journey.nodes) {
-    const arr = nodesByLane.get(node.laneId) ?? [];
-    arr.push(node);
-    nodesByLane.set(node.laneId, arr);
-  }
-
-  journey.lanes.forEach((lane, laneIdx) => {
-    const safeLaneId = `L${laneIdx + 1}`;
-    const laneNodes = nodesByLane.get(lane.id) ?? [];
-    lines.push(`  subgraph ${safeLaneId}["${escapeMermaidText(lane.label)}"]`);
-    for (const node of laneNodes) {
+  if (journey.lanes.length <= 1) {
+    // 整体流程无分块模式：直接扁平输出全部环节节点
+    for (const node of journey.nodes) {
       const safeNodeId = nodeIdMap.get(node.id) ?? node.id;
       const suffix = node.stateChange ? ` (${node.stateChange})` : '';
       const label = escapeMermaidText(`${node.title}${suffix}`);
-      lines.push(`    ${safeNodeId}["${label}"]`);
+      lines.push(`  ${safeNodeId}["${label}"]`);
     }
-    lines.push('  end');
-  });
+  } else {
+    // 多泳道模式：按角色/端泳道包裹 subgraph 分区
+    const nodesByLane = new Map<string, BusinessJourneyNode[]>();
+    for (const node of journey.nodes) {
+      const arr = nodesByLane.get(node.laneId) ?? [];
+      arr.push(node);
+      nodesByLane.set(node.laneId, arr);
+    }
+
+    journey.lanes.forEach((lane, laneIdx) => {
+      const safeLaneId = `L${laneIdx + 1}`;
+      const laneNodes = nodesByLane.get(lane.id) ?? [];
+      lines.push(`  subgraph ${safeLaneId}["${escapeMermaidText(lane.label)}"]`);
+      for (const node of laneNodes) {
+        const safeNodeId = nodeIdMap.get(node.id) ?? node.id;
+        const suffix = node.stateChange ? ` (${node.stateChange})` : '';
+        const label = escapeMermaidText(`${node.title}${suffix}`);
+        lines.push(`    ${safeNodeId}["${label}"]`);
+      }
+      lines.push('  end');
+    });
+  }
 
   for (const edge of journey.edges) {
     const fromId = nodeIdMap.get(edge.from);
@@ -2179,43 +2192,59 @@ export class FlowStore {
     });
   }
 
-  /** 批量保存多条跨角色业务路线（单次跨进程文件锁保护） */
+  /** 批量保存多条整体业务路线（单次跨进程文件锁保护；支持 replaceExisting 整仓替换为最新整体流程） */
   async saveJourneysBatch(
     repoPath: string,
     items: Array<Omit<SaveBusinessJourneyInput, 'repoPath' | 'anchoredCommit'>>,
     anchoredCommit?: string,
+    options?: { replaceExisting?: boolean },
   ): Promise<SaveBusinessJourneysBatchResult> {
     return this.runLockedWrite(repoPath, async () => {
       const now = new Date().toISOString();
       const doc = await this.readDoc(repoPath);
       const ctx = await this.getWorkspaceContext(repoPath);
       const hashCache = new Map<string, string | null>();
-      const workingJourneys = [...(doc.journeys || [])];
+      const previousJourneys = doc.journeys || [];
+      // replaceExisting 为 true 时从空数组重建，用于清理旧的碎片化路线
+      const workingJourneys = options?.replaceExisting ? [] : [...previousJourneys];
       const savedSummary: SaveBusinessJourneysBatchResult['saved'] = [];
 
       for (const item of items) {
         const reqId = item.id?.trim();
-        let matchIdx = reqId ? workingJourneys.findIndex((j) => j.id === reqId) : -1;
-        if (matchIdx < 0 && !reqId) {
-          const normTitle = item.title.trim().toLowerCase();
-          matchIdx = workingJourneys.findIndex(
-            (j) => j.category === item.category && j.title.trim().toLowerCase() === normTitle,
-          );
-        }
-        const existing = matchIdx >= 0 ? workingJourneys[matchIdx] : undefined;
+        const normTitle = item.title.trim().toLowerCase();
+        // 优先在当前工作数组查找原位更新项；整仓替换模式下从历史记录中找同 ID 或同名路线以继承 createdAt
+        let matchIdx = workingJourneys.findIndex((j) =>
+          reqId
+            ? j.id === reqId
+            : j.category === item.category && j.title.trim().toLowerCase() === normTitle,
+        );
+        const existingInWorking = matchIdx >= 0 ? workingJourneys[matchIdx] : undefined;
+        const matchedPrevious =
+          existingInWorking ??
+          (options?.replaceExisting
+            ? previousJourneys.find((j) =>
+                reqId
+                  ? j.id === reqId
+                  : j.category === item.category && j.title.trim().toLowerCase() === normTitle,
+              )
+            : undefined);
+
         const saved = await this.buildNormalizedJourney(
           {
             ...item,
             repoPath,
             ...(anchoredCommit ? { anchoredCommit } : {}),
           },
-          existing,
+          matchedPrevious,
           ctx,
           now,
           hashCache,
         );
         if (matchIdx >= 0) {
           workingJourneys[matchIdx] = saved;
+        } else if (options?.replaceExisting) {
+          // 替换模式下按提交顺序直接追加，保持整体主流程从前到后的自然顺序
+          workingJourneys.push(saved);
         } else {
           workingJourneys.unshift(saved);
         }
@@ -2225,11 +2254,11 @@ export class FlowStore {
           category: saved.category,
           laneCount: saved.lanes.length,
           nodeCount: saved.nodes.length,
-          updated: Boolean(existing),
+          updated: Boolean(matchedPrevious),
         });
       }
 
-      if (items.length > 0) {
+      if (items.length > 0 || options?.replaceExisting) {
         await this.writeDocAtomic(repoPath, {
           ...doc,
           repoPath,
@@ -2474,7 +2503,7 @@ export class FlowStore {
     let sectionNum = 2;
     if (journeys.length > 0) {
       const flowById = new Map(flows.map((f) => [f.id, f]));
-      lines.push('', `## ${sectionNum}. 核心业务路线（跨角色泳道图）`, '');
+      lines.push('', `## ${sectionNum}. 核心业务路线（整体流程图）`, '');
       sectionNum += 1;
 
       for (const journey of journeys) {

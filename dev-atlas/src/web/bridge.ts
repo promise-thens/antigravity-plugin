@@ -16,7 +16,8 @@ const MAX_IN_FLIGHT = 3;
  * 3. 封装 updateModelContext、sendMessage、openLink 与 toggle-aux-pane 文件跳转。
  */
 export class AppBridge {
-  readonly app = new App({ name: 'Dev Atlas', version: '1.5.5' }, {});
+  // 同步声明 Dev Atlas v1.5.6 前端桥接版本
+  readonly app = new App({ name: 'Dev Atlas', version: '1.5.6' }, {});
   private inFlight = 0;
   private waitQueue: Array<() => void> = [];
   private onToolOpenCallback?: (workspace: OpenWorkspaceResult) => void;

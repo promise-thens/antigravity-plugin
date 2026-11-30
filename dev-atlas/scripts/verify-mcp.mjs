@@ -505,8 +505,10 @@ async function main() {
         html.includes('data-tab="feature"') &&
         html.includes('data-tab="business"') &&
         html.includes('journey-swimlane-stage') &&
+        html.includes('btn-journey-flow-h') &&
+        html.includes('btn-journey-flow-v') &&
         html.includes('modal-journey-meta'),
-      '单文件 HTML 必须包含 CodeMirror、步骤视图、四大工作台 Tab（含功能路线与业务路线）、跨角色泳道图舞台、路线新建弹窗及节点右键 AI 研究菜单',
+      '单文件 HTML 必须包含 CodeMirror、步骤视图、四大工作台 Tab（含功能路线与业务路线）、整体流程/泳道图舞台、路线新建弹窗及节点右键 AI 研究菜单',
     );
 
     // 3. 校验工具可见性隔离
@@ -2179,10 +2181,10 @@ async function main() {
       arguments: { repoPath: realWorkspaceA },
     });
     assert.ok(
-      exportAllWithJourneyRes.structuredContent.markdown.includes('核心业务路线（跨角色泳道图）') &&
+      exportAllWithJourneyRes.structuredContent.markdown.includes('核心业务路线（整体流程图）') &&
         exportAllWithJourneyRes.structuredContent.markdown.includes('订单下单、支付回调与取消闭环') &&
         exportAllWithJourneyRes.structuredContent.markdown.includes('完整功能目录树'),
-      'app_export_business_tree_md 必须同时包含业务路线泳道图与完整功能目录树',
+      'app_export_business_tree_md 必须同时包含整体业务路线流程图与完整功能目录树',
     );
 
     // 校验删除单条业务路线与 ProjectInfo 计数
@@ -2203,6 +2205,72 @@ async function main() {
       (p) => p.repoPath === realWorkspaceA,
     );
     assert.equal(projA?.businessJourneyCount, 2, 'app_list_projects 必须正确统计剩余业务路线数');
+
+    // 验证省略 lanes / laneId 且 replaceExisting=true 一次性替换旧的碎片化业务路线，并导出扁平 Mermaid
+    const replaceHolisticRes = await client.callTool({
+      name: 'atlas_save_business_journeys',
+      arguments: {
+        repoPath: realWorkspaceA,
+        replaceExisting: true,
+        journeys: [
+          {
+            title: '设备故障上报、处理计划、作业工单到验收闭环',
+            description: '跨设备故障管理与作业管理菜单的整体端到端业务流程',
+            category: 'main_flow',
+            nodes: [
+              {
+                id: 'hf-1',
+                title: '故障上报',
+                summary: '登记故障设备与现象',
+                nodeKind: 'start',
+                stage: '上报受理',
+              },
+              {
+                id: 'hf-2',
+                title: '故障处理计划',
+                summary: '制定处理计划并选择作业方式',
+                nodeKind: 'decision',
+                stage: '计划派单',
+              },
+              {
+                id: 'hf-3',
+                title: '作业工单执行',
+                summary: '委内/自主/委外作业工单实施',
+                nodeKind: 'action',
+                stage: '现场作业',
+              },
+              {
+                id: 'hf-4',
+                title: '故障验收',
+                summary: '验收通过后闭环归档',
+                nodeKind: 'end',
+                stage: '验收闭环',
+              },
+            ],
+            edges: [
+              { from: 'hf-1', to: 'hf-2', kind: 'normal' },
+              { from: 'hf-2', to: 'hf-3', label: '派发工单', kind: 'branch' },
+              { from: 'hf-3', to: 'hf-4', kind: 'normal' },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(
+      replaceHolisticRes.structuredContent.stats.total,
+      1,
+      'replaceExisting=true 必须将旧碎片路线整体替换为 1 条端到端整体流程',
+    );
+    const holisticJourneyId = replaceHolisticRes.structuredContent.saved[0].id;
+    const exportHolisticRes = await client.callTool({
+      name: 'app_export_business_journey_md',
+      arguments: { repoPath: realWorkspaceA, journeyId: holisticJourneyId },
+    });
+    assert.ok(
+      exportHolisticRes.structuredContent.markdown.includes('flowchart LR') &&
+        !exportHolisticRes.structuredContent.markdown.includes('subgraph L1'),
+      '无多泳道切分的整体业务流程导出 Mermaid 不得包裹多余 subgraph L1',
+    );
 
     const delAllRes = await client.callTool({
       name: 'app_delete_project',

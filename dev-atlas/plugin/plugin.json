@@ -1,13 +1,13 @@
 {
   "name": "dev-atlas",
   "displayName": "Dev Atlas",
-  "version": "1.5.5",
-  "description": "一体化轻量文件编辑与立体研发地图工作台：融合目录树编辑、Markdown 分屏预览、外部冲突对比、本地 GitNexus 执行流/接口映射、全量功能路线导图与跨角色业务路线泳道图。",
+  "version": "1.5.6",
+  "description": "一体化轻量文件编辑与立体研发地图工作台：融合目录树编辑、Markdown 分屏预览、外部冲突对比、本地 GitNexus 执行流/接口映射、全量功能路线导图与端到端整体业务流程图。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "在 Dev Atlas 中打开当前项目目录",
     "用 Dev Atlas 查看当前项目核心接口的代码调用路线",
-    "在 Dev Atlas 中按模块梳理全仓功能路线，并串联核心业务路线泳道图",
+    "在 Dev Atlas 中按模块梳理全仓功能路线，并串联端到端整体业务流程",
     "用 Dev Atlas 打开 README.md 并切换到双栏预览"
   ]
 }

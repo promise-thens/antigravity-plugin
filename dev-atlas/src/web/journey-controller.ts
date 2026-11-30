@@ -66,12 +66,8 @@ const CONFIDENCE_LABELS: Record<string, { label: string; cls: string }> = {
   unconfirmed: { label: '⚠️ 待确认', cls: 'is-stale' },
 };
 
-const DEFAULT_LANES_TEMPLATE = [
-  '用户 | actor | 发起业务操作与接收状态反馈',
-  '前端页面 | frontend | 交互表单、校验提示与状态呈现',
-  '后端服务 | backend | 核心业务处理、权限校验与状态流转',
-  '后台异步 | async | 定时任务、消息消费或外部系统回调',
-].join('\n');
+// 默认留空，使新建路线直接作为无泳道分块的整体业务流程
+const DEFAULT_LANES_TEMPLATE = '';
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -194,6 +190,7 @@ export class JourneyController {
 
   // 关键 DOM 引用
   private readonly workspaceEl = el<HTMLDivElement>('journey-workspace');
+  private readonly catFilterBox = el<HTMLDivElement>('journey-category-filter');
   private readonly catButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>('#journey-category-filter [data-journey-cat]'),
   );
@@ -204,6 +201,8 @@ export class JourneyController {
   private readonly graphSub = el<HTMLParagraphElement>('journey-graph-sub');
   private readonly btnAiDiscover = el<HTMLButtonElement>('btn-ai-discover-journeys');
   private readonly btnSyncStale = el<HTMLButtonElement>('btn-journey-sync-stale');
+  private readonly btnFlowH = el<HTMLButtonElement>('btn-journey-flow-h');
+  private readonly btnFlowV = el<HTMLButtonElement>('btn-journey-flow-v');
   private readonly btnHorizontal = el<HTMLButtonElement>('btn-journey-horizontal');
   private readonly btnVertical = el<HTMLButtonElement>('btn-journey-vertical');
   private readonly btnZoomOut = el<HTMLButtonElement>('btn-journey-zoom-out');
@@ -269,7 +268,7 @@ export class JourneyController {
           this.attachNodeContext(node);
         },
       },
-      'horizontal',
+      'flow-horizontal',
     );
 
     this.bindEvents();
@@ -451,15 +450,27 @@ export class JourneyController {
       this.btnSyncStale.textContent = `🔄 同步变更 (${staleJourneys.length})`;
     }
 
+    // 仅存在单一视角分类（如全部为主流程）时隐藏分类筛选栏，减少视觉噪音
+    const distinctCats = new Set(this.journeys.map((j) => j.category));
+    const showCatFilter = distinctCats.size > 1;
+    this.catFilterBox.hidden = !showCatFilter;
+    if (!showCatFilter && this.categoryFilter !== 'all') {
+      this.categoryFilter = 'all';
+      this.catButtons.forEach((b) =>
+        b.setAttribute('aria-pressed', String(b.dataset.journeyCat === 'all')),
+      );
+    }
+
     const filtered = this.filteredJourneys();
     this.listEl.replaceChildren();
 
     if (filtered.length === 0) {
+      // 复用选择器空提示样式渲染无匹配路线时的居中提示
       const empty = document.createElement('div');
-      empty.className = 'atlas-empty-hint';
+      empty.className = 'journey-picker-empty';
       empty.textContent =
         this.journeys.length === 0
-          ? '尚未创建跨角色业务路线'
+          ? '尚未梳理整体业务路线'
           : '没有匹配当前筛选条件的业务路线';
       this.listEl.appendChild(empty);
       return;
@@ -502,7 +513,9 @@ export class JourneyController {
 
       const countSpan = document.createElement('span');
       countSpan.className = 'journey-meta-count';
-      countSpan.textContent = `${j.lanes.length}泳道 · ${j.nodes.length}环节`;
+      // 单泳道整体流程下只展示环节数；存在多条泳道时再附加角色/泳道数
+      countSpan.textContent =
+        j.lanes.length > 1 ? `${j.nodes.length}环节 · ${j.lanes.length}角色` : `${j.nodes.length}环节`;
       meta.appendChild(countSpan);
 
       item.appendChild(meta);
@@ -521,8 +534,8 @@ export class JourneyController {
     const journey = this.activeJourney();
     if (!journey) {
       this.emptyEl.hidden = false;
-      this.graphTitle.textContent = '业务路线（跨角色泳道图）';
-      this.graphSub.textContent = '串联跨模块与跨角色端到端主线、实体生命周期与角色旅程';
+      this.graphTitle.textContent = '业务路线（整体业务流程）';
+      this.graphSub.textContent = '从前置准备、发起上报、计划派单到执行验收的端到端整体流程';
       this.canvas.render(null);
       this.renderInspector();
       return;
@@ -532,7 +545,8 @@ export class JourneyController {
     this.graphTitle.textContent = journey.title;
     const catText = CATEGORY_LABELS[journey.category];
     const entityText = journey.entityName ? ` · 核心实体：${journey.entityName}` : '';
-    this.graphSub.textContent = `${catText}${entityText} · ${journey.lanes.length} 条泳道 · ${journey.nodes.length} 个环节`;
+    const laneText = journey.lanes.length > 1 ? ` · ${journey.lanes.length} 条泳道` : '';
+    this.graphSub.textContent = `${catText}${entityText}${laneText} · ${journey.nodes.length} 个环节`;
 
     this.canvas.render(
       journey,
@@ -544,6 +558,8 @@ export class JourneyController {
   }
 
   private setLayout(layout: SwimlaneLayout): void {
+    this.btnFlowH.setAttribute('aria-pressed', String(layout === 'flow-horizontal'));
+    this.btnFlowV.setAttribute('aria-pressed', String(layout === 'flow-vertical'));
     this.btnHorizontal.setAttribute('aria-pressed', String(layout === 'horizontal'));
     this.btnVertical.setAttribute('aria-pressed', String(layout === 'vertical'));
     this.canvas.setLayout(layout);
@@ -638,7 +654,9 @@ export class JourneyController {
     if (journey.entityName) {
       badgeRow.appendChild(this.createBadge(`核心实体：${journey.entityName}`, 'is-info'));
     }
-    badgeRow.appendChild(this.createBadge(`${journey.lanes.length} 条泳道`));
+    if (journey.lanes.length > 1) {
+      badgeRow.appendChild(this.createBadge(`${journey.lanes.length} 条泳道`));
+    }
     badgeRow.appendChild(this.createBadge(`${journey.nodes.length} 个环节`));
     if (journey.stale) {
       badgeRow.appendChild(this.createBadge('⚠️ 关联内容已变动', 'is-stale'));
@@ -702,28 +720,32 @@ export class JourneyController {
       card.appendChild(banner);
     }
 
-    // 泳道列表
-    const laneSec = document.createElement('div');
-    laneSec.className = 'biz-read-section';
-    const lTitle = document.createElement('div');
-    lTitle.className = 'inspector-section-title';
-    lTitle.textContent = `参与角色 / 泳道（${journey.lanes.length}）`;
-    laneSec.appendChild(lTitle);
-    const laneList = document.createElement('div');
-    laneList.className = 'journey-lane-chips';
-    for (const lane of journey.lanes) {
-      const chip = document.createElement('div');
-      chip.className = `journey-lane-chip lane-kind-${lane.kind || 'backend'}`;
-      const nameSpan = document.createElement('strong');
-      nameSpan.textContent = lane.label;
-      const kindSpan = document.createElement('span');
-      kindSpan.textContent = lane.kind ? LANE_KIND_LABELS[lane.kind] : '业务泳道';
-      chip.append(nameSpan, kindSpan);
-      if (lane.description) chip.title = lane.description;
-      laneList.appendChild(chip);
+    // 泳道列表（仅在划分了多条泳道或非默认名称时展示，单默认通道下省去冗余占位）
+    const isDefaultSingleLane =
+      journey.lanes.length === 1 && journey.lanes[0].label === '核心流程';
+    if (!isDefaultSingleLane) {
+      const laneSec = document.createElement('div');
+      laneSec.className = 'biz-read-section';
+      const lTitle = document.createElement('div');
+      lTitle.className = 'inspector-section-title';
+      lTitle.textContent = `参与角色 / 泳道（${journey.lanes.length}）`;
+      laneSec.appendChild(lTitle);
+      const laneList = document.createElement('div');
+      laneList.className = 'journey-lane-chips';
+      for (const lane of journey.lanes) {
+        const chip = document.createElement('div');
+        chip.className = `journey-lane-chip lane-kind-${lane.kind || 'backend'}`;
+        const nameSpan = document.createElement('strong');
+        nameSpan.textContent = lane.label;
+        const kindSpan = document.createElement('span');
+        kindSpan.textContent = lane.kind ? LANE_KIND_LABELS[lane.kind] : '业务泳道';
+        chip.append(nameSpan, kindSpan);
+        if (lane.description) chip.title = lane.description;
+        laneList.appendChild(chip);
+      }
+      laneSec.appendChild(laneList);
+      card.appendChild(laneSec);
     }
-    laneSec.appendChild(laneList);
-    card.appendChild(laneSec);
 
     // 环节快速目录
     const nodeSec = document.createElement('div');
@@ -872,8 +894,9 @@ export class JourneyController {
     }
 
     if (node.evidenceNote) {
+      // 使用已定义的阅读备注样式块展示证据说明
       const note = document.createElement('div');
-      note.className = 'biz-evidence-note';
+      note.className = 'biz-read-note';
       note.textContent = `证据备注：${node.evidenceNote}`;
       card.appendChild(note);
     }
@@ -982,13 +1005,15 @@ export class JourneyController {
     this.readPane.appendChild(card);
   }
 
+  /** 创建与功能路线一致的状态胶囊徽章 */
   private createBadge(text: string, extraCls = ''): HTMLSpanElement {
     const span = document.createElement('span');
-    span.className = `biz-badge${extraCls ? ` ${extraCls}` : ''}`;
+    span.className = `status-badge${extraCls ? ` ${extraCls}` : ''}`;
     span.textContent = text;
     return span;
   }
 
+  /** 构建直挂源码锚点卡片：复用统一的单行截断标题、按钮组和内联代码滚动视口 */
   private createCodeRefCard(ref: BusinessCodeRef, renderToken: number): HTMLElement {
     const card = document.createElement('div');
     card.className = 'biz-code-card';
@@ -997,14 +1022,22 @@ export class JourneyController {
     topRow.className = 'biz-code-top';
     const info = document.createElement('div');
     info.className = 'biz-code-info';
+    // 符号名使用单行省略样式并保留 tooltip 完整文本
     const nameEl = document.createElement('div');
-    nameEl.className = 'biz-code-name';
+    nameEl.className = 'biz-code-symbol';
     nameEl.textContent = ref.symbolName;
+    nameEl.title = ref.symbolName;
+    // 文件路径与行号使用等宽截断副标题并保留 tooltip
+    const locText = `${ref.filePath}${ref.line ? `:${ref.line}` : ''}`;
     const locEl = document.createElement('div');
-    locEl.className = 'biz-code-loc';
-    locEl.textContent = `${ref.filePath}${ref.line ? `:${ref.line}` : ''}`;
+    locEl.className = 'list-item-sub';
+    locEl.textContent = locText;
+    locEl.title = locText;
     info.append(nameEl, locEl);
 
+    // 包裹按钮容器防止右侧按钮被长路径文本挤压变形
+    const btns = document.createElement('div');
+    btns.className = 'biz-code-btns';
     const openBtn = document.createElement('button');
     openBtn.type = 'button';
     openBtn.className = 'btn-xs btn-primary';
@@ -1012,18 +1045,26 @@ export class JourneyController {
     openBtn.addEventListener('click', () => {
       void this.callbacks.onOpenFileInEditor(ref.filePath, ref.line);
     });
-    topRow.append(info, openBtn);
+    btns.appendChild(openBtn);
+    topRow.append(info, btns);
     card.appendChild(topRow);
 
-    const previewBox = document.createElement('div');
-    previewBox.className = 'biz-inline-snippet';
-    previewBox.textContent = '正在加载源码片段…';
-    card.appendChild(previewBox);
+    // 外层分割边框 + 内层固定最大高度的独立滚动代码容器
+    const snippetBox = document.createElement('div');
+    snippetBox.className = 'biz-code-snippet-box';
+    const snippetBody = document.createElement('div');
+    snippetBody.className = 'biz-code-snippet-body';
+    const loadingEl = document.createElement('div');
+    loadingEl.className = 'snippet-placeholder';
+    loadingEl.textContent = '正在加载源码片段…';
+    snippetBody.appendChild(loadingEl);
+    snippetBox.appendChild(snippetBody);
+    card.appendChild(snippetBox);
 
     const cacheKey = `${this.activeRepoPath}::${ref.filePath}:${ref.line || 0}`;
     const cached = this.snippetCache.get(cacheKey);
     if (cached) {
-      renderHighlightedSnippet(previewBox, cached);
+      renderHighlightedSnippet(snippetBody, cached);
     } else if (this.activeRepoPath) {
       void this.bridge
         .callTool<CodeSnippetResult>('app_read_code_snippet', {
@@ -1033,13 +1074,17 @@ export class JourneyController {
         })
         .then((snippet) => {
           this.snippetCache.set(cacheKey, snippet);
-          if (renderToken === this.snippetRenderToken && previewBox.isConnected) {
-            renderHighlightedSnippet(previewBox, snippet);
+          if (renderToken === this.snippetRenderToken && snippetBody.isConnected) {
+            renderHighlightedSnippet(snippetBody, snippet);
           }
         })
         .catch(() => {
-          if (renderToken === this.snippetRenderToken && previewBox.isConnected) {
-            previewBox.textContent = '无法加载该片段，点击上方「打开源码」查看';
+          if (renderToken === this.snippetRenderToken && snippetBody.isConnected) {
+            snippetBody.textContent = '';
+            const emptyEl = document.createElement('div');
+            emptyEl.className = 'snippet-placeholder';
+            emptyEl.textContent = '无法加载该片段，点击上方「打开源码」查看';
+            snippetBody.appendChild(emptyEl);
           }
         });
     }
@@ -1185,11 +1230,13 @@ export class JourneyController {
     this.metaOutcome.value = existing?.outcome || '';
     this.metaDesc.value = existing?.description || '';
     this.metaLanes.value = existing
-      ? existing.lanes
-          .map(
-            (l) => `${l.label} | ${l.kind || 'backend'}${l.description ? ` | ${l.description}` : ''}`,
-          )
-          .join('\n')
+      ? existing.lanes.length === 1 && existing.lanes[0].label === '核心流程'
+        ? ''
+        : existing.lanes
+            .map(
+              (l) => `${l.label} | ${l.kind || 'backend'}${l.description ? ` | ${l.description}` : ''}`,
+            )
+            .join('\n')
       : DEFAULT_LANES_TEMPLATE;
 
     this.modalMeta.showModal();
@@ -1370,7 +1417,7 @@ export class JourneyController {
     });
   }
 
-  /** 派发 AI 串联生成跨角色泳道图业务路线指令 */
+  /** 派发 AI 串联生成端到端「整体业务路线」指令（强制整链连通，禁止碎片切块） */
   private async triggerAiDiscoverJourneys(): Promise<void> {
     if (!this.activeRepoPath) {
       this.callbacks.showToast('请先选择或打开一个项目', 'error');
@@ -1380,26 +1427,36 @@ export class JourneyController {
       ? `（多文件夹组合「${this.activeGroup.name}」，成员：${this.activeGroup.folders.map((f) => `${f.alias} -> ${f.path}`).join('；')}）`
       : '';
     const hasFlows = this.featureFlows.length > 0;
+    const hasOldJourneys = this.journeys.length > 0;
     const prompt = [
-      `请用 Dev Atlas 为项目 \`${this.activeRepoPath}\`${groupHint} 梳理并保存端到端「业务路线（跨角色泳道图）」：`,
+      `请用 Dev Atlas 为项目 \`${this.activeRepoPath}\`${groupHint} 梳理并保存端到端「整体业务路线」（不要切分成零散小块）：`,
       '',
       ...(hasFlows
         ? [
-            `1. 当前项目已沉淀 ${this.featureFlows.length} 条功能路线，请先调用 \`atlas_list_business_flows(repoPath="${this.activeRepoPath}", compact=true)\` 与 \`atlas_project_overview(repoPath="${this.activeRepoPath}", includeRouteDetails=false)\` 读取功能清单、发起角色与跨端入口（无需重读全仓源码，仅对跨模块事件/状态流转疑点按需核对源码）；`,
-            '2. 提炼出核心端到端主流程（`category: "main_flow"`）、关键业务实体状态流转（`category: "entity_lifecycle"`）或典型角色旅程（`category: "role_journey"`）；',
-            '3. 为每条主线规划清晰的角色/端泳道 `lanes`（`actor`/`frontend`/`backend`/`async`/`external`/`data`），每个业务环节节点 `nodes` **务必通过 `linkedFlowIds` 关联对应的功能卡片 ID**（纯人工等待或外部回调可用 `nodeKind: "manual"`/`"async"`，未入树的功能可直接填 `codeRefs`），标注 `stateChange` 状态跃迁与异常回退分支 `edges`；',
+            `1. 当前项目已沉淀 ${this.featureFlows.length} 条功能路线，请先调用 \`atlas_list_business_flows(repoPath="${this.activeRepoPath}", compact=true)\` 与 \`atlas_project_overview(repoPath="${this.activeRepoPath}", includeRouteDetails=false)\` 读取全仓功能清单、菜单结构与前置依赖关系；`,
           ]
         : [
-            `1. 先调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}", includeRouteDetails=false)\` 与关键入口源码/调用链（\`atlas_inspect_route\`），弄清系统核心角色、业务实体与跨模块联动主线；`,
-            '2. 提炼核心端到端主流程（`main_flow`）、实体生命周期（`entity_lifecycle`）与角色旅程（`role_journey`），规划角色/端泳道 `lanes`，为可锚定代码的环节填写 `codeRefs`（纯人工/外部步骤可标 `nodeKind: "manual"`），写清 `stateChange` 与分支回环 `edges`；',
+            `1. 先调用 \`atlas_project_overview(repoPath="${this.activeRepoPath}", includeRouteDetails=false)\` 与前端路由/菜单及核心入口（\`atlas_inspect_route\`），弄清系统核心业务脉络与菜单先后依赖；`,
           ]),
-      `4. 调用 \`atlas_save_business_journeys(repoPath="${this.activeRepoPath}", journeys=[...])\` 批量落盘（严禁覆盖未提及的已有路线时请先调 \`atlas_list_business_journeys\` 核对），完成后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 展示。`,
+      '2. **核心串联铁律（整体优先、禁止分块）**：',
+      '   - 必须从「系统怎么从头用到尾」梳理完整整体流程：**前置基础配置**（如机构/人员/队伍/预案/物资/建档）→ **业务发起/上报** → **处理计划/派单** → **作业/执行分流** → **验收/结算/归档闭环**；',
+      '   - **跨菜单打通**：只要上下游存在基础数据依赖或单据/状态衔接，哪怕分属不同一级或二级菜单（例如「设备故障管理」与「作业管理」），必须串进**同一条完整整体流程**，严禁按菜单、微服务或角色拆成 8~10 条碎卡片；',
+      '   - **数量克制**：单主线系统默认输出 **1 条完整全局业务流程**；确实存在互不重叠的独立大业务板块时，最多输出 **1~4 条整体大流程**（统一使用 `category: "main_flow"`），不要为凑分类拆分实体生命周期或角色旅程；',
+      '   - **粒度反代码化**：每个节点代表一个菜单级/业务操作级大环节（如「故障上报」「故障处理计划」「委内/自主/委外作业工单」「故障验收」），严禁把单个接口内部的 `if/else` 校验或字段公式塞进业务路线（实现细节放在「功能路线」，通过 `linkedFlowIds` 挂载）；纯查询/列表菜单（如「故障查询」「工单查询」）不要打断主干，挂进对应操作环节即可；',
+      '   - 用 `stage` 标出业务阶段（如「前置准备」「上报受理」「计划派单」「现场作业」「验收闭环」），`lanes` 与 `laneId` 可省略（系统自动归为统一整体流程；仅当确需切换泳道视角时再按业务阶段或角色选填）。',
+      ...(hasOldJourneys
+        ? [
+            `3. 先调用 \`atlas_list_business_journeys(repoPath="${this.activeRepoPath}", compact=true)\` 检查旧的碎片化路线，确认后调用 \`atlas_save_business_journeys(repoPath="${this.activeRepoPath}", replaceExisting=true, journeys=[...])\` **一次性替换为整链业务流程**，完成后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 展示。`,
+          ]
+        : [
+            `3. 调用 \`atlas_save_business_journeys(repoPath="${this.activeRepoPath}", journeys=[...])\` 保存整体业务路线，完成后调用 \`open_dev_atlas(rootPath="${this.activeRepoPath}", tab="business")\` 展示。`,
+          ]),
     ].join('\n');
 
     await this.sendOrCopyPrompt(
       prompt,
-      '已派发 AI 业务路线串联指令',
-      '复制下方指令发给对话即可生成跨角色业务路线泳道图',
+      '已派发 AI 整体业务流程串联指令',
+      '复制下方指令发给对话即可生成整体业务流程',
     );
   }
 
@@ -1456,6 +1513,8 @@ export class JourneyController {
 
     this.searchInput.addEventListener('input', () => this.renderList());
 
+    this.btnFlowH.addEventListener('click', () => this.setLayout('flow-horizontal'));
+    this.btnFlowV.addEventListener('click', () => this.setLayout('flow-vertical'));
     this.btnHorizontal.addEventListener('click', () => this.setLayout('horizontal'));
     this.btnVertical.addEventListener('click', () => this.setLayout('vertical'));
     this.btnZoomIn.addEventListener('click', () => this.canvas.zoomBy(1.2));
@@ -1554,7 +1613,7 @@ export class JourneyController {
         this.renderList();
         this.renderActiveJourney({ preserveViewport: false });
         this.callbacks.showToast(
-          existing ? '业务路线设置已更新' : '已创建跨角色业务路线',
+          existing ? '业务路线设置已更新' : '已创建整体业务路线',
           'success',
         );
       } catch (err) {

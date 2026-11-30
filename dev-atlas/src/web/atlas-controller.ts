@@ -3183,7 +3183,7 @@ export class AtlasController {
           nameEl.textContent = item.journey.title;
           const jumpEl = document.createElement('span');
           jumpEl.className = 'journey-linked-jump';
-          jumpEl.textContent = '泳道定位 →';
+          jumpEl.textContent = '流程定位 →';
           top.append(nameEl, jumpEl);
 
           const sub = document.createElement('div');

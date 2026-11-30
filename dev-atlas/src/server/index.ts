@@ -583,7 +583,7 @@ const FlowIdSchema = z.object({
   repoPath: z.string().min(1),
   flowId: z.string().min(1),
 });
-// 跨角色泳道图「业务路线」入参校验定义
+// 整体业务流程 / 可选泳道「业务路线」入参校验定义
 const BusinessJourneyLaneSchema = z.object({
   id: z.string().min(1),
   label: z.string().min(1),
@@ -592,7 +592,8 @@ const BusinessJourneyLaneSchema = z.object({
 });
 const BusinessJourneyNodeSchema = z.object({
   id: z.string().min(1),
-  laneId: z.string().min(1),
+  // 泳道 ID 改为可选，整体流程模式下可省略，由存储层自动归入默认通道
+  laneId: z.string().min(1).optional(),
   title: z.string().min(1),
   summary: z.string().min(1),
   nodeKind: z.enum(['start', 'action', 'decision', 'manual', 'async', 'end', 'error']).optional(),
@@ -620,7 +621,8 @@ const SaveBusinessJourneyBaseSchema = z.object({
   trigger: z.string().optional(),
   outcome: z.string().optional(),
   tags: z.array(z.string()).optional(),
-  lanes: z.array(BusinessJourneyLaneSchema).min(1),
+  // 泳道定义改为可选；省略时自动归入单一整体流程通道
+  lanes: z.array(BusinessJourneyLaneSchema).optional(),
   nodes: z.array(BusinessJourneyNodeSchema).min(1),
   edges: z.array(BusinessJourneyEdgeSchema).optional(),
 });
@@ -629,6 +631,8 @@ const SaveBusinessJourneyBatchItemSchema = SaveBusinessJourneyBaseSchema.omit({
 });
 const SaveBusinessJourneysBatchSchema = z.object({
   repoPath: z.string().optional(),
+  // 设为 true 时用本次提交的整体流程替换旧的碎片化业务路线，默认 false 保持增量合并
+  replaceExisting: z.boolean().optional().default(false),
   journeys: z.array(SaveBusinessJourneyBatchItemSchema).min(1).max(20),
 });
 const ListBusinessJourneysSchema = z.object({
@@ -803,32 +807,31 @@ const BUSINESS_FLOW_ITEM_PROPERTIES = {
   },
 };
 
-/** 跨角色泳道图「业务路线」单条与批量保存工具共用的核心字段 JSON Schema */
+/** 整体业务流程「业务路线」单条与批量保存工具共用的核心字段 JSON Schema */
 const BUSINESS_JOURNEY_ITEM_PROPERTIES = {
   id: {
     type: 'string',
     description: '可选：更新已有业务路线时传入原 id（自动保留创建时间并重算直挂源码指纹）',
   },
-  title: { type: 'string', description: '业务路线标题，如「订单下单、审核与履约闭环」' },
-  description: { type: 'string', description: '一句话说明这条业务主线解决的端到端目标' },
+  title: { type: 'string', description: '整体业务路线标题，如「设备故障上报、计划派单到作业验收闭环」' },
+  description: { type: 'string', description: '一句话说明这条整体业务流程从前置准备到闭环的目标' },
   category: {
     type: 'string',
     enum: ['main_flow', 'entity_lifecycle', 'role_journey'],
-    description: '视角分类：main_flow=端到端主流程，entity_lifecycle=实体生命周期，role_journey=角色旅程',
+    description: '视角分类（默认优先使用 main_flow=端到端整体主流程；除非必要，勿拆出多条 entity_lifecycle / role_journey 碎片）',
   },
-  entityName: { type: 'string', description: '可选：围绕的核心业务实体，如「订单」「审批单」' },
+  entityName: { type: 'string', description: '可选：围绕的核心业务实体，如「故障单」「应急任务」' },
   trigger: { type: 'string', description: '可选：业务起点触发条件' },
   outcome: { type: 'string', description: '可选：预期终态结果' },
   tags: { type: 'array', items: { type: 'string' }, description: '可选业务标签' },
   lanes: {
     type: 'array',
-    minItems: 1,
-    description: '角色/系统泳道定义（按从上到下或从左到右顺序排列）',
+    description: '可选：业务角色/阶段泳道定义（整体流程模式可省略，系统自动归入单一整体通道；切忌按微服务或单个页面拆泳道）',
     items: {
       type: 'object',
       properties: {
         id: { type: 'string' },
-        label: { type: 'string', description: '泳道名称，如「用户」「前端页面」「订单服务」「定时任务」' },
+        label: { type: 'string', description: '泳道名称，如「组织与基础准备」「现场作业」「验收归档」' },
         kind: {
           type: 'string',
           enum: ['actor', 'frontend', 'backend', 'async', 'external', 'data'],
@@ -842,21 +845,21 @@ const BUSINESS_JOURNEY_ITEM_PROPERTIES = {
   nodes: {
     type: 'array',
     minItems: 1,
-    description: '泳道上的业务环节节点（支持关联功能卡片、直挂代码锚点或纯人工/外部节点）',
+    description: '整体流程中的业务环节节点（按菜单/业务操作先后依赖串联，可关联功能路线卡片或直挂代码锚点）',
     items: {
       type: 'object',
       properties: {
         id: { type: 'string' },
-        laneId: { type: 'string', description: '所属泳道 ID' },
-        title: { type: 'string', description: '环节名称' },
+        laneId: { type: 'string', description: '可选：所属泳道 ID（省略时自动归入默认整体流程通道）' },
+        title: { type: 'string', description: '环节名称（业务动作级，严禁写单接口 if/else 代码细节）' },
         summary: { type: 'string', description: '环节业务说明' },
         nodeKind: {
           type: 'string',
           enum: ['start', 'action', 'decision', 'manual', 'async', 'end', 'error'],
         },
-        stage: { type: 'string', description: '可选阶段名' },
-        stateChange: { type: 'string', description: '可选状态跃迁，如「待付款 → 已支付」' },
-        rules: { type: 'array', items: { type: 'string' }, description: '关键流转规则或异常条件' },
+        stage: { type: 'string', description: '所属业务阶段（用于整体流程图卡片分组徽标，如「前置准备」「计划派单」「现场作业」「验收闭环」）' },
+        stateChange: { type: 'string', description: '可选状态跃迁，如「已上报 → 待派工 → 已验收」' },
+        rules: { type: 'array', items: { type: 'string' }, description: '关键业务前置依赖或分支流转规则' },
         linkedFlowIds: {
           type: 'array',
           items: { type: 'string' },
@@ -883,7 +886,7 @@ const BUSINESS_JOURNEY_ITEM_PROPERTIES = {
         },
         evidenceNote: { type: 'string' },
       },
-      required: ['id', 'laneId', 'title', 'summary'],
+      required: ['id', 'title', 'summary'],
     },
   },
   edges: {
@@ -908,7 +911,7 @@ const TOOLS = [
     name: 'open_dev_atlas',
     title: 'Dev Atlas',
     description:
-      '打开 Dev Atlas 一体化研发工作台（目录树文件编辑、Markdown 预览、代码调用路线图谱、功能路线思维导图与业务路线跨角色泳道图）；可指定项目根目录、文件或直接定位到某条调用路线。',
+      '打开 Dev Atlas 一体化研发工作台（目录树文件编辑、Markdown 预览、代码调用路线图谱、功能路线思维导图与端到端整体业务路线流程图）；可指定项目根目录、文件或直接定位到某条调用路线。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1217,12 +1220,12 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
-  // -------------------- 跨角色泳道图「业务路线」模型可见工具 --------------------
+  // -------------------- 整体业务流程「业务路线」模型可见工具 --------------------
   {
     name: 'atlas_list_business_journeys',
-    title: '列出已保存的业务路线（跨角色泳道图）',
+    title: '列出已保存的业务路线（整体流程图）',
     description:
-      '读取指定项目在 Dev Atlas「业务路线」中沉淀的跨角色泳道图主线（兼容端到端主流程 main_flow / 实体生命周期 entity_lifecycle / 角色旅程 role_journey），含关联功能联动标脏状态与直挂源码指纹检测；支持 compact=true 仅返回轻量摘要。',
+      '读取指定项目在 Dev Atlas「业务路线」中沉淀的端到端整体业务流程（含跨菜单主流程 main_flow、可选泳道、关联功能联动标脏状态与直挂源码指纹检测）；支持 compact=true 仅返回轻量摘要。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1247,37 +1250,41 @@ const TOOLS = [
   },
   {
     name: 'atlas_save_business_journey',
-    title: '保存单条业务路线（跨角色泳道图）',
+    title: '保存单条业务路线（整体流程图）',
     description:
-      '将端到端跨角色泳道图业务路线保存到 Dev Atlas「业务路线」视图；节点支持通过 linkedFlowIds 挂载功能路线卡片、通过 codeRefs 直挂源码或作为纯人工/外部节点。更新已有路线时传入原 id。',
+      '将端到端整体业务流程保存到 Dev Atlas「业务路线」视图（优先按跨菜单业务先后依赖串联完整主线，lanes 与 laneId 可选）；节点支持通过 linkedFlowIds 挂载功能路线卡片、通过 codeRefs 直挂源码或作为人工环节。更新已有路线时传入原 id。',
     inputSchema: {
       type: 'object',
       properties: {
         repoPath: { type: 'string', description: '可选：所属项目根目录，省略则自动识别当前项目' },
         ...BUSINESS_JOURNEY_ITEM_PROPERTIES,
       },
-      required: ['title', 'description', 'lanes', 'nodes'],
+      required: ['title', 'description', 'nodes'],
       additionalProperties: false,
     },
   },
   {
     name: 'atlas_save_business_journeys',
-    title: '批量保存业务路线（跨角色泳道图）',
+    title: '批量保存业务路线（整体流程图）',
     description:
-      '在跨进程文件锁保护下一次性批量保存多条跨角色泳道图业务路线（最多 20 条），并返回极简进度回执与统计，适合全仓梳理业务主线与实体生命周期。',
+      '在跨进程文件锁保护下批量保存整体业务流程（最多 20 条，通常 1~4 条整体主流程即可，严禁拆成大量碎片小路线）。支持 replaceExisting=true 一次性替换旧的碎片化业务路线，默认 false 保留增量合并语义。',
     inputSchema: {
       type: 'object',
       properties: {
         repoPath: { type: 'string', description: '可选：所属项目根目录，省略则自动识别当前项目' },
+        replaceExisting: {
+          type: 'boolean',
+          description: '可选：设为 true 时用本次提交的整体流程替换原有碎片化业务路线；默认 false 执行增量合并',
+        },
         journeys: {
           type: 'array',
           minItems: 1,
           maxItems: 20,
-          description: '待保存的跨角色业务路线清单（每批最多 20 条）',
+          description: '待保存的整体业务路线清单（通常 1~4 条端到端完整流程，每批最多 20 条）',
           items: {
             type: 'object',
             properties: BUSINESS_JOURNEY_ITEM_PROPERTIES,
-            required: ['title', 'description', 'lanes', 'nodes'],
+            required: ['title', 'description', 'nodes'],
             additionalProperties: false,
           },
         },
@@ -1803,14 +1810,14 @@ const TOOLS = [
   {
     name: 'app_save_business_journey',
     title: '保存业务路线',
-    description: '在界面内创建或更新跨角色泳道图业务路线（仅 UI 内部调用）',
+    description: '在界面内创建或更新整体业务路线（支持可选泳道，仅 UI 内部调用）',
     inputSchema: {
       type: 'object',
       properties: {
         repoPath: { type: 'string' },
         ...BUSINESS_JOURNEY_ITEM_PROPERTIES,
       },
-      required: ['repoPath', 'title', 'description', 'lanes', 'nodes'],
+      required: ['repoPath', 'title', 'description', 'nodes'],
       additionalProperties: false,
     },
     _meta: APP_ONLY_META,
@@ -2030,7 +2037,8 @@ async function main() {
   const engine = new EngineService(flowStore, store);
 
   const server = new Server(
-    { name: 'dev-atlas', version: '1.5.5' },
+    // 同步声明 Dev Atlas v1.5.6 服务版本号
+    { name: 'dev-atlas', version: '1.5.6' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -2887,8 +2895,10 @@ async function main() {
             canonical,
             args.journeys,
             anchoredCommit,
+            { replaceExisting: args.replaceExisting },
           );
-          const summary = `已批量保存 ${result.saved.length} 条跨角色业务路线（当前总计 ${result.stats.total} 条：主流程 ${result.stats.mainFlow}、实体生命周期 ${result.stats.entityLifecycle}、角色旅程 ${result.stats.roleJourney}）。`;
+          const modeHint = args.replaceExisting ? '已替换原有路线并保存' : '已批量保存';
+          const summary = `${modeHint} ${result.saved.length} 条整体业务路线（当前总计 ${result.stats.total} 条：主流程 ${result.stats.mainFlow}、实体生命周期 ${result.stats.entityLifecycle}、角色旅程 ${result.stats.roleJourney}）。`;
           return appJsonResult(result as unknown as Record<string, unknown>, summary);
         }
 
