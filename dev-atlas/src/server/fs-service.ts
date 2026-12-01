@@ -1,9 +1,11 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+
+const execFileAsync = promisify(execFile);
 import type {
   FileReadResult,
   FileStatResult,
@@ -146,24 +148,198 @@ async function resolveTreeEntry(rootPath: string, relPath: string) {
   return { root, selected };
 }
 
-/** 在 Finder 的父窗口里选中右键点击的文件或文件夹。 */
-export async function revealFile(rootPath: string, relPath: string): Promise<void> {
-  if (process.platform !== 'darwin') throw new Error('此功能需要 macOS Finder');
-  const { selected } = await resolveTreeEntry(rootPath, relPath);
-  await promisify(execFile)('/usr/bin/open', ['-R', selected]);
+/**
+ * 按当前操作系统在系统文件管理器中定位并显示目标文件或目录：
+ * - darwin：调用 Finder `-R` 高亮选中目标
+ * - win32：调用 `explorer.exe /select,<absPath>` 打开资源管理器并选中目标
+ * - linux：调用 `xdg-open` 打开目标所在父目录
+ */
+async function revealAbsPath(absPath: string): Promise<void> {
+  if (process.platform === 'darwin') {
+    await execFileAsync('/usr/bin/open', ['-R', absPath]);
+    return;
+  }
+
+  if (process.platform === 'win32') {
+    try {
+      await execFileAsync('explorer.exe', [`/select,${absPath}`]);
+    } catch (err) {
+      // Windows explorer.exe 拉起现有外壳窗口后也常返回退出码 1，仅其余异常时抛出错误
+      const code = (err as { code?: unknown })?.code;
+      if (code !== 1) throw err;
+    }
+    return;
+  }
+
+  if (process.platform === 'linux') {
+    const parentDir = path.dirname(absPath);
+    try {
+      await execFileAsync('xdg-open', [parentDir], { timeout: 10_000 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new Error('未找到 xdg-open，请先安装 xdg-utils 后再在文件管理器中定位');
+      }
+      throw err;
+    }
+    return;
+  }
+
+  throw new Error(`当前系统平台（${process.platform}）暂不支持在文件管理器中定位文件`);
 }
 
-/** 直接写入 macOS 剪贴板，嵌入式面板不需要浏览器剪贴板权限。 */
+/**
+ * 向外部命令的 stdin 写入文本或二进制载荷，并在命令退出时返回结果：
+ * 针对 Linux 剪贴板守护进程（如 xclip / wl-copy），退出码为 0 时直接按 exit 事件完成以避免管道阻塞。
+ */
+function writeStdinToCommand(
+  command: string,
+  args: string[],
+  input: string | Buffer,
+  options?: { env?: NodeJS.ProcessEnv; ignoreStdout?: boolean },
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      env: options?.env ?? process.env,
+      stdio: ['pipe', options?.ignoreStdout ? 'ignore' : 'pipe', 'pipe'],
+    });
+
+    let stderr = '';
+    let settled = false;
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      done(new Error(`执行剪贴板命令超时：${command}`));
+    }, 5000);
+
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on('error', (err) => done(err));
+    // Linux 剪贴板工具常 fork 后台进程维持选区，主进程退出码为 0 即表示写入成功
+    child.on('exit', (code) => {
+      if (options?.ignoreStdout && code === 0) {
+        done();
+      }
+    });
+    child.on('close', (code) => {
+      if (code === 0) {
+        done();
+      } else {
+        const detail = stderr.trim();
+        done(new Error(detail ? `${command} 退出码 ${code}：${detail}` : `${command} 退出码 ${code}`));
+      }
+    });
+
+    if (!child.stdin) {
+      done(new Error(`无法打开命令标准输入：${command}`));
+      return;
+    }
+    child.stdin.on('error', (err) => {
+      // 忽略目标进程提前退出引发的 EPIPE，保留真实 error/close 退出信息
+      if ((err as NodeJS.ErrnoException)?.code !== 'EPIPE') {
+        done(err);
+      }
+    });
+    if (typeof input === 'string') {
+      child.stdin.end(input, 'utf8');
+    } else {
+      child.stdin.end(input);
+    }
+  });
+}
+
+/**
+ * 跨平台写入系统剪贴板（嵌入式 Webview 受限，由服务端直接调用本机剪贴板命令）：
+ * - darwin：`/usr/bin/pbcopy`（UTF-8）
+ * - win32：优先 PowerShell `Set-Clipboard`（经环境变量传递以避免中文/空格转义问题），失败回退 UTF-16LE `clip`
+ * - linux：按序探测 `wl-copy`、`xclip -selection clipboard`、`xsel --clipboard --input`
+ */
+async function writeClipboardText(value: string): Promise<void> {
+  if (process.platform === 'darwin') {
+    await writeStdinToCommand('/usr/bin/pbcopy', [], value, {
+      env: { ...process.env, LC_ALL: 'en_US.UTF-8' },
+    });
+    return;
+  }
+
+  if (process.platform === 'win32') {
+    try {
+      await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-STA',
+          '-Command',
+          'Set-Clipboard -Value $env:DEV_ATLAS_CLIPBOARD',
+        ],
+        {
+          env: { ...process.env, DEV_ATLAS_CLIPBOARD: value },
+          timeout: 5000,
+        },
+      );
+      return;
+    } catch {
+      // PowerShell 不可用或受限时回退带 UTF-16LE BOM 的 clip.exe，防止中文乱码
+      await writeStdinToCommand('clip', [], Buffer.from(`\uFEFF${value}`, 'utf16le'));
+      return;
+    }
+  }
+
+  if (process.platform === 'linux') {
+    const candidates: Array<{ cmd: string; args: string[] }> = [
+      { cmd: 'wl-copy', args: [] },
+      { cmd: 'xclip', args: ['-selection', 'clipboard'] },
+      { cmd: 'xsel', args: ['--clipboard', '--input'] },
+    ];
+    let allMissing = true;
+    const errors: string[] = [];
+
+    for (const candidate of candidates) {
+      try {
+        await writeStdinToCommand(candidate.cmd, candidate.args, value, { ignoreStdout: true });
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOENT') {
+          allMissing = false;
+        }
+        errors.push(`${candidate.cmd}: ${(err as Error)?.message || String(err)}`);
+      }
+    }
+
+    if (allMissing) {
+      throw new Error(
+        '未检测到可用的 Linux 剪贴板工具，请安装以下任一工具后重试：wl-clipboard（wl-copy）、xclip 或 xsel',
+      );
+    }
+    throw new Error(
+      `写入 Linux 剪贴板失败（请确认已安装 wl-clipboard / xclip / xsel 且图形会话可用）：${errors.join('；')}`,
+    );
+  }
+
+  throw new Error(`当前系统平台（${process.platform}）暂不支持写入系统剪贴板`);
+}
+
+/** 在系统文件管理器中定位右键点击的文件或文件夹。 */
+export async function revealFile(rootPath: string, relPath: string): Promise<void> {
+  const { selected } = await resolveTreeEntry(rootPath, relPath);
+  await revealAbsPath(selected);
+}
+
+/** 直接写入系统剪贴板，嵌入式面板不需要浏览器剪贴板权限。 */
 export async function copyEntryPath(rootPath: string, relPath: string, format: 'absolute' | 'relative'): Promise<void> {
-  if (process.platform !== 'darwin') throw new Error('此功能需要 macOS 剪贴板');
   const { root, selected } = await resolveTreeEntry(rootPath, relPath);
   const value = format === 'absolute' ? selected : toPosixRel(path.relative(root, selected));
-  await new Promise<void>((resolve, reject) => {
-    const child = execFile('/usr/bin/pbcopy', { env: { ...process.env, LC_ALL: 'en_US.UTF-8' } },
-      error => error ? reject(error) : resolve());
-    // 以 UTF-8 原样传入标准输入，保留空格和中文，末尾不添加换行。
-    child.stdin!.on('error', reject).end(value, 'utf8');
-  });
+  await writeClipboardText(value);
 }
 
 /** 列出单个目录下的直属子节点（目录优先，按名称不区分大小写排序） */
@@ -223,17 +399,232 @@ export async function listDir(
   return entries;
 }
 
-/** 在项目内按路径或文本内容做受限广度优先搜索，默认保留路径搜索行为。 */
+interface RgMatchCandidate {
+  rawPath: string;
+  lineNumber: number;
+  lineText: string;
+}
+
+/** 统一排序检索命中项：文件名直接命中的排在前面，其次目录/文件，再按路径与行号排序 */
+function sortSearchHits(hits: SearchHit[], needle: string): SearchHit[] {
+  hits.sort((a, b) => {
+    const aNameMatch = a.name.toLowerCase().includes(needle) ? 0 : 1;
+    const bNameMatch = b.name.toLowerCase().includes(needle) ? 0 : 1;
+    if (aNameMatch !== bNameMatch) return aNameMatch - bNameMatch;
+    if (a.isDir !== b.isDir) return a.isDir ? 1 : -1;
+    const relCmp = a.relPath.localeCompare(b.relPath, undefined, { sensitivity: 'base' });
+    if (relCmp !== 0) return relCmp;
+    return (a.line ?? 0) - (b.line ?? 0);
+  });
+  return hits;
+}
+
+/** 解析单行 `rg --json` 输出，提取命中路径、行号与去除行尾换行符的文本行 */
+function parseRgJsonLine(line: string, matches: RgMatchCandidate[]): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object') return;
+  const record = parsed as {
+    type?: string;
+    data?: {
+      path?: { text?: string };
+      line_number?: number;
+      lines?: { text?: string; bytes?: string };
+    };
+  };
+  if (record.type !== 'match' || !record.data) return;
+
+  const rawPath = record.data.path?.text;
+  const lineNumber = record.data.line_number;
+  if (!rawPath || typeof lineNumber !== 'number') return;
+
+  let lineText = '';
+  if (typeof record.data.lines?.text === 'string') {
+    lineText = record.data.lines.text;
+  } else if (typeof record.data.lines?.bytes === 'string') {
+    lineText = Buffer.from(record.data.lines.bytes, 'base64').toString('utf8');
+  }
+  // 去掉 rg 保留的行尾换行符，使摘要截取行为与 Node 扫描完全一致
+  lineText = lineText.replace(/(?:\r\n|\r|\n)$/, '');
+  matches.push({ rawPath, lineNumber, lineText });
+}
+
+/**
+ * 优先调用本机 `rg`（ripgrep）执行全仓全文检索：
+ * - 固定字符串大小写不敏感匹配，单文件上限 2 MiB、单文件/全局最多 200 条命中、5 秒超时
+ * - 当本机缺少 `rg` 或执行失败时返回 `null`，由调用方回退到轻量 Node 扫描
+ */
+async function searchContentWithRipgrep(
+  realRoot: string,
+  trimmedQuery: string,
+  needle: string,
+  showIgnored: boolean,
+): Promise<SearchResults | null> {
+  const rgArgs = [
+    '--json',
+    '--line-number',
+    '--ignore-case',
+    '--fixed-strings',
+    '--max-filesize',
+    String(MAX_FILE_BYTES),
+    '--max-count',
+    String(SEARCH_MAX_HITS),
+  ];
+
+  if (showIgnored) {
+    rgArgs.push('--no-ignore', '--hidden');
+  } else {
+    for (const ignored of DEFAULT_IGNORED_NAMES) {
+      rgArgs.push('--glob', `!${ignored}`);
+    }
+  }
+  // 使用 `--` 隔断选项解析，避免 `-` 开头的查询字符串被当作 rg 参数
+  rgArgs.push('--', trimmedQuery, '.');
+
+  const rawRun = await new Promise<{
+    code: number | null;
+    timedOut: boolean;
+    stoppedForLimit: boolean;
+    spawnFailed: boolean;
+    matches: RgMatchCandidate[];
+  }>((resolve) => {
+    const matches: RgMatchCandidate[] = [];
+    let stdoutBuf = '';
+    let stoppedForLimit = false;
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (code: number | null, spawnFailed: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (stdoutBuf.trim()) {
+        parseRgJsonLine(stdoutBuf, matches);
+      }
+      resolve({ code, timedOut, stoppedForLimit, spawnFailed, matches });
+    };
+
+    const child = execFile('rg', rgArgs, { cwd: realRoot });
+    // 不传回调以流式读取 stdout，避免超大单行 JSON 触发默认 maxBuffer 限制
+    child.stdin?.end();
+    child.stderr?.resume();
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+    }, 5000);
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdoutBuf += chunk;
+      let nl = stdoutBuf.indexOf('\n');
+      while (nl !== -1) {
+        const line = stdoutBuf.slice(0, nl);
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (line.trim()) {
+          parseRgJsonLine(line, matches);
+          // 预留少量余量，防止少数记录被路径防逃逸校验过滤后条数不足
+          if (matches.length >= SEARCH_MAX_HITS + 32 && !stoppedForLimit) {
+            stoppedForLimit = true;
+            child.kill('SIGTERM');
+          }
+        }
+        nl = stdoutBuf.indexOf('\n');
+      }
+    });
+
+    child.on('error', () => {
+      finish(null, true);
+    });
+    child.on('close', (code) => {
+      finish(code, false);
+    });
+  });
+
+  if (rawRun.spawnFailed) {
+    return null;
+  }
+
+  // rg 退出码 1 表示正常扫描结束且无命中，直接返回空集无需再跑 Node 扫描
+  if (rawRun.code === 1 && !rawRun.timedOut && !rawRun.stoppedForLimit && rawRun.matches.length === 0) {
+    return { hits: [], truncated: false };
+  }
+
+  // 非正常退出且无可用命中时回退 Node 扫描（兼容旧版或异常 rg 环境）
+  if (rawRun.code !== 0 && !rawRun.timedOut && !rawRun.stoppedForLimit && rawRun.matches.length === 0) {
+    return null;
+  }
+
+  // 对命中文件路径逐一做词法与 realpath 双重校验，严防符号链接逃逸根目录
+  const pathSafeCache = new Map<string, boolean>();
+  const hits: SearchHit[] = [];
+  let totalValid = 0;
+
+  for (const item of rawRun.matches) {
+    const absPath = path.resolve(realRoot, item.rawPath);
+    if (!isInsideRoot(realRoot, absPath)) continue;
+
+    let isSafe = pathSafeCache.get(absPath);
+    if (isSafe === undefined) {
+      const realFile = await fs.realpath(absPath).catch(() => null);
+      isSafe = Boolean(realFile && isInsideRoot(realRoot, realFile));
+      pathSafeCache.set(absPath, isSafe);
+    }
+    if (!isSafe) continue;
+
+    const relPath = toPosixRel(path.relative(realRoot, absPath));
+    if (!relPath) continue;
+
+    totalValid += 1;
+    if (hits.length >= SEARCH_MAX_HITS) continue;
+
+    const at = item.lineText.toLowerCase().indexOf(needle);
+    const start = at >= 0 ? Math.max(0, at - 32) : 0;
+    hits.push({
+      name: path.basename(relPath),
+      relPath,
+      isDir: false,
+      line: item.lineNumber,
+      excerpt: (start ? '…' : '') + item.lineText.slice(start, start + 180),
+    });
+  }
+
+  const truncated =
+    rawRun.timedOut ||
+    rawRun.stoppedForLimit ||
+    totalValid > SEARCH_MAX_HITS ||
+    hits.length >= SEARCH_MAX_HITS;
+
+  return {
+    hits: sortSearchHits(hits, needle),
+    truncated,
+  };
+}
+
+/** 在项目内按路径或文本内容做受限检索，内容模式优先使用本机 `rg` 并支持无 SHA-256 的轻量 Node 回退。 */
 export async function searchFiles(
   rootPath: string,
   query: string,
   showIgnored = false,
   mode: 'path' | 'content' = 'path',
 ): Promise<SearchResults> {
-  const needle = query.trim().toLowerCase();
+  const trimmedQuery = query.trim();
+  const needle = trimmedQuery.toLowerCase();
   if (!needle) return { hits: [], truncated: false };
 
   const realRoot = await resolveRootDir(rootPath);
+
+  if (mode === 'content') {
+    const rgResult = await searchContentWithRipgrep(realRoot, trimmedQuery, needle, showIgnored);
+    if (rgResult !== null) {
+      return rgResult;
+    }
+  }
+
   const hits: SearchHit[] = [];
   const queue: Array<{ dir: string; depth: number }> = [{ dir: realRoot, depth: 0 }];
   let visited = 0;
@@ -254,7 +645,9 @@ export async function searchFiles(
     }
 
     for (const dirent of dirents) {
-      if (mode === 'content' && Date.now() >= deadline) return { hits, truncated: true };
+      if (mode === 'content' && Date.now() >= deadline) {
+        return { hits: sortSearchHits(hits, needle), truncated: true };
+      }
       if (visited >= SEARCH_MAX_VISITED || hits.length >= SEARCH_MAX_HITS) break;
       if (!showIgnored && DEFAULT_IGNORED_NAMES.has(dirent.name)) continue;
 
@@ -278,19 +671,28 @@ export async function searchFiles(
       const rel = toPosixRel(path.relative(realRoot, fullPath));
       if (mode === 'content' && dirent.isFile()) {
         try {
-          const size = (await fs.stat(fullPath)).size;
-          if (size > MAX_FILE_BYTES) continue;
-          if (bytesScanned + size > byteBudget) return { hits, truncated: true };
-          bytesScanned += size;
-          const file = await readFileSafe(realRoot, rel);
-          if (file.isBinary || file.tooLarge) continue;
-          const lines = file.content.split(/\r\n|[\n\r]/);
+          const st = await fs.stat(fullPath);
+          if (!st.isFile() || st.size > MAX_FILE_BYTES) continue;
+          if (bytesScanned + st.size > byteBudget) {
+            return { hits: sortSearchHits(hits, needle), truncated: true };
+          }
+          bytesScanned += st.size;
+          // 轻量 Node 回退路径仅做前 8 KiB 二进制判断与 UTF-8 解码，跳过 readFileSafe 与 SHA-256 计算
+          const buf = await fs.readFile(fullPath);
+          if (looksLikeBinary(buf)) continue;
+          const content = buf.toString('utf8');
+          const lines = content.split(/\r\n|[\n\r]/);
           for (const [index, line] of lines.entries()) {
             const at = line.toLowerCase().indexOf(needle);
             if (at < 0) continue;
             const start = Math.max(0, at - 32);
-            hits.push({ name: dirent.name, relPath: rel, isDir: false, line: index + 1,
-              excerpt: (start ? '…' : '') + line.slice(start, start + 180) });
+            hits.push({
+              name: dirent.name,
+              relPath: rel,
+              isDir: false,
+              line: index + 1,
+              excerpt: (start ? '…' : '') + line.slice(start, start + 180),
+            });
             if (hits.length >= SEARCH_MAX_HITS) break;
           }
         } catch {
@@ -308,16 +710,10 @@ export async function searchFiles(
     }
   }
 
-  // 文件名直接命中的排在前面，再按路径长度和字典序排序
-  hits.sort((a, b) => {
-    const aNameMatch = a.name.toLowerCase().includes(needle) ? 0 : 1;
-    const bNameMatch = b.name.toLowerCase().includes(needle) ? 0 : 1;
-    if (aNameMatch !== bNameMatch) return aNameMatch - bNameMatch;
-    if (a.isDir !== b.isDir) return a.isDir ? 1 : -1;
-    return a.relPath.localeCompare(b.relPath, undefined, { sensitivity: 'base' });
-  });
-
-  return { hits, truncated: truncated || visited >= SEARCH_MAX_VISITED || hits.length >= SEARCH_MAX_HITS };
+  return {
+    hits: sortSearchHits(hits, needle),
+    truncated: truncated || visited >= SEARCH_MAX_VISITED || hits.length >= SEARCH_MAX_HITS,
+  };
 }
 
 /** 读取文件内容并计算 SHA-256 摘要，用于后续外部修改冲突检测 */
@@ -561,13 +957,7 @@ export async function searchFilesForGroup(
     }
   }
 
-  mergedHits.sort((a, b) => {
-    const aNameMatch = a.name.toLowerCase().includes(needle) ? 0 : 1;
-    const bNameMatch = b.name.toLowerCase().includes(needle) ? 0 : 1;
-    if (aNameMatch !== bNameMatch) return aNameMatch - bNameMatch;
-    if (a.isDir !== b.isDir) return a.isDir ? 1 : -1;
-    return a.relPath.localeCompare(b.relPath, undefined, { sensitivity: 'base' });
-  });
+  sortSearchHits(mergedHits, needle);
 
   if (mergedHits.length > SEARCH_MAX_HITS) {
     truncated = true;
@@ -663,38 +1053,29 @@ export async function mutateFsForGroup(
   };
 }
 
-/** 在 macOS Finder 中定位组合项目中的成员文件夹或内部条目 */
+/** 在系统文件管理器中定位组合项目中的成员文件夹或内部条目 */
 export async function revealFileForGroup(
   members: ResolvedGroupMember[],
   relPath: string,
 ): Promise<void> {
-  if (process.platform !== 'darwin') throw new Error('此功能需要 macOS Finder');
   const { member, innerRelPath } = splitGroupRelPath(members, relPath);
   if (!innerRelPath) {
-    await promisify(execFile)('/usr/bin/open', ['-R', member.realPath]);
+    await revealAbsPath(member.realPath);
     return;
   }
   await revealFile(member.realPath, innerRelPath);
 }
 
-/** 在组合项目中复制相对路径（含 <alias>/ 前缀）或真实磁盘绝对路径到 macOS 剪贴板 */
+/** 在组合项目中复制相对路径（含 <alias>/ 前缀）或真实磁盘绝对路径到系统剪贴板 */
 export async function copyEntryPathForGroup(
   members: ResolvedGroupMember[],
   relPath: string,
   format: 'absolute' | 'relative',
 ): Promise<void> {
-  if (process.platform !== 'darwin') throw new Error('此功能需要 macOS 剪贴板');
   const { member, innerRelPath } = splitGroupRelPath(members, relPath);
   if (!innerRelPath) {
     const value = format === 'absolute' ? member.realPath : member.alias;
-    await new Promise<void>((resolve, reject) => {
-      const child = execFile(
-        '/usr/bin/pbcopy',
-        { env: { ...process.env, LC_ALL: 'en_US.UTF-8' } },
-        (error) => (error ? reject(error) : resolve()),
-      );
-      child.stdin!.on('error', reject).end(value, 'utf8');
-    });
+    await writeClipboardText(value);
     return;
   }
   if (format === 'absolute') {
@@ -703,12 +1084,5 @@ export async function copyEntryPathForGroup(
   }
   const safe = await resolveSafePath(member.realPath, innerRelPath);
   const value = joinMemberRelPath(member.alias, safe.relPath);
-  await new Promise<void>((resolve, reject) => {
-    const child = execFile(
-      '/usr/bin/pbcopy',
-      { env: { ...process.env, LC_ALL: 'en_US.UTF-8' } },
-      (error) => (error ? reject(error) : resolve()),
-    );
-    child.stdin!.on('error', reject).end(value, 'utf8');
-  });
+  await writeClipboardText(value);
 }
