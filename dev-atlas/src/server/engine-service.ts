@@ -1,5 +1,4 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -49,6 +48,7 @@ import {
   type GitNexusBackend,
   type LoadedGitNexus,
 } from './gitnexus-loader.js';
+import { inspectGitWorkingTree, ScanManager } from './scan-manager.js';
 import type { StateStore } from './state-store.js';
 import {
   buildGroupRef,
@@ -64,7 +64,6 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const MAX_SCAN_LOGS = 60;
 /** 单次目录查询返回的最大执行流条数（配合前端懒渲染避免卡顿） */
 const MAX_CATALOG_PROCESSES = 5000;
 /** 入口文件反查上限（按每条执行流最多命中 step 0/1 两条边预留充足余量） */
@@ -238,30 +237,6 @@ async function calcDirSizeBytes(dirPath: string): Promise<number> {
   return total;
 }
 
-/** 读取本地仓库当前 Git HEAD commit 及是否存在未提交改动 */
-async function inspectGitWorkingTree(
-  repoPath: string,
-): Promise<{ headCommit?: string; isDirty: boolean; commitsBehind: number }> {
-  try {
-    const { stdout: headOut } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
-      cwd: repoPath,
-      timeout: 3000,
-    });
-    const headCommit = headOut.trim() || undefined;
-    const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain'], {
-      cwd: repoPath,
-      timeout: 3000,
-    });
-    return {
-      headCommit,
-      isDirty: statusOut.trim().length > 0,
-      commitsBehind: 0,
-    };
-  } catch {
-    return { isDirty: false, commitsBehind: 0 };
-  }
-}
-
 /** 计算自 indexedCommit 以来新增的提交数 */
 async function countCommitsSince(repoPath: string, indexedCommit: string): Promise<number> {
   if (!indexedCommit) return 0;
@@ -325,14 +300,18 @@ function mergeCatalogRoutes(pairedData: { backendRoutes: RouteSummary[]; fronten
 export class EngineService {
   private readonly flowStore: FlowStore;
   private readonly stateStore?: StateStore;
+  private readonly scanManager: ScanManager;
   private backend: GitNexusBackend | null = null;
   private backendInitPromise: Promise<GitNexusBackend> | null = null;
-  private readonly scanJobs = new Map<string, ScanJob>();
-  private readonly scanProcesses = new Map<string, ChildProcess>();
 
   constructor(flowStore: FlowStore, stateStore?: StateStore) {
     this.flowStore = flowStore;
     this.stateStore = stateStore;
+    // 将后台扫描任务队列与子进程管理委托给 ScanManager，保持引擎职责聚焦于图谱查询与跨端配对
+    this.scanManager = new ScanManager({
+      disposeBackend: () => this.disposeBackend(),
+      resolveGroupContext: (repoPath) => this.resolveGroupContext(repoPath),
+    });
   }
 
   /** 若传入组合项目标识 group:<id>，解析其配置与成员目录信息 */
@@ -468,16 +447,6 @@ export class EngineService {
         return path.resolve(repoPath);
       }
     }
-  }
-
-  /** 确认本地存在目录且不指向文件系统根，用于扫描前置检查 */
-  private async assertExistingDirectory(targetPath: string): Promise<string> {
-    const resolved = path.resolve(targetPath);
-    const stat = await fs.stat(resolved).catch(() => null);
-    if (!stat || !stat.isDirectory()) {
-      throw new Error(`目标目录不存在或不是文件夹：${resolved}`);
-    }
-    return fs.realpath(resolved);
   }
 
   /** 查询当前仓库在 GitNexus 注册表中的最新 commit（组合项目聚合各成员 commit 摘要） */
@@ -744,12 +713,12 @@ export class EngineService {
 
   /** 返回所有仍在内存中追踪的扫描任务 */
   listScanJobs(): ScanJob[] {
-    return Array.from(this.scanJobs.values()).sort((a, b) => b.startedAt - a.startedAt);
+    return this.scanManager.listScanJobs();
   }
 
   /** 查询单个扫描任务快照 */
   getScanJob(jobId: string): ScanJob | null {
-    return this.scanJobs.get(jobId) ?? null;
+    return this.scanManager.getScanJob(jobId);
   }
 
   /**
@@ -757,311 +726,12 @@ export class EngineService {
    * 若传入组合标识 `group:<id>`，则串行补齐/重建各成员文件夹的独立索引。
    */
   async startScanJob(rawRepoPath: string, force = false): Promise<ScanJob> {
-    if (isGroupRef(rawRepoPath)) {
-      return this.startGroupScanJob(rawRepoPath, force);
-    }
-
-    const repoPath = await this.assertExistingDirectory(rawRepoPath);
-    const gn = await loadGitNexus();
-    const canonical = gn.repoManager.canonicalizePath(repoPath);
-
-    for (const job of this.scanJobs.values()) {
-      if (job.repoPath === canonical && (job.status === 'queued' || job.status === 'running')) {
-        return job;
-      }
-    }
-
-    // 若非 git 仓库，gitnexus 默认可能会向上探测，非 git 目录需加 --skip-git
-    const hasGit = await fs
-      .stat(path.join(canonical, '.git'))
-      .then(() => true)
-      .catch(() => false);
-
-    // 启动前先释放当前持有的 LadybugDB 连接锁
-    await this.disposeBackend();
-
-    const jobId = randomUUID();
-    const job: ScanJob = {
-      id: jobId,
-      repoPath: canonical,
-      repoName: path.basename(canonical) || canonical,
-      force,
-      status: 'running',
-      percent: 5,
-      phase: '准备启动 GitNexus 引擎…',
-      logs: [`开始扫描：${canonical}${force ? '（强制全量重建）' : ''}`],
-      startedAt: Date.now(),
-    };
-    this.scanJobs.set(jobId, job);
-
-    const args = [gn.cliEntryPath, 'analyze', '--index-only'];
-    if (force) args.push('--force');
-    if (!hasGit) args.push('--skip-git');
-    args.push(canonical);
-
-    const child = spawn(process.execPath, args, {
-      cwd: canonical,
-      env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    this.scanProcesses.set(jobId, child);
-
-    const pushOutput = (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      const lines = text
-        .split(/[\r\n]+/)
-        .map((line) => line.replace(/\x1b\[[0-9;]*m/g, '').trim())
-        .filter(Boolean);
-      for (const line of lines) {
-        job.logs.push(line);
-        if (job.logs.length > MAX_SCAN_LOGS) {
-          job.logs.splice(0, job.logs.length - MAX_SCAN_LOGS);
-        }
-        const pctMatch = line.match(/(\d{1,3})%/);
-        if (pctMatch) {
-          const parsedPct = Number.parseInt(pctMatch[1], 10);
-          if (Number.isFinite(parsedPct)) {
-            job.percent = Math.max(job.percent, Math.min(98, parsedPct));
-          }
-        }
-        if (/parsing|extract/i.test(line)) {
-          job.phase = '正在解析源码 AST 与符号关系…';
-          job.percent = Math.max(job.percent, 25);
-        } else if (/communit|cluster/i.test(line)) {
-          job.phase = '正在聚类功能模块与执行流…';
-          job.percent = Math.max(job.percent, 65);
-        } else if (/ladybug|database|writing|graph/i.test(line)) {
-          job.phase = '正在写入本地图数据库…';
-          job.percent = Math.max(job.percent, 82);
-        } else if (/up to date|complete|indexed/i.test(line)) {
-          job.phase = '索引已就绪';
-          job.percent = Math.max(job.percent, 95);
-        }
-      }
-    };
-
-    child.stdout?.on('data', pushOutput);
-    child.stderr?.on('data', pushOutput);
-
-    child.on('error', (err) => {
-      this.scanProcesses.delete(jobId);
-      if (job.status === 'cancelled') return;
-      job.status = 'failed';
-      job.error = err.message;
-      job.phase = '扫描进程启动失败';
-      job.finishedAt = Date.now();
-    });
-
-    child.on('close', (code) => {
-      this.scanProcesses.delete(jobId);
-      if (job.status === 'cancelled') return;
-      if (code === 0) {
-        job.status = 'completed';
-        job.percent = 100;
-        job.phase = '扫描完成';
-        job.finishedAt = Date.now();
-      } else {
-        job.status = 'failed';
-        job.phase = `扫描失败（退出码 ${code ?? 'unknown'}）`;
-        job.error = job.logs[job.logs.length - 1] || job.phase;
-        job.finishedAt = Date.now();
-      }
-    });
-
-    return job;
-  }
-
-  /** 为组合项目串行扫描各个有效成员文件夹，增量模式下跳过索引已最新的成员 */
-  private async startGroupScanJob(rawGroupRef: string, force = false): Promise<ScanJob> {
-    const ctx = await this.resolveGroupContext(rawGroupRef);
-    if (!ctx) {
-      throw new Error(`无效的组合项目标识：${rawGroupRef}`);
-    }
-
-    for (const existing of this.scanJobs.values()) {
-      if (
-        existing.repoPath === ctx.groupRef &&
-        (existing.status === 'queued' || existing.status === 'running')
-      ) {
-        return existing;
-      }
-    }
-
-    const validMembers = ctx.members.filter((m) => m.exists);
-    if (validMembers.length === 0) {
-      throw new Error(`组合项目「${ctx.group.name}」中没有可用的有效文件夹`);
-    }
-
-    const gn = await loadGitNexus();
-    await this.disposeBackend();
-
-    const jobId = randomUUID();
-    const job: ScanJob = {
-      id: jobId,
-      repoPath: ctx.groupRef,
-      repoName: ctx.group.name,
-      force,
-      status: 'running',
-      percent: 5,
-      phase: `准备扫描 ${validMembers.length} 个成员文件夹…`,
-      logs: [`开始组合扫描：${ctx.group.name}（共 ${validMembers.length} 个文件夹）`],
-      startedAt: Date.now(),
-    };
-    this.scanJobs.set(jobId, job);
-
-    const pushLog = (line: string) => {
-      job.logs.push(line);
-      if (job.logs.length > MAX_SCAN_LOGS) {
-        job.logs.splice(0, job.logs.length - MAX_SCAN_LOGS);
-      }
-    };
-
-    const runOneMember = (
-      member: ResolvedGroupMember,
-      index: number,
-      total: number,
-    ): Promise<number> => {
-      return new Promise((resolve, reject) => {
-        const canonicalMember = gn.repoManager.canonicalizePath(member.realPath);
-        void fs
-          .stat(path.join(canonicalMember, '.git'))
-          .then(() => true)
-          .catch(() => false)
-          .then((hasGit) => {
-            // 外部 cancelScanJob 可能在异步间隙修改 job.status，用类型标注读取最新状态
-            if ((job.status as string) === 'cancelled') {
-              resolve(0);
-              return;
-            }
-            const args = [gn.cliEntryPath, 'analyze', '--index-only'];
-            if (force) args.push('--force');
-            if (!hasGit) args.push('--skip-git');
-            args.push(canonicalMember);
-
-            const child = spawn(process.execPath, args, {
-              cwd: canonicalMember,
-              env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
-              stdio: ['ignore', 'pipe', 'pipe'],
-            });
-            this.scanProcesses.set(jobId, child);
-
-            const basePct = Math.round((index / total) * 90) + 5;
-            const spanPct = Math.max(5, Math.round(90 / total));
-
-            const handleData = (chunk: Buffer) => {
-              const lines = chunk
-                .toString('utf8')
-                .split(/[\r\n]+/)
-                .map((line) => line.replace(/\x1b\[[0-9;]*m/g, '').trim())
-                .filter(Boolean);
-              for (const line of lines) {
-                pushLog(`[${member.alias}] ${line}`);
-                const pctMatch = line.match(/(\d{1,3})%/);
-                if (pctMatch) {
-                  const subPct = Math.min(100, Number.parseInt(pctMatch[1], 10));
-                  if (Number.isFinite(subPct)) {
-                    job.percent = Math.max(
-                      job.percent,
-                      Math.min(98, basePct + Math.round((subPct / 100) * spanPct)),
-                    );
-                  }
-                }
-                if (/parsing|extract/i.test(line)) {
-                  job.phase = `[${index + 1}/${total}] ${member.alias}：正在解析源码 AST…`;
-                } else if (/communit|cluster/i.test(line)) {
-                  job.phase = `[${index + 1}/${total}] ${member.alias}：正在聚类模块与执行流…`;
-                } else if (/ladybug|database|writing|graph/i.test(line)) {
-                  job.phase = `[${index + 1}/${total}] ${member.alias}：正在写入图数据库…`;
-                }
-              }
-            };
-
-            child.stdout?.on('data', handleData);
-            child.stderr?.on('data', handleData);
-            child.on('error', (err) => {
-              this.scanProcesses.delete(jobId);
-              reject(err);
-            });
-            child.on('close', (code) => {
-              this.scanProcesses.delete(jobId);
-              resolve(code ?? 1);
-            });
-          });
-      });
-    };
-
-    void (async () => {
-      try {
-        const registry = await gn.repoManager.readRegistry().catch(() => []);
-        for (let i = 0; i < validMembers.length; i += 1) {
-          if ((job.status as string) === 'cancelled') return;
-          const member = validMembers[i];
-          const canonicalMember = gn.repoManager.canonicalizePath(member.realPath);
-          const regHit = registry.find(
-            (e) => gn.repoManager.canonicalizePath(e.path) === canonicalMember,
-          );
-          const hasStorage = await fs
-            .stat(regHit?.storagePath || gn.repoManager.getStoragePath(canonicalMember))
-            .then((s) => s.isDirectory())
-            .catch(() => false);
-
-          // 非强制模式下，已最新且无未提交改动的成员直接跳过以加快组合补扫
-          if (!force && hasStorage && regHit?.lastCommit) {
-            const gitInfo = await inspectGitWorkingTree(canonicalMember);
-            if (gitInfo.headCommit && gitInfo.headCommit === regHit.lastCommit && !gitInfo.isDirty) {
-              pushLog(`[跳过已最新] ${member.alias} (${canonicalMember})`);
-              job.percent = Math.max(
-                job.percent,
-                Math.min(96, Math.round(((i + 1) / validMembers.length) * 90) + 5),
-              );
-              continue;
-            }
-          }
-
-          job.phase = `[${i + 1}/${validMembers.length}] 正在扫描 ${member.alias}…`;
-          pushLog(`[${i + 1}/${validMembers.length}] 开始扫描：${member.alias} (${canonicalMember})`);
-          await this.disposeBackend();
-          const exitCode = await runOneMember(member, i, validMembers.length);
-          if ((job.status as string) === 'cancelled') return;
-          if (exitCode !== 0) {
-            job.status = 'failed';
-            job.phase = `${member.alias} 扫描失败（退出码 ${exitCode}）`;
-            job.error = job.logs[job.logs.length - 1] || job.phase;
-            job.finishedAt = Date.now();
-            return;
-          }
-        }
-        job.status = 'completed';
-        job.percent = 100;
-        job.phase = '全部成员索引已就绪';
-        job.finishedAt = Date.now();
-      } catch (err) {
-        if ((job.status as string) === 'cancelled') return;
-        job.status = 'failed';
-        job.error = err instanceof Error ? err.message : String(err);
-        job.phase = '组合扫描启动失败';
-        job.finishedAt = Date.now();
-      }
-    })();
-
-    return job;
+    return this.scanManager.startScanJob(rawRepoPath, force);
   }
 
   /** 取消正在运行的后台扫描任务 */
   cancelScanJob(jobId: string): ScanJob | null {
-    const job = this.scanJobs.get(jobId);
-    if (!job) return null;
-    const child = this.scanProcesses.get(jobId);
-    if (job.status === 'running' || job.status === 'queued') {
-      job.status = 'cancelled';
-      job.phase = '已手动取消扫描';
-      job.finishedAt = Date.now();
-      if (child) {
-        child.kill('SIGTERM');
-        this.scanProcesses.delete(jobId);
-      }
-    }
-    return job;
+    return this.scanManager.cancelScanJob(jobId);
   }
 
   /**
@@ -1076,11 +746,7 @@ export class EngineService {
   ): Promise<{ deletedIndex: boolean; deletedFlows: boolean; repoPath: string }> {
     if (isGroupRef(rawRepoPath)) {
       const ref = rawRepoPath.trim();
-      for (const job of this.scanJobs.values()) {
-        if (job.repoPath === ref && job.status === 'running') {
-          this.cancelScanJob(job.id);
-        }
-      }
+      this.scanManager.cancelRunningJobsForRepo(ref);
       let deletedFlows = false;
       if (mode === 'all') {
         await this.flowStore.deleteAllForRepo(ref);
@@ -1093,11 +759,7 @@ export class EngineService {
     const canonical = gn.repoManager.canonicalizePath(rawRepoPath);
 
     // 若目标仓库正在扫描，先中止扫描任务
-    for (const job of this.scanJobs.values()) {
-      if (job.repoPath === canonical && job.status === 'running') {
-        this.cancelScanJob(job.id);
-      }
-    }
+    this.scanManager.cancelRunningJobsForRepo(canonical);
 
     await this.disposeBackend();
 

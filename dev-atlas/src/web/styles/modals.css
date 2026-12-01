@@ -1,0 +1,1127 @@
+/* ============================================================
+ * Dev Atlas 弹窗、弹出面板、上下文菜单与轻提示样式（styles/modals.css）
+ * 职责：项目切换 Popover、画布导出/视图层级 Popover、目录树与图谱右键上下文菜单、
+ *       原生 dialog 模态弹窗、项目管理与组合多文件夹卡片、选区浮动胶囊及 Toast 轻提示。
+ * ============================================================ */
+
+/* ==================== 项目切换 Popover ==================== */
+.popover-menu {
+  margin: 0;
+  padding: 6px;
+  width: 310px;
+  max-height: 440px;
+  overflow-y: auto;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-chrome);
+  color: var(--fg-primary);
+  box-shadow: var(--card-shadow-lg);
+}
+
+.popover-section-title {
+  padding: 6px 8px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.popover-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.popover-item:hover {
+  background: var(--bg-hover);
+}
+
+.popover-item.is-active {
+  background: var(--bg-active-row);
+}
+
+.popover-item-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.popover-item-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.popover-item-path {
+  font-size: 11px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.popover-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+}
+
+.popover-tag.indexed {
+  background: rgba(22, 163, 74, 0.13);
+  color: var(--fg-success);
+}
+
+.popover-remove-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.popover-remove-btn:hover {
+  background: rgba(220, 38, 38, 0.12);
+  color: var(--fg-danger);
+}
+
+.popover-divider {
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--border-subtle);
+}
+
+.popover-footer-btn {
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--fg-accent);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+}
+
+.popover-footer-btn:hover {
+  background: var(--bg-active-row);
+}
+
+.popover-edit-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.popover-edit-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--fg-accent);
+}
+
+.popover-footer-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.context-menu {
+  position: fixed;
+  z-index: 60;
+  min-width: 175px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-chrome);
+  box-shadow: var(--card-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.context-menu button {
+  padding: 6px 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-primary);
+  text-align: left;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.context-menu button:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.context-menu button:focus-visible {
+  outline: 2px solid var(--fg-accent);
+  outline-offset: -2px;
+}
+
+.context-menu button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.context-menu button.danger {
+  color: var(--fg-danger);
+}
+
+.editor-tab-context-menu {
+  min-width: 158px;
+}
+
+.context-menu hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: 3px 4px;
+}
+
+.context-menu[hidden],
+.context-menu [hidden] {
+  display: none;
+}
+
+/* Atlas 节点右键上下文与级联 AI 研究子菜单样式 */
+.atlas-context-menu {
+  min-width: 196px;
+}
+
+.atlas-context-menu button {
+  color: var(--fg-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  white-space: nowrap;
+}
+
+.context-menu-head {
+  padding: 4px 10px 6px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-submenu-wrap {
+  position: relative;
+}
+
+.context-submenu-trigger {
+  font-weight: 500;
+  color: var(--fg-accent);
+}
+
+.context-submenu-arrow {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.context-submenu {
+  position: absolute;
+  top: -5px;
+  left: calc(100% + 4px);
+  min-width: 184px;
+  display: none;
+  z-index: 62;
+}
+
+/* 透明悬停桥接区，防止鼠标从主菜单移入子菜单时闪烁关闭 */
+.context-submenu::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -8px;
+  width: 8px;
+}
+
+.context-submenu-wrap:hover > .context-submenu,
+.context-submenu-wrap:focus-within > .context-submenu {
+  display: flex;
+}
+
+.context-submenu-wrap:hover > .context-submenu-trigger {
+  background: var(--bg-hover);
+}
+
+.context-submenu-wrap.flip-left > .context-submenu {
+  left: auto;
+  right: calc(100% + 4px);
+}
+
+.context-submenu-wrap.flip-left > .context-submenu::before {
+  left: auto;
+  right: -8px;
+}
+
+.context-submenu-wrap.flip-up > .context-submenu {
+  top: auto;
+  bottom: -5px;
+}
+
+.context-menu-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-active-row);
+  color: var(--fg-accent);
+  font-weight: 600;
+}
+
+/* 不可在默认态写 display: flex，避免覆盖浏览器 [popover]:not(:popover-open) 隐藏态 */
+.canvas-export-popover {
+  padding: 10px;
+  width: min(296px, calc(100vw - 16px));
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-chrome);
+  color: var(--fg-primary);
+  box-shadow: var(--card-shadow-lg);
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.16s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .canvas-export-popover {
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canvas-export-popover {
+    transition-duration: 0.08s;
+  }
+}
+
+.canvas-export-popover:is(:popover-open, .\:popover-open) {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  opacity: 1;
+}
+
+@starting-style {
+  .canvas-export-popover:is(:popover-open, .\:popover-open) {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .canvas-export-popover:is(:popover-open, .\:popover-open) {
+    transform: translateY(0) scale(1);
+  }
+  @starting-style {
+    .canvas-export-popover:is(:popover-open, .\:popover-open) {
+      transform: translateY(-4px) scale(0.97);
+    }
+  }
+}
+
+@supports (position-area: block-end) {
+  .canvas-export-popover {
+    inset: auto;
+    margin-block: 6px;
+    margin-inline: 0;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  .canvas-export-popover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+  }
+}
+
+.export-pop-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.export-pop-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg-primary);
+}
+
+.export-pop-hint {
+  font-size: 11px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.export-pop-dest {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr 0.85fr;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.export-dest-btn {
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.export-dest-btn:hover {
+  color: var(--fg-primary);
+}
+
+.export-dest-btn[aria-pressed="true"] {
+  background: var(--bg-chrome);
+  border-color: var(--border-subtle);
+  color: var(--fg-accent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.export-pop-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.export-pop-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.export-pop-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.export-pop-item:focus-visible {
+  outline: 2px solid var(--fg-accent);
+  outline-offset: -2px;
+}
+
+.export-pop-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.export-pop-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.export-pop-item-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.export-pop-item-desc {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--fg-muted);
+}
+
+.export-pop-badge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.export-pop-badge.is-accent {
+  border-color: color-mix(in srgb, var(--fg-accent) 32%, transparent);
+  background: color-mix(in srgb, var(--fg-accent) 12%, transparent);
+  color: var(--fg-accent);
+}
+
+/* 不可在此默认写 display: flex，避免覆盖浏览器关闭态 [popover]:not(:popover-open) 的隐藏规则 */
+.biz-level-popover {
+  padding: 6px;
+  min-width: 228px;
+  max-width: min(284px, calc(100vw - 16px));
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-chrome);
+  color: var(--fg-primary);
+  box-shadow: var(--card-shadow-lg);
+}
+
+.biz-level-popover:popover-open {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* 仅在支持 CSS Anchor Positioning 时交由 position-area 与翻转策略定位，避免旧浏览器失去居中或触发错位 */
+@supports (position-area: block-end) {
+  .biz-level-popover {
+    inset: auto;
+    margin-block: 6px;
+    margin-inline: 0;
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+/* 不支持 position-area 时改用固定视口坐标系，由控制器在 toggle 时按按钮位置计算并防溢出 */
+@supports not (position-area: block-end) {
+  .biz-level-popover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+  }
+}
+
+.biz-level-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.biz-level-option:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.biz-level-option:focus-visible {
+  outline: 2px solid var(--fg-accent);
+  outline-offset: -2px;
+}
+
+.biz-level-option[aria-pressed="true"] {
+  background: var(--bg-active-row);
+}
+
+.biz-level-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.biz-level-check {
+  flex: none;
+  width: 14px;
+  margin-top: 1px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg-accent);
+  opacity: 0;
+}
+
+.biz-level-option[aria-pressed="true"] .biz-level-check {
+  opacity: 1;
+}
+
+.biz-level-option-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.biz-level-option-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.biz-level-option[aria-pressed="true"] .biz-level-option-title {
+  color: var(--fg-accent);
+}
+
+.biz-level-option-desc {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--fg-muted);
+}
+
+/* 弹窗与导出表单输入控件基础样式（与 atlas.css 共享视觉规范） */
+.modal-input,
+.scan-custom-form input,
+.export-textarea {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-editor);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.modal-input:focus,
+.scan-custom-form input:focus {
+  border-color: var(--fg-accent);
+  box-shadow: 0 0 0 2px var(--ring-focus);
+}
+
+/* ==================== 弹窗与浮动控件 ==================== */
+.modal-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-chrome);
+  color: var(--fg-primary);
+  box-shadow: var(--card-shadow-lg);
+  max-width: 92vw;
+  width: 440px;
+}
+
+.modal-dialog.modal-wide {
+  width: 640px;
+}
+
+.modal-dialog.modal-xl {
+  width: 860px;
+}
+
+.modal-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.46);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.modal-card {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.modal-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.modal-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--fg-secondary);
+}
+
+.modal-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-danger);
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.scan-custom-form {
+  display: flex;
+  gap: 8px;
+}
+
+.scan-custom-form input {
+  flex: 1;
+}
+
+.scan-log-panel {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  padding: 10px 12px;
+}
+
+.scan-log-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.scan-log-pre {
+  margin: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.project-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 10px;
+  max-height: 400px;
+  overflow-y: auto;
+}
+
+.project-card {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.project-card.is-active {
+  border-color: var(--fg-accent);
+  box-shadow: 0 0 0 2px var(--ring-focus);
+}
+
+.project-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.project-card-name {
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.project-card-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  word-break: break-all;
+}
+
+.project-card-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--fg-secondary);
+}
+
+.project-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+}
+
+.conflict-diff {
+  max-height: 420px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.conflict-diff h3 {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.conflict-diff pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-editor);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-x: auto;
+}
+
+.diff-added {
+  display: block;
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--fg-success);
+}
+
+.diff-removed {
+  display: block;
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--fg-danger);
+}
+
+.context-list {
+  max-height: 360px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.selection-pill {
+  position: fixed;
+  z-index: 50;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  background: var(--fg-accent);
+  color: var(--fg-on-accent);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: var(--card-shadow-lg);
+  cursor: pointer;
+}
+
+.selection-pill kbd {
+  border-color: var(--selection-pill-kbd-border);
+  background: var(--selection-pill-kbd-bg);
+  color: inherit;
+  font-weight: 700;
+}
+
+.toast-container {
+  position: fixed;
+  right: 16px;
+  bottom: 34px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.toast {
+  padding: 9px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-chrome);
+  color: var(--fg-primary);
+  box-shadow: var(--card-shadow-lg);
+  font-size: 12.5px;
+  font-weight: 600;
+  pointer-events: auto;
+}
+
+.toast.error {
+  border-color: rgba(220, 38, 38, 0.45);
+  color: var(--fg-danger);
+}
+
+/* 项目管理卡片子元素（对齐 atlas-controller.ts） */
+.project-name {
+  font-weight: 700;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  word-break: break-all;
+}
+
+.project-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+}
+
+.project-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+}
+
+/* 成功轻提示与已附带上下文弹窗条目美化 */
+.toast.success {
+  border-color: rgba(22, 163, 74, 0.45);
+  color: var(--fg-success);
+}
+
+.context-list article {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.context-list article button {
+  align-self: flex-end;
+}
+
+.context-list article pre {
+  margin: 0;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-editor);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+/* ==================== 组合多文件夹工作区 UI 样式 ==================== */
+.workspace-group-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.14);
+  color: var(--fg-accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.project-card-members {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+}
+
+.project-member-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--fg-secondary);
+  min-width: 0;
+}
+
+.project-member-alias {
+  font-weight: 700;
+  color: var(--fg-primary);
+  flex-shrink: 0;
+}
+
+.project-member-path {
+  font-family: var(--font-mono);
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-picker-section,
+.group-selected-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.group-picker-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.group-path-input-row {
+  flex: 1;
+  min-width: 240px;
+  display: flex;
+  gap: 6px;
+}
+
+.group-path-input-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-editor);
+  font-size: 12px;
+  outline: none;
+}
+
+.group-path-input-row input:focus {
+  border-color: var(--fg-accent);
+  box-shadow: 0 0 0 2px var(--ring-focus);
+}
+
+.group-quick-picks-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.group-quick-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 92px;
+  overflow-y: auto;
+}
+
+.group-pick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
+.group-pick-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--fg-primary);
+}
+
+.group-pick-chip.is-picked {
+  border-color: var(--fg-accent);
+  background: var(--bg-active-row);
+  color: var(--fg-accent);
+  font-weight: 600;
+}
+
+.group-folder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.group-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.group-alias-input {
+  width: 136px;
+  flex-shrink: 0;
+  padding: 4px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-editor);
+  font-size: 12px;
+  font-weight: 600;
+  outline: none;
+}
+
+.group-alias-input:focus {
+  border-color: var(--fg-accent);
+}
+
+.group-folder-path {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-modal-actions {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.group-modal-actions-right {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
