@@ -105,6 +105,14 @@ export interface FileWriteResult {
   diskContent?: string;
 }
 
+/** 画布高清图片或矢量图导出落盘返回结果 */
+export interface SaveExportedAssetResult {
+  absPath: string;
+  relPath?: string;
+  size: number;
+  format: 'svg' | 'png';
+}
+
 /** open_dev_atlas 与 app_get_state 返回的轻量工作区引导载荷 */
 export interface OpenWorkspaceResult {
   rootPath: string;
@@ -870,4 +878,13 @@ export interface GetBusinessJourneysResult {
   missingIds: string[];
   /** 当 includeLinkedFlows=true 时，顺带返回关联功能卡片的轻量摘要列表（已去重） */
   linkedFlows?: BusinessFlowCompactItem[];
+}
+
+/** 业务路线轻量版本号与统计快照（供前端低开销轮询判断资产是否变化） */
+export interface AtlasRevisionResult {
+  repoPath: string;
+  revision: string;
+  updatedAt: string;
+  flowStats: BusinessFlowsStats;
+  journeyStats: BusinessJourneysStats;
 }

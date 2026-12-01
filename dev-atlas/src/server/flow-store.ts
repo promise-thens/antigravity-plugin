@@ -5,6 +5,7 @@ import { withFileLock, writeJsonAtomic } from './shared-storage.js';
 import type {
   AcknowledgeJourneyItemResult,
   AcknowledgeJourneysResult,
+  AtlasRevisionResult,
   BusinessCodeRef,
   BusinessDataSource,
   BusinessFlow,
@@ -693,6 +694,11 @@ export class FlowStore {
   private readonly flowsDir: string;
   private readonly resolveWorkspace?: WorkspaceLookup;
   private writeQueue: Promise<void> = Promise.resolve();
+  /** 进程内轻量版本缓存（键为 repoPath，依据 JSON 文件 mtimeMs 与 size 判断是否命中） */
+  private readonly revisionCache = new Map<
+    string,
+    { mtimeMs: number; size: number; result: AtlasRevisionResult }
+  >();
 
   constructor(sharedDir: string, resolveWorkspace?: WorkspaceLookup) {
     this.flowsDir = path.join(sharedDir, 'flows');
@@ -791,6 +797,8 @@ export class FlowStore {
   private async writeDocAtomic(repoPath: string, doc: RepoFlowsDocument): Promise<void> {
     const filePath = path.join(this.flowsDir, `${hashRepoKey(repoPath)}.json`);
     await writeJsonAtomic(filePath, doc);
+    // 写入后清理同仓库轻量版本缓存，确保同进程后续查询立即读到最新统计
+    this.revisionCache.delete(repoPath);
   }
 
   /**
@@ -1010,6 +1018,53 @@ export class FlowStore {
 
     const sorted = enriched.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return filterFlowsByQuery(sorted, query, options);
+  }
+
+  /**
+   * 超轻量读取指定仓库的业务资产版本号与统计快照（< 1ms）：
+   * 仅对 flows/<hash>.json 执行 fs.stat，mtimeMs + size 未变时直接命中进程内缓存；
+   * 绝不读取业务源码或计算源码 SHA-256。
+   */
+  async getRevision(repoPath: string): Promise<AtlasRevisionResult> {
+    const filePath = path.join(this.flowsDir, `${hashRepoKey(repoPath)}.json`);
+    const stat = await fs.stat(filePath).catch(() => null);
+    if (!stat || !stat.isFile()) {
+      this.revisionCache.delete(repoPath);
+      return {
+        repoPath,
+        revision: 'empty',
+        updatedAt: '',
+        flowStats: { total: 0, detailed: 0, outline: 0, stale: 0 },
+        journeyStats: { total: 0, mainFlow: 0, entityLifecycle: 0, roleJourney: 0, stale: 0 },
+      };
+    }
+
+    const cached = this.revisionCache.get(repoPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.result;
+    }
+
+    const doc = await this.readDoc(repoPath);
+    const updatedAt = doc.updatedAt || new Date(stat.mtimeMs).toISOString();
+    const result: AtlasRevisionResult = {
+      repoPath,
+      revision: `${stat.mtimeMs}:${stat.size}:${updatedAt}`,
+      updatedAt,
+      flowStats: summarizeFlowStats(doc.flows),
+      journeyStats: summarizeJourneyStats(doc.journeys || []),
+    };
+
+    // 限制缓存上限，防止长期运行中缓存条目无限增长
+    if (this.revisionCache.size >= 200 && !this.revisionCache.has(repoPath)) {
+      const oldestKey = this.revisionCache.keys().next().value;
+      if (oldestKey !== undefined) this.revisionCache.delete(oldestKey);
+    }
+    this.revisionCache.set(repoPath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      result,
+    });
+    return result;
   }
 
   /** 读取指定仓库各深挖状态数量与同域待深挖列表（仅读 JSON 元数据，不重算文件哈希） */
@@ -1868,6 +1923,7 @@ export class FlowStore {
     const filePath = path.join(this.flowsDir, `${hashRepoKey(repoPath)}.json`);
     return this.runLockedWrite(repoPath, async () => {
       await fs.rm(filePath, { force: true });
+      this.revisionCache.delete(repoPath);
     });
   }
 

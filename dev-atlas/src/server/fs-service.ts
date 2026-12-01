@@ -10,6 +10,7 @@ import type {
   FileReadResult,
   FileStatResult,
   FileWriteResult,
+  SaveExportedAssetResult,
   SearchHit,
   SearchResults,
   TreeEntry,
@@ -41,6 +42,8 @@ export const DEFAULT_IGNORED_NAMES = new Set([
 
 /** 单文件安全读取大小上限：2 MiB，避免超大文件卡死单页视图 */
 export const MAX_FILE_BYTES = 2 * 1024 * 1024;
+/** 导出 SVG / PNG 文件大小上限：20 MiB */
+export const MAX_EXPORT_BYTES = 20 * 1024 * 1024;
 
 const SEARCH_MAX_HITS = 200;
 const SEARCH_MAX_VISITED = 8000;
@@ -835,6 +838,186 @@ export async function writeFileSafe(
   };
 }
 
+/** 导出画布资产落盘的入参选项 */
+export interface SaveExportedAssetInput {
+  format: 'svg' | 'png';
+  content: string;
+  destination?: 'workspace' | 'downloads' | 'desktop';
+  relPath?: string;
+  fileName?: string;
+}
+
+/** 生成用于避免导出文件重名覆盖的紧凑时间戳（YYYYMMDD-HHmmss） */
+function buildExportTimestamp(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+}
+
+/** 校验导出文件扩展名必须为 .svg 或 .png 且与目标格式一致 */
+function validateExportExtension(ext: string, format: 'svg' | 'png'): void {
+  const lower = ext.toLowerCase();
+  if (lower !== '.svg' && lower !== '.png') {
+    throw new Error(`导出文件扩展名必须为 .svg 或 .png，不允许：${ext || '无扩展名'}`);
+  }
+  if (lower !== `.${format}`) {
+    throw new Error(`导出文件扩展名 ${lower} 与导出格式 ${format} 不一致`);
+  }
+}
+
+/** 将用户提供的文件名安全清洗为无路径成分的标准文件名 */
+function sanitizeExportFileName(
+  rawName: string | undefined,
+  format: 'svg' | 'png',
+): { stem: string; ext: '.svg' | '.png'; fileName: string } {
+  const base = path.posix.basename((rawName || '').replace(/\\/g, '/').trim());
+  const cleaned = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  const ext = path.posix.extname(cleaned);
+  if (ext) {
+    validateExportExtension(ext, format);
+  }
+  const rawStem = ext ? cleaned.slice(0, -ext.length) : cleaned;
+  const safeStem =
+    rawStem.replace(/^\.+|\.+$/g, '').trim() || `atlas-export-${buildExportTimestamp()}`;
+  const targetExt: '.svg' | '.png' = format === 'png' ? '.png' : '.svg';
+  return {
+    stem: safeStem,
+    ext: targetExt,
+    fileName: `${safeStem}${targetExt}`,
+  };
+}
+
+/** 解码并校验 SVG 文本或 PNG Base64 载荷，严格限制 20 MiB 上限 */
+function decodeExportBuffer(format: 'svg' | 'png', content: string): Buffer {
+  if (typeof content !== 'string' || !content.trim()) {
+    throw new Error('导出内容不能为空');
+  }
+  if (format === 'svg') {
+    const buf = Buffer.from(content, 'utf8');
+    if (buf.length === 0) {
+      throw new Error('导出 SVG 内容不能为空');
+    }
+    if (buf.length > MAX_EXPORT_BYTES) {
+      throw new Error('导出 SVG 内容超过 20 MiB 上限');
+    }
+    return buf;
+  }
+
+  // 自动剥离可选 data:image/png;base64, 前缀并去除空白换行
+  const rawBase64 = content.trim().replace(/^data:image\/png;base64,/i, '').replace(/\s+/g, '');
+  if (!rawBase64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(rawBase64)) {
+    throw new Error('PNG 内容必须为有效的 Base64 编码或 data:image/png;base64,...');
+  }
+  const estimatedBytes = Math.floor((rawBase64.length * 3) / 4);
+  if (estimatedBytes > MAX_EXPORT_BYTES + 3) {
+    throw new Error('导出 PNG 内容超过 20 MiB 上限');
+  }
+  const buf = Buffer.from(rawBase64, 'base64');
+  if (buf.length === 0 || buf.length > MAX_EXPORT_BYTES) {
+    throw new Error('导出 PNG 内容无效或超过 20 MiB 上限');
+  }
+  return buf;
+}
+
+/** 校验工作区导出相对路径，阻止绝对路径、.. 目录穿越与非法扩展名 */
+function resolveWorkspaceExportRelPath(
+  relPath: string | undefined,
+  fileName: string | undefined,
+  format: 'svg' | 'png',
+): string {
+  const raw = relPath?.trim();
+  if (!raw) {
+    const safe = sanitizeExportFileName(fileName, format);
+    return `docs/exports/${safe.fileName}`;
+  }
+  const posix = raw.replace(/\\/g, '/');
+  if (
+    path.isAbsolute(raw) ||
+    posix.startsWith('/') ||
+    /^[a-zA-Z]:/.test(posix) ||
+    posix.split('/').some((seg) => seg === '..')
+  ) {
+    throw new Error(`禁止使用绝对路径或越界导出路径：${relPath}`);
+  }
+  if (posix.endsWith('/')) {
+    throw new Error('导出路径必须包含具体文件名');
+  }
+  validateExportExtension(path.posix.extname(posix), format);
+  return posix.replace(/^\.\//, '');
+}
+
+/**
+ * 将前端序列化的 SVG 或 PNG 安全写入本地工作区或用户 Downloads / Desktop 目录：
+ * - workspace：强制校验相对路径不穿越工作区且扩展名匹配 .svg/.png；
+ * - downloads / desktop：仅取安全清洗后的文件名并在重名时自动追加时间戳/序号，避免静默覆盖。
+ */
+export async function saveExportedAsset(
+  rootPath: string,
+  input: SaveExportedAssetInput,
+): Promise<SaveExportedAssetResult> {
+  const buf = decodeExportBuffer(input.format, input.content);
+  const destination = input.destination ?? 'workspace';
+
+  if (destination === 'downloads' || destination === 'desktop') {
+    const { stem, ext } = sanitizeExportFileName(input.fileName || input.relPath, input.format);
+    const targetDir = path.join(os.homedir(), destination === 'downloads' ? 'Downloads' : 'Desktop');
+    await fs.mkdir(targetDir, { recursive: true });
+    const realDir = await fs.realpath(targetDir);
+
+    const stamp = buildExportTimestamp();
+    const candidates = [`${stem}${ext}`, `${stem}-${stamp}${ext}`];
+    for (let i = 1; i <= 99; i += 1) {
+      candidates.push(`${stem}-${stamp}-${i}${ext}`);
+    }
+
+    for (const fileName of candidates) {
+      const candidatePath = path.join(realDir, fileName);
+      if (!isInsideRoot(realDir, candidatePath)) {
+        throw new Error(`导出路径越界：${fileName}`);
+      }
+      try {
+        // 使用 wx 独占创建写入：防止重名静默覆盖且拒绝跟随已有符号链接
+        await fs.writeFile(candidatePath, buf, { flag: 'wx' });
+        return {
+          absPath: candidatePath,
+          size: buf.length,
+          format: input.format,
+        };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('导出目录同名文件过多，请更换文件名后重试');
+  }
+
+  const normRel = resolveWorkspaceExportRelPath(input.relPath, input.fileName, input.format);
+  const safe = await resolveSafePath(rootPath, normRel);
+  const existing = await fs.lstat(safe.targetPath).catch(() => null);
+  if (existing?.isDirectory()) {
+    throw new Error(`导出目标不能是目录：${safe.relPath}`);
+  }
+  if (existing?.isSymbolicLink()) {
+    throw new Error(`拒绝覆盖符号链接目标：${safe.relPath}`);
+  }
+
+  await fs.mkdir(path.dirname(safe.targetPath), { recursive: true });
+  const realParent = await fs.realpath(path.dirname(safe.targetPath));
+  if (!isInsideRoot(safe.realRoot, realParent)) {
+    throw new Error(`导出父目录超出工作区范围：${safe.relPath}`);
+  }
+
+  await fs.writeFile(safe.targetPath, buf);
+  return {
+    absPath: safe.targetPath,
+    relPath: safe.relPath,
+    size: buf.length,
+    format: input.format,
+  };
+}
+
 /** 执行目录树变更：新建文件、新建文件夹、重命名或删除 */
 export async function mutateFs(
   rootPath: string,
@@ -1086,4 +1269,57 @@ export async function copyEntryPathForGroup(
   const safe = await resolveSafePath(member.realPath, innerRelPath);
   const value = joinMemberRelPath(member.alias, safe.relPath);
   await writeClipboardText(value);
+}
+
+/**
+ * 在组合项目中导出 SVG / PNG 资产：
+ * - downloads / desktop 模式直接写入用户目录；
+ * - workspace 模式支持显式 `<alias>/...` 前缀定位成员目录，未指定前缀或未传 relPath 时默认写入首个可用成员。
+ */
+export async function saveExportedAssetForGroup(
+  members: ResolvedGroupMember[],
+  input: SaveExportedAssetInput,
+): Promise<SaveExportedAssetResult> {
+  const destination = input.destination ?? 'workspace';
+  if (destination === 'downloads' || destination === 'desktop') {
+    return saveExportedAsset('', input);
+  }
+
+  const existingMembers = members.filter((m) => m.exists);
+  if (existingMembers.length === 0) {
+    throw new Error('当前组合项目中不存在可用的成员目录');
+  }
+
+  const validatedRel = resolveWorkspaceExportRelPath(input.relPath, input.fileName, input.format);
+  if (input.relPath?.trim()) {
+    const slashIdx = validatedRel.indexOf('/');
+    const firstSeg = slashIdx >= 0 ? validatedRel.slice(0, slashIdx) : validatedRel;
+    if (members.some((m) => m.alias === firstSeg)) {
+      const { member, innerRelPath } = splitGroupRelPath(members, validatedRel);
+      if (!innerRelPath) {
+        throw new Error(`导出路径不能只写成员文件夹名：${member.alias}`);
+      }
+      const res = await saveExportedAsset(member.realPath, {
+        ...input,
+        destination: 'workspace',
+        relPath: innerRelPath,
+      });
+      return {
+        ...res,
+        relPath: joinMemberRelPath(member.alias, res.relPath || innerRelPath),
+      };
+    }
+  }
+
+  // 未指定成员别名时写入首个有效成员文件夹，并补齐 <alias>/ 前缀返回给前端
+  const defaultMember = existingMembers[0];
+  const res = await saveExportedAsset(defaultMember.realPath, {
+    ...input,
+    destination: 'workspace',
+    relPath: validatedRel,
+  });
+  return {
+    ...res,
+    relPath: joinMemberRelPath(defaultMember.alias, res.relPath || validatedRel),
+  };
 }
