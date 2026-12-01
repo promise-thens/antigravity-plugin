@@ -481,6 +481,53 @@ const ListBusinessFlowsSchema = z.object({
   detailLevel: z.enum(['outline', 'detailed']).optional(),
   compact: z.boolean().optional().default(false),
 });
+/** 校验单条或批量（1~5 条）业务 ID 入参，避免漏传或超限 */
+function validateSingleOrBatchIds(
+  singleId: string | undefined,
+  batchIds: string[] | undefined,
+  singleKey: string,
+  batchKey: string,
+  label: string,
+  ctx: z.RefinementCtx,
+) {
+  if (!singleId && !batchIds) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: [singleKey],
+      message: `请提供 ${singleKey}（单条）或 ${batchKey}（1~5 条${label} ID）`,
+    });
+    return;
+  }
+  const merged = new Set<string>([...(singleId ? [singleId] : []), ...(batchIds ?? [])]);
+  if (merged.size > 5) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.too_big,
+      maximum: 5,
+      type: 'array',
+      inclusive: true,
+      path: [batchKey],
+      message: `单次最多精准读取 5 条${label}（当前去重后 ${merged.size} 条）`,
+    });
+  }
+}
+/** 合并单条 ID 与批量 ID 数组为统一的有序 ID 列表 */
+function collectRequestedIds(singleId?: string, batchIds?: string[]): string[] {
+  return [...(singleId ? [singleId] : []), ...(batchIds ?? [])];
+}
+/** 单条或批量（最多 5 条）精准读取功能路线的入参校验 */
+const GetBusinessFlowSchema = z
+  .object({
+    repoPath: z.string().optional(),
+    flowId: z.string().trim().min(1, 'flowId 不能为空').optional(),
+    flowIds: z
+      .array(z.string().trim().min(1, 'flowIds 中的 ID 不能为空'))
+      .min(1, 'flowIds 至少需要 1 条 ID')
+      .max(5, 'flowIds 单次最多精准读取 5 条功能路线')
+      .optional(),
+  })
+  .superRefine((val, ctx) => {
+    validateSingleOrBatchIds(val.flowId, val.flowIds, 'flowId', 'flowIds', '功能路线', ctx);
+  });
 /** 批量确认业务路线无变更并仅刷新源码指纹的入参校验 */
 const AckBusinessFlowsSchema = z.object({
   repoPath: z.string().optional(),
@@ -641,6 +688,28 @@ const ListBusinessJourneysSchema = z.object({
   query: z.string().optional(),
   compact: z.boolean().optional().default(false),
 });
+/** 单条或批量（最多 5 条）精准读取业务路线的入参校验 */
+const GetBusinessJourneySchema = z
+  .object({
+    repoPath: z.string().optional(),
+    journeyId: z.string().trim().min(1, 'journeyId 不能为空').optional(),
+    journeyIds: z
+      .array(z.string().trim().min(1, 'journeyIds 中的 ID 不能为空'))
+      .min(1, 'journeyIds 至少需要 1 条 ID')
+      .max(5, 'journeyIds 单次最多精准读取 5 条业务路线')
+      .optional(),
+    includeLinkedFlows: z.boolean().optional().default(false),
+  })
+  .superRefine((val, ctx) => {
+    validateSingleOrBatchIds(
+      val.journeyId,
+      val.journeyIds,
+      'journeyId',
+      'journeyIds',
+      '业务路线',
+      ctx,
+    );
+  });
 const AckBusinessJourneysSchema = z.object({
   repoPath: z.string().optional(),
   journeyIds: z.array(z.string().min(1)).min(1),
@@ -1174,7 +1243,7 @@ const TOOLS = [
     name: 'atlas_list_business_flows',
     title: '列出已保存的功能路线',
     description:
-      '读取指定项目在 Dev Atlas「功能路线」中已沉淀的项目概览、全仓统计与功能卡片（含取数表字段、计算公式、页面联动口径、源码锚点以及文件级精准标脏信息 stale/changedFiles/changedStepIds）。支持按 query、domain 或 detailLevel（outline/detailed）过滤，并支持 compact=true 仅返回轻量摘要以节省上下文。',
+      '读取指定项目在 Dev Atlas「功能路线」中已沉淀的项目概览、全仓统计与功能卡片（含取数表字段、计算公式、页面联动口径、源码锚点以及文件级精准标脏信息 stale/changedFiles/changedStepIds）。支持按 query、domain 或 detailLevel（outline/detailed）过滤；推荐先用 compact=true 扫描轻量摘要拿到 id，再用 atlas_get_business_flow 精准读明细以节省上下文。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1201,6 +1270,34 @@ const TOOLS = [
     },
   },
   {
+    name: 'atlas_get_business_flow',
+    title: '精准读取单条或批量功能路线明细',
+    description:
+      '按功能路线 ID 精准读取 1~5 条功能卡片的完整步骤明细（steps、edges、codeRefs、取数表字段、计算公式与实时标脏状态 stale/changedFiles/changedStepIds），兼容单仓库与 group:<id> 组合项目。推荐先通过 atlas_list_business_flows(compact=true) 拿 id 后再精准读取，避免误拉无关卡片浪费上下文。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: {
+          type: 'string',
+          description: '可选：项目根目录或组合工作区 group:<id>，省略则自动识别当前项目',
+        },
+        flowId: {
+          type: 'string',
+          description: '可选：单条功能路线 ID（与 flowIds 二选一）',
+        },
+        flowIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 5,
+          items: { type: 'string' },
+          description: '可选：批量精准读取的功能路线 ID 列表（1~5 条，与 flowId 二选一）',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
     name: 'atlas_ack_business_flows',
     title: '确认功能路线无变更并刷新指纹',
     description:
@@ -1225,7 +1322,7 @@ const TOOLS = [
     name: 'atlas_list_business_journeys',
     title: '列出已保存的业务路线（整体流程图）',
     description:
-      '读取指定项目在 Dev Atlas「业务路线」中沉淀的端到端整体业务流程（含跨菜单主流程 main_flow、可选泳道、关联功能联动标脏状态与直挂源码指纹检测）；支持 compact=true 仅返回轻量摘要。',
+      '读取指定项目在 Dev Atlas「业务路线」中沉淀的端到端整体业务流程（含跨菜单主流程 main_flow、可选泳道、关联功能联动标脏状态与直挂源码指纹检测）；推荐先用 compact=true 扫列表拿 id，再用 atlas_get_business_journey 精准读明细以节省上下文。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1242,6 +1339,38 @@ const TOOLS = [
         compact: {
           type: 'boolean',
           description: '可选：设为 true 时仅返回轻量摘要（省略 nodes/edges/fileHashes）',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'atlas_get_business_journey',
+    title: '精准读取单条或批量业务路线明细',
+    description:
+      '按业务路线 ID 精准读取 1~5 条整体业务流程的完整明细（lanes、nodes、edges、关联功能卡片与实时双轨标脏状态 stale/changedFiles/changedNodeIds/staleFlowIds），兼容单仓库与 group:<id> 组合项目；设置 includeLinkedFlows=true 可顺带返回关联功能卡片的轻量摘要（linkedFlows），减少二次往返查询。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: {
+          type: 'string',
+          description: '可选：项目根目录或组合工作区 group:<id>，省略则自动识别当前项目',
+        },
+        journeyId: {
+          type: 'string',
+          description: '可选：单条业务路线 ID（与 journeyIds 二选一）',
+        },
+        journeyIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 5,
+          items: { type: 'string' },
+          description: '可选：批量精准读取的业务路线 ID 列表（1~5 条，与 journeyId 二选一）',
+        },
+        includeLinkedFlows: {
+          type: 'boolean',
+          description: '可选：设为 true 时顺带返回关联功能卡片的轻量摘要（linkedFlows），方便一次读全不反复查询',
         },
       },
       additionalProperties: false,
@@ -1932,6 +2061,20 @@ async function resolveRepoOrGroupRef(
   return engine.canonicalizeRepoPath(rawRepoPath);
 }
 
+/** 统一解析当前调用目标的规范化仓库/组合标识及其已索引 Commit（供精准读取工具共用） */
+async function resolveBusinessTarget(
+  server: Server,
+  store: StateStore,
+  engine: EngineService,
+  repoPath: string | undefined,
+  convId: string,
+): Promise<{ canonical: string; currentCommit: string | undefined }> {
+  const { rootPath } = await resolveOpenTarget(server, store, repoPath, undefined, convId);
+  const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
+  const currentCommit = await engine.getIndexedCommit(canonical);
+  return { canonical, currentCommit };
+}
+
 /** 构造用于模型阅读的精简路线骨架与关键源码片段 */
 async function buildInspectPayload(
   engine: EngineService,
@@ -2354,6 +2497,26 @@ async function main() {
           return appJsonResult(
             { repoPath: canonical, overview, flows, stats },
             JSON.stringify({ repoPath: canonical, overview, flows, stats }, null, 2),
+          );
+        }
+
+        case 'atlas_get_business_flow': {
+          const args = GetBusinessFlowSchema.parse(rawArgs);
+          const { canonical, currentCommit } = await resolveBusinessTarget(
+            server,
+            store,
+            engine,
+            args.repoPath,
+            convId,
+          );
+          const result = await flowStore.getFlowsByIds(
+            canonical,
+            collectRequestedIds(args.flowId, args.flowIds),
+            currentCommit,
+          );
+          return appJsonResult(
+            result as unknown as Record<string, unknown>,
+            JSON.stringify(result, null, 2),
           );
         }
 
@@ -2829,6 +2992,27 @@ async function main() {
           return appJsonResult(
             { repoPath: canonical, journeys, stats },
             JSON.stringify({ repoPath: canonical, journeys, stats }, null, 2),
+          );
+        }
+
+        case 'atlas_get_business_journey': {
+          const args = GetBusinessJourneySchema.parse(rawArgs);
+          const { canonical, currentCommit } = await resolveBusinessTarget(
+            server,
+            store,
+            engine,
+            args.repoPath,
+            convId,
+          );
+          const result = await flowStore.getJourneysByIds(
+            canonical,
+            collectRequestedIds(args.journeyId, args.journeyIds),
+            currentCommit,
+            { includeLinkedFlows: args.includeLinkedFlows },
+          );
+          return appJsonResult(
+            result as unknown as Record<string, unknown>,
+            JSON.stringify(result, null, 2),
           );
         }
 

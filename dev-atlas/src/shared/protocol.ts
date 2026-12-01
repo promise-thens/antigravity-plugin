@@ -429,6 +429,14 @@ export interface BusinessFlowCompactItem {
   changedStepIds?: string[];
 }
 
+/** 单条或批量精准读取功能路线的返回结果 */
+export interface GetBusinessFlowsResult {
+  repoPath: string;
+  flows: BusinessFlow[];
+  /** 传入但未在当前项目文档中命中的功能路线 ID（去重并保持请求顺序） */
+  missingIds: string[];
+}
+
 /** 批量保存已深挖业务路线的极简回执（仅返回进度与剩余待挖域，不回显 steps） */
 export interface SaveBusinessFlowsBatchResult {
   repoPath: string;
@@ -852,4 +860,14 @@ export interface AcknowledgeJourneysResult {
   repoPath: string;
   acknowledged: AcknowledgeJourneyItemResult[];
   notFoundIds: string[];
+}
+
+/** 单条或批量精准读取业务路线（整体流程图）的返回结果 */
+export interface GetBusinessJourneysResult {
+  repoPath: string;
+  journeys: BusinessJourney[];
+  /** 传入但未在当前项目文档中命中的业务路线 ID（去重并保持请求顺序） */
+  missingIds: string[];
+  /** 当 includeLinkedFlows=true 时，顺带返回关联功能卡片的轻量摘要列表（已去重） */
+  linkedFlows?: BusinessFlowCompactItem[];
 }

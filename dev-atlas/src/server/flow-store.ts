@@ -23,6 +23,8 @@ import type {
   BusinessJourneyNodeKind,
   BusinessJourneysStats,
   BusinessTriggerKind,
+  GetBusinessFlowsResult,
+  GetBusinessJourneysResult,
   LinkedBusinessFlowRef,
   ModuleWorkpackFileCluster,
   ModuleWorkpackFlowItem,
@@ -432,6 +434,19 @@ function normalizeDomainPrefix(domain: string | undefined): string {
     .toLowerCase();
 }
 
+/** 对输入 ID 列表去空白并保序去重，避免重复查询或重复返回 */
+function dedupeOrderedIds(ids: string[]): string[] {
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of ids) {
+    const cleanId = rawId.trim();
+    if (!cleanId || seen.has(cleanId)) continue;
+    seen.add(cleanId);
+    uniqueIds.push(cleanId);
+  }
+  return uniqueIds;
+}
+
 /** 收集业务路线所有节点直挂代码锚点的规范化相对路径（去重并排序） */
 function collectJourneyFilePaths(nodes: BusinessJourneyNode[]): string[] {
   const paths = new Set<string>();
@@ -709,6 +724,22 @@ export class FlowStore {
     return hashFileIfInsideRepo(repoPath, relFile);
   }
 
+  /** 创建带单次查询缓存的工作区文件指纹读取器，避免同一批路线重复计算同一文件哈希 */
+  private createDiskHashReader(
+    repoPath: string,
+    members?: ResolvedGroupMember[],
+  ): (relPath: string) => Promise<string | null> {
+    const cache = new Map<string, string | null>();
+    return async (relPath: string): Promise<string | null> => {
+      const norm = normalizeRelFile(relPath);
+      if (!norm) return null;
+      if (!cache.has(norm)) {
+        cache.set(norm, await this.hashFileInWorkspace(repoPath, norm, members));
+      }
+      return cache.get(norm) ?? null;
+    };
+  }
+
   /** 读取指定仓库的业务路线文档；不存在时返回空集合 */
   private async readDoc(repoPath: string): Promise<RepoFlowsDocument> {
     const filePath = path.join(this.flowsDir, `${hashRepoKey(repoPath)}.json`);
@@ -867,10 +898,98 @@ export class FlowStore {
   }
 
   /**
-   * 列出指定仓库的所有业务路线，并实时执行文件级精准标脏：
+   * 为单条功能路线实时计算文件级精准标脏状态：
    * - 新版记录 `fileHashes` 时，只对比锚定文件的实时 SHA-256 指纹与磁盘存在性，绝不误伤无关业务；
    * - 历史无 `fileHashes` 的路线，保留基于 `anchoredCommit` 与文件存在性的兼容回退检测；
    * - 同步输出 `changedFiles` 与 `changedStepIds`，供导图标黄与局部增量同步使用。
+   */
+  private async enrichFlow(
+    flow: BusinessFlow,
+    repoExists: boolean,
+    currentIndexedCommit: string | undefined,
+    getDiskHash: (relPath: string) => Promise<string | null>,
+  ): Promise<BusinessFlow> {
+    const reasons: string[] = [];
+    const changedFileSet = new Set<string>();
+    const modifiedFiles: string[] = [];
+    const missingFiles: string[] = [];
+    const recordedHashes = flow.fileHashes;
+    const hasRecordedHashes = Boolean(recordedHashes && Object.keys(recordedHashes).length > 0);
+
+    // 收集本条业务所有步骤与骨架入口锚定的规范化文件集合
+    const stepFiles = new Set<string>(collectFlowFilePaths(flow.steps, flow.entryRefs));
+
+    if (hasRecordedHashes && recordedHashes) {
+      if (repoExists) {
+        const filesToCheck = Array.from(
+          new Set([...Object.keys(recordedHashes), ...stepFiles]),
+        ).sort();
+        for (const normPath of filesToCheck) {
+          const diskHash = await getDiskHash(normPath);
+          if (diskHash === null) {
+            missingFiles.push(normPath);
+            changedFileSet.add(normPath);
+          } else if (recordedHashes[normPath] !== undefined && diskHash !== recordedHashes[normPath]) {
+            modifiedFiles.push(normPath);
+            changedFileSet.add(normPath);
+          }
+        }
+      }
+    } else {
+      // 兼容未记录 fileHashes 的早期数据：按全仓 commit 与磁盘文件存在性判断
+      if (
+        currentIndexedCommit &&
+        flow.anchoredCommit &&
+        flow.anchoredCommit !== currentIndexedCommit
+      ) {
+        reasons.push(
+          `代码索引已更新（路线基于 ${flow.anchoredCommit.slice(0, 7)}，当前为 ${currentIndexedCommit.slice(0, 7)}）`,
+        );
+      }
+      if (repoExists) {
+        for (const normPath of stepFiles) {
+          const diskHash = await getDiskHash(normPath);
+          if (diskHash === null) {
+            missingFiles.push(normPath);
+            changedFileSet.add(normPath);
+          }
+        }
+      }
+    }
+
+    if (modifiedFiles.length > 0) {
+      const preview = modifiedFiles.slice(0, 2).map((p) => path.posix.basename(p)).join('、');
+      reasons.push(
+        `关联源码已变更：${preview}${modifiedFiles.length > 2 ? ` 等 ${modifiedFiles.length} 个文件` : ''}`,
+      );
+    }
+    if (missingFiles.length > 0) {
+      const preview = missingFiles.slice(0, 2).map((p) => path.posix.basename(p)).join('、');
+      reasons.push(
+        `锚定源码文件缺失：${preview}${missingFiles.length > 2 ? ` 等 ${missingFiles.length} 个` : ''}`,
+      );
+    }
+
+    const changedFiles = Array.from(changedFileSet);
+    const changedStepIds = flow.steps
+      .filter((s) =>
+        (s.codeRefs || []).some((r) => changedFileSet.has(normalizeRelFile(r.filePath))),
+      )
+      .map((s) => s.id);
+    const detailLevel: BusinessFlowDetailLevel = isOutlineFlow(flow) ? 'outline' : 'detailed';
+
+    return {
+      ...flow,
+      detailLevel,
+      stale: reasons.length > 0,
+      ...(reasons.length > 0 ? { staleReason: reasons.join('；') } : {}),
+      ...(changedFiles.length > 0 ? { changedFiles } : {}),
+      ...(changedStepIds.length > 0 ? { changedStepIds } : {}),
+    };
+  }
+
+  /**
+   * 列出指定仓库的所有业务路线，并实时执行文件级精准标脏
    */
   async listFlows(
     repoPath: string,
@@ -881,97 +1000,12 @@ export class FlowStore {
     const doc = await this.readDoc(repoPath);
     const ctx = await this.getWorkspaceContext(repoPath);
     const enriched: BusinessFlow[] = [];
-    const currentHashCache = new Map<string, string | null>();
 
     const repoExists = await this.checkWorkspaceExists(repoPath, ctx.members);
-
-    const getDiskHash = async (relPath: string): Promise<string | null> => {
-      const norm = normalizeRelFile(relPath);
-      if (!norm) return null;
-      if (!currentHashCache.has(norm)) {
-        currentHashCache.set(norm, await this.hashFileInWorkspace(repoPath, norm, ctx.members));
-      }
-      return currentHashCache.get(norm) ?? null;
-    };
+    const getDiskHash = this.createDiskHashReader(repoPath, ctx.members);
 
     for (const flow of doc.flows) {
-      const reasons: string[] = [];
-      const changedFileSet = new Set<string>();
-      const modifiedFiles: string[] = [];
-      const missingFiles: string[] = [];
-      const recordedHashes = flow.fileHashes;
-      const hasRecordedHashes = Boolean(recordedHashes && Object.keys(recordedHashes).length > 0);
-
-      // 收集本条业务所有步骤与骨架入口锚定的规范化文件集合
-      const stepFiles = new Set<string>(collectFlowFilePaths(flow.steps, flow.entryRefs));
-
-      if (hasRecordedHashes && recordedHashes) {
-        if (repoExists) {
-          const filesToCheck = Array.from(
-            new Set([...Object.keys(recordedHashes), ...stepFiles]),
-          ).sort();
-          for (const normPath of filesToCheck) {
-            const diskHash = await getDiskHash(normPath);
-            if (diskHash === null) {
-              missingFiles.push(normPath);
-              changedFileSet.add(normPath);
-            } else if (recordedHashes[normPath] !== undefined && diskHash !== recordedHashes[normPath]) {
-              modifiedFiles.push(normPath);
-              changedFileSet.add(normPath);
-            }
-          }
-        }
-      } else {
-        // 兼容未记录 fileHashes 的早期数据：按全仓 commit 与磁盘文件存在性判断
-        if (
-          currentIndexedCommit &&
-          flow.anchoredCommit &&
-          flow.anchoredCommit !== currentIndexedCommit
-        ) {
-          reasons.push(
-            `代码索引已更新（路线基于 ${flow.anchoredCommit.slice(0, 7)}，当前为 ${currentIndexedCommit.slice(0, 7)}）`,
-          );
-        }
-        if (repoExists) {
-          for (const normPath of stepFiles) {
-            const diskHash = await getDiskHash(normPath);
-            if (diskHash === null) {
-              missingFiles.push(normPath);
-              changedFileSet.add(normPath);
-            }
-          }
-        }
-      }
-
-      if (modifiedFiles.length > 0) {
-        const preview = modifiedFiles.slice(0, 2).map((p) => path.posix.basename(p)).join('、');
-        reasons.push(
-          `关联源码已变更：${preview}${modifiedFiles.length > 2 ? ` 等 ${modifiedFiles.length} 个文件` : ''}`,
-        );
-      }
-      if (missingFiles.length > 0) {
-        const preview = missingFiles.slice(0, 2).map((p) => path.posix.basename(p)).join('、');
-        reasons.push(
-          `锚定源码文件缺失：${preview}${missingFiles.length > 2 ? ` 等 ${missingFiles.length} 个` : ''}`,
-        );
-      }
-
-      const changedFiles = Array.from(changedFileSet);
-      const changedStepIds = flow.steps
-        .filter((s) =>
-          (s.codeRefs || []).some((r) => changedFileSet.has(normalizeRelFile(r.filePath))),
-        )
-        .map((s) => s.id);
-      const detailLevel: BusinessFlowDetailLevel = isOutlineFlow(flow) ? 'outline' : 'detailed';
-
-      enriched.push({
-        ...flow,
-        detailLevel,
-        stale: reasons.length > 0,
-        ...(reasons.length > 0 ? { staleReason: reasons.join('；') } : {}),
-        ...(changedFiles.length > 0 ? { changedFiles } : {}),
-        ...(changedStepIds.length > 0 ? { changedStepIds } : {}),
-      });
+      enriched.push(await this.enrichFlow(flow, repoExists, currentIndexedCommit, getDiskHash));
     }
 
     const sorted = enriched.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -1013,10 +1047,59 @@ export class FlowStore {
     };
   }
 
-  /** 获取单条业务路线 */
-  async getFlow(repoPath: string, flowId: string): Promise<BusinessFlow | null> {
-    const doc = await this.readDoc(repoPath);
-    return doc.flows.find((f) => f.id === flowId) ?? null;
+  /** 获取单条业务路线（带实时标脏检测） */
+  async getFlow(
+    repoPath: string,
+    flowId: string,
+    currentIndexedCommit?: string,
+  ): Promise<BusinessFlow | null> {
+    const { flows } = await this.getFlowsByIds(repoPath, [flowId], currentIndexedCommit);
+    return flows[0] ?? null;
+  }
+
+  /**
+   * 按 ID 列表精准读取功能路线完整明细（去重并保留传入顺序，记录未命中的 missingIds），
+   * 仅对命中的条目计算实时标脏状态与文件哈希，避免全仓扫描浪费 I/O。
+   */
+  async getFlowsByIds(
+    repoPath: string,
+    flowIds: string[],
+    currentIndexedCommit?: string,
+  ): Promise<GetBusinessFlowsResult> {
+    const uniqueIds = dedupeOrderedIds(flowIds);
+    if (uniqueIds.length === 0) {
+      return { repoPath, flows: [], missingIds: [] };
+    }
+
+    const [doc, ctx] = await Promise.all([
+      this.readDoc(repoPath),
+      this.getWorkspaceContext(repoPath),
+    ]);
+    const rawById = new Map<string, BusinessFlow>();
+    for (const flow of doc.flows) {
+      if (!rawById.has(flow.id)) rawById.set(flow.id, flow);
+    }
+
+    const matchedRaw: BusinessFlow[] = [];
+    const missingIds: string[] = [];
+    for (const id of uniqueIds) {
+      const found = rawById.get(id);
+      if (found) matchedRaw.push(found);
+      else missingIds.push(id);
+    }
+
+    if (matchedRaw.length === 0) {
+      return { repoPath, flows: [], missingIds };
+    }
+
+    const repoExists = await this.checkWorkspaceExists(repoPath, ctx.members);
+    const getDiskHash = this.createDiskHashReader(repoPath, ctx.members);
+    const flows: BusinessFlow[] = [];
+    for (const flow of matchedRaw) {
+      flows.push(await this.enrichFlow(flow, repoExists, currentIndexedCommit, getDiskHash));
+    }
+
+    return { repoPath, flows, missingIds };
   }
 
   /**
@@ -1895,9 +1978,134 @@ export class FlowStore {
   }
 
   /**
-   * 列出指定仓库的所有跨角色业务路线，并实时执行双轨精准标脏：
+   * 为单条业务路线实时计算双轨精准标脏状态：
    * 1. 关联功能轨：检查节点 `linkedFlowIds` 指向的功能卡片是否已标脏或被删除；
    * 2. 直挂源码轨：检查节点直挂 `codeRefs` 对应磁盘文件的 16 位 SHA-256 指纹变化。
+   */
+  private async enrichJourney(
+    journey: BusinessJourney,
+    flowById: Map<string, BusinessFlow>,
+    repoExists: boolean,
+    currentIndexedCommit: string | undefined,
+    getDiskHash: (relPath: string) => Promise<string | null>,
+  ): Promise<BusinessJourney> {
+    const reasons: string[] = [];
+    const staleFlowIdSet = new Set<string>();
+    const staleFlowTitleSet = new Set<string>();
+    const missingFlowIdSet = new Set<string>();
+    const changedNodeIdSet = new Set<string>();
+    const changedFileSet = new Set<string>();
+    const modifiedFiles: string[] = [];
+    const missingFiles: string[] = [];
+
+    // 轨道 1：关联功能路线状态同步检测
+    for (const node of journey.nodes) {
+      for (const fid of node.linkedFlowIds || []) {
+        const cleanId = fid.trim();
+        if (!cleanId) continue;
+        const targetFlow = flowById.get(cleanId);
+        if (!targetFlow) {
+          missingFlowIdSet.add(cleanId);
+          changedNodeIdSet.add(node.id);
+        } else if (targetFlow.stale) {
+          staleFlowIdSet.add(cleanId);
+          staleFlowTitleSet.add(targetFlow.title);
+          changedNodeIdSet.add(node.id);
+        }
+      }
+    }
+
+    // 轨道 2：节点直挂源码文件 SHA-256 指纹检测
+    const recordedHashes = journey.fileHashes;
+    const hasRecordedHashes = Boolean(recordedHashes && Object.keys(recordedHashes).length > 0);
+    const directFiles = collectJourneyFilePaths(journey.nodes);
+
+    if (hasRecordedHashes && recordedHashes) {
+      if (repoExists) {
+        const filesToCheck = Array.from(
+          new Set([...Object.keys(recordedHashes), ...directFiles]),
+        ).sort();
+        for (const normPath of filesToCheck) {
+          const diskHash = await getDiskHash(normPath);
+          if (diskHash === null) {
+            missingFiles.push(normPath);
+            changedFileSet.add(normPath);
+          } else if (recordedHashes[normPath] !== undefined && diskHash !== recordedHashes[normPath]) {
+            modifiedFiles.push(normPath);
+            changedFileSet.add(normPath);
+          }
+        }
+      }
+    } else {
+      if (
+        currentIndexedCommit &&
+        journey.anchoredCommit &&
+        journey.anchoredCommit !== currentIndexedCommit &&
+        directFiles.length > 0
+      ) {
+        reasons.push(
+          `代码索引已更新（业务路线基于 ${journey.anchoredCommit.slice(0, 7)}，当前为 ${currentIndexedCommit.slice(0, 7)}）`,
+        );
+      }
+      if (repoExists) {
+        for (const normPath of directFiles) {
+          const diskHash = await getDiskHash(normPath);
+          if (diskHash === null) {
+            missingFiles.push(normPath);
+            changedFileSet.add(normPath);
+          }
+        }
+      }
+    }
+
+    if (changedFileSet.size > 0) {
+      for (const node of journey.nodes) {
+        if ((node.codeRefs || []).some((r) => changedFileSet.has(normalizeRelFile(r.filePath)))) {
+          changedNodeIdSet.add(node.id);
+        }
+      }
+    }
+
+    if (staleFlowIdSet.size > 0) {
+      const preview = Array.from(staleFlowTitleSet).slice(0, 2).join('、');
+      reasons.push(
+        `关联功能源码已变更：${preview}${staleFlowTitleSet.size > 2 ? ` 等 ${staleFlowTitleSet.size} 项` : ''}`,
+      );
+    }
+    if (missingFlowIdSet.size > 0) {
+      reasons.push(`关联功能卡片已删除或缺失（${missingFlowIdSet.size} 项）`);
+    }
+    if (modifiedFiles.length > 0) {
+      const preview = modifiedFiles.slice(0, 2).map((p) => path.posix.basename(p)).join('、');
+      reasons.push(
+        `直挂源码已变更：${preview}${modifiedFiles.length > 2 ? ` 等 ${modifiedFiles.length} 个文件` : ''}`,
+      );
+    }
+    if (missingFiles.length > 0) {
+      const preview = missingFiles.slice(0, 2).map((p) => path.posix.basename(p)).join('、');
+      reasons.push(
+        `直挂源码文件缺失：${preview}${missingFiles.length > 2 ? ` 等 ${missingFiles.length} 个` : ''}`,
+      );
+    }
+
+    const staleFlowIds = Array.from(staleFlowIdSet);
+    const missingFlowIds = Array.from(missingFlowIdSet);
+    const changedFiles = Array.from(changedFileSet);
+    const changedNodeIds = Array.from(changedNodeIdSet);
+
+    return {
+      ...journey,
+      stale: reasons.length > 0,
+      ...(reasons.length > 0 ? { staleReason: reasons.join('；') } : {}),
+      ...(staleFlowIds.length > 0 ? { staleFlowIds } : {}),
+      ...(missingFlowIds.length > 0 ? { missingFlowIds } : {}),
+      ...(changedFiles.length > 0 ? { changedFiles } : {}),
+      ...(changedNodeIds.length > 0 ? { changedNodeIds } : {}),
+    };
+  }
+
+  /**
+   * 列出指定仓库的所有跨角色业务路线，并实时执行双轨精准标脏
    */
   async listJourneys(
     repoPath: string,
@@ -1915,132 +2123,19 @@ export class FlowStore {
 
     const flowById = new Map(allFlows.map((f) => [f.id, f]));
     const repoExists = await this.checkWorkspaceExists(repoPath, ctx.members);
-    const currentHashCache = new Map<string, string | null>();
-    const getDiskHash = async (relPath: string): Promise<string | null> => {
-      const norm = normalizeRelFile(relPath);
-      if (!norm) return null;
-      if (!currentHashCache.has(norm)) {
-        currentHashCache.set(norm, await this.hashFileInWorkspace(repoPath, norm, ctx.members));
-      }
-      return currentHashCache.get(norm) ?? null;
-    };
+    const getDiskHash = this.createDiskHashReader(repoPath, ctx.members);
 
     const enriched: BusinessJourney[] = [];
-
     for (const journey of rawJourneys) {
-      const reasons: string[] = [];
-      const staleFlowIdSet = new Set<string>();
-      const staleFlowTitleSet = new Set<string>();
-      const missingFlowIdSet = new Set<string>();
-      const changedNodeIdSet = new Set<string>();
-      const changedFileSet = new Set<string>();
-      const modifiedFiles: string[] = [];
-      const missingFiles: string[] = [];
-
-      // 轨道 1：关联功能路线状态同步检测
-      for (const node of journey.nodes) {
-        for (const fid of node.linkedFlowIds || []) {
-          const cleanId = fid.trim();
-          if (!cleanId) continue;
-          const targetFlow = flowById.get(cleanId);
-          if (!targetFlow) {
-            missingFlowIdSet.add(cleanId);
-            changedNodeIdSet.add(node.id);
-          } else if (targetFlow.stale) {
-            staleFlowIdSet.add(cleanId);
-            staleFlowTitleSet.add(targetFlow.title);
-            changedNodeIdSet.add(node.id);
-          }
-        }
-      }
-
-      // 轨道 2：节点直挂源码文件 SHA-256 指纹检测
-      const recordedHashes = journey.fileHashes;
-      const hasRecordedHashes = Boolean(recordedHashes && Object.keys(recordedHashes).length > 0);
-      const directFiles = collectJourneyFilePaths(journey.nodes);
-
-      if (hasRecordedHashes && recordedHashes) {
-        if (repoExists) {
-          const filesToCheck = Array.from(
-            new Set([...Object.keys(recordedHashes), ...directFiles]),
-          ).sort();
-          for (const normPath of filesToCheck) {
-            const diskHash = await getDiskHash(normPath);
-            if (diskHash === null) {
-              missingFiles.push(normPath);
-              changedFileSet.add(normPath);
-            } else if (recordedHashes[normPath] !== undefined && diskHash !== recordedHashes[normPath]) {
-              modifiedFiles.push(normPath);
-              changedFileSet.add(normPath);
-            }
-          }
-        }
-      } else {
-        if (
-          currentIndexedCommit &&
-          journey.anchoredCommit &&
-          journey.anchoredCommit !== currentIndexedCommit &&
-          directFiles.length > 0
-        ) {
-          reasons.push(
-            `代码索引已更新（业务路线基于 ${journey.anchoredCommit.slice(0, 7)}，当前为 ${currentIndexedCommit.slice(0, 7)}）`,
-          );
-        }
-        if (repoExists) {
-          for (const normPath of directFiles) {
-            const diskHash = await getDiskHash(normPath);
-            if (diskHash === null) {
-              missingFiles.push(normPath);
-              changedFileSet.add(normPath);
-            }
-          }
-        }
-      }
-
-      if (changedFileSet.size > 0) {
-        for (const node of journey.nodes) {
-          if ((node.codeRefs || []).some((r) => changedFileSet.has(normalizeRelFile(r.filePath)))) {
-            changedNodeIdSet.add(node.id);
-          }
-        }
-      }
-
-      if (staleFlowIdSet.size > 0) {
-        const preview = Array.from(staleFlowTitleSet).slice(0, 2).join('、');
-        reasons.push(
-          `关联功能源码已变更：${preview}${staleFlowTitleSet.size > 2 ? ` 等 ${staleFlowTitleSet.size} 项` : ''}`,
-        );
-      }
-      if (missingFlowIdSet.size > 0) {
-        reasons.push(`关联功能卡片已删除或缺失（${missingFlowIdSet.size} 项）`);
-      }
-      if (modifiedFiles.length > 0) {
-        const preview = modifiedFiles.slice(0, 2).map((p) => path.posix.basename(p)).join('、');
-        reasons.push(
-          `直挂源码已变更：${preview}${modifiedFiles.length > 2 ? ` 等 ${modifiedFiles.length} 个文件` : ''}`,
-        );
-      }
-      if (missingFiles.length > 0) {
-        const preview = missingFiles.slice(0, 2).map((p) => path.posix.basename(p)).join('、');
-        reasons.push(
-          `直挂源码文件缺失：${preview}${missingFiles.length > 2 ? ` 等 ${missingFiles.length} 个` : ''}`,
-        );
-      }
-
-      const staleFlowIds = Array.from(staleFlowIdSet);
-      const missingFlowIds = Array.from(missingFlowIdSet);
-      const changedFiles = Array.from(changedFileSet);
-      const changedNodeIds = Array.from(changedNodeIdSet);
-
-      enriched.push({
-        ...journey,
-        stale: reasons.length > 0,
-        ...(reasons.length > 0 ? { staleReason: reasons.join('；') } : {}),
-        ...(staleFlowIds.length > 0 ? { staleFlowIds } : {}),
-        ...(missingFlowIds.length > 0 ? { missingFlowIds } : {}),
-        ...(changedFiles.length > 0 ? { changedFiles } : {}),
-        ...(changedNodeIds.length > 0 ? { changedNodeIds } : {}),
-      });
+      enriched.push(
+        await this.enrichJourney(
+          journey,
+          flowById,
+          repoExists,
+          currentIndexedCommit,
+          getDiskHash,
+        ),
+      );
     }
 
     const sorted = enriched.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -2053,8 +2148,115 @@ export class FlowStore {
     journeyId: string,
     currentIndexedCommit?: string,
   ): Promise<BusinessJourney | null> {
-    const journeys = await this.listJourneys(repoPath, currentIndexedCommit);
-    return journeys.find((j) => j.id === journeyId) ?? null;
+    const { journeys } = await this.getJourneysByIds(repoPath, [journeyId], currentIndexedCommit);
+    return journeys[0] ?? null;
+  }
+
+  /**
+   * 按 ID 列表精准读取业务路线完整明细（去重并保留传入顺序，记录未命中的 missingIds）：
+   * - 仅对命中路线实际引用的 linkedFlowIds 与直挂源码文件计算实时双轨标脏状态；
+   * - 当 includeLinkedFlows=true 时，顺带返回去重后的关联功能卡片轻量摘要（BusinessFlowCompactItem）。
+   */
+  async getJourneysByIds(
+    repoPath: string,
+    journeyIds: string[],
+    currentIndexedCommit?: string,
+    options?: { includeLinkedFlows?: boolean },
+  ): Promise<GetBusinessJourneysResult> {
+    const uniqueIds = dedupeOrderedIds(journeyIds);
+    if (uniqueIds.length === 0) {
+      return {
+        repoPath,
+        journeys: [],
+        missingIds: [],
+        ...(options?.includeLinkedFlows ? { linkedFlows: [] } : {}),
+      };
+    }
+
+    const [doc, ctx] = await Promise.all([
+      this.readDoc(repoPath),
+      this.getWorkspaceContext(repoPath),
+    ]);
+    const rawJourneyById = new Map<string, BusinessJourney>();
+    for (const journey of doc.journeys || []) {
+      if (!rawJourneyById.has(journey.id)) rawJourneyById.set(journey.id, journey);
+    }
+
+    const matchedRaw: BusinessJourney[] = [];
+    const missingIds: string[] = [];
+    for (const id of uniqueIds) {
+      const found = rawJourneyById.get(id);
+      if (found) matchedRaw.push(found);
+      else missingIds.push(id);
+    }
+
+    if (matchedRaw.length === 0) {
+      return {
+        repoPath,
+        journeys: [],
+        missingIds,
+        ...(options?.includeLinkedFlows ? { linkedFlows: [] } : {}),
+      };
+    }
+
+    // 收集命中业务路线实际引用到的功能卡片 ID，按需评估标脏状态，避免无关路线拖慢读取
+    const linkedFlowIdsOrder: string[] = [];
+    const seenLinkedIds = new Set<string>();
+    for (const journey of matchedRaw) {
+      for (const node of journey.nodes) {
+        for (const fid of node.linkedFlowIds || []) {
+          const cleanId = fid.trim();
+          if (!cleanId || seenLinkedIds.has(cleanId)) continue;
+          seenLinkedIds.add(cleanId);
+          linkedFlowIdsOrder.push(cleanId);
+        }
+      }
+    }
+
+    const rawFlowById = new Map<string, BusinessFlow>();
+    for (const flow of doc.flows) {
+      if (!rawFlowById.has(flow.id)) rawFlowById.set(flow.id, flow);
+    }
+
+    const repoExists = await this.checkWorkspaceExists(repoPath, ctx.members);
+    const getDiskHash = this.createDiskHashReader(repoPath, ctx.members);
+    const enrichedFlowById = new Map<string, BusinessFlow>();
+
+    for (const fid of linkedFlowIdsOrder) {
+      const rawFlow = rawFlowById.get(fid);
+      if (!rawFlow) continue;
+      enrichedFlowById.set(
+        fid,
+        await this.enrichFlow(rawFlow, repoExists, currentIndexedCommit, getDiskHash),
+      );
+    }
+
+    const journeys: BusinessJourney[] = [];
+    for (const journey of matchedRaw) {
+      journeys.push(
+        await this.enrichJourney(
+          journey,
+          enrichedFlowById,
+          repoExists,
+          currentIndexedCommit,
+          getDiskHash,
+        ),
+      );
+    }
+
+    const linkedFlows = options?.includeLinkedFlows
+      ? linkedFlowIdsOrder
+          .map((fid) => enrichedFlowById.get(fid))
+          .filter((flow): flow is BusinessFlow => Boolean(flow))
+          .map(toCompactFlow)
+      : undefined;
+
+    return {
+      repoPath,
+      journeys,
+      missingIds,
+      ...(linkedFlows ? { linkedFlows } : {}),
+    };
   }
 
   /** 将业务路线入参归一化为可落盘文档，保障泳道与节点引用一致性并计算直挂文件指纹 */
