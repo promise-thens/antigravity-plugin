@@ -508,10 +508,11 @@ async function searchContentWithRipgrep(
       resolve({ code, timedOut, stoppedForLimit, spawnFailed, matches });
     };
 
-    const child = execFile('rg', rgArgs, { cwd: realRoot });
-    // 不传回调以流式读取 stdout，避免超大单行 JSON 触发默认 maxBuffer 限制
-    child.stdin?.end();
-    child.stderr?.resume();
+    // 使用 spawn 真正流式读取 stdout，避免 execFile 即使无回调仍应用默认 1 MiB maxBuffer 强杀子进程
+    const child = spawn('rg', rgArgs, {
+      cwd: realRoot,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -554,8 +555,8 @@ async function searchContentWithRipgrep(
     return { hits: [], truncated: false };
   }
 
-  // 非正常退出且无可用命中时回退 Node 扫描（兼容旧版或异常 rg 环境）
-  if (rawRun.code !== 0 && !rawRun.timedOut && !rawRun.stoppedForLimit && rawRun.matches.length === 0) {
+  // 非正常退出（如被异常信号强杀 code=null 或执行报错）且非超时/主动限流时，回退 Node 扫描避免静默返回残缺结果
+  if (rawRun.code !== 0 && !rawRun.timedOut && !rawRun.stoppedForLimit) {
     return null;
   }
 
