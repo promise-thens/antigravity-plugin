@@ -1,5 +1,6 @@
 import type {
   AcknowledgeJourneysResult,
+  AtlasRevisionResult,
   BusinessCodeRef,
   BusinessFlow,
   BusinessJourney,
@@ -10,12 +11,14 @@ import type {
   BusinessJourneyNode,
   BusinessJourneyNodeKind,
   CodeSnippetResult,
+  SaveExportedAssetResult,
   WorkspaceGroup,
 } from '../shared/protocol.js';
 import type { AppBridge } from './bridge.js';
 import { type FinderItem, NodeFinder } from './business-node-finder.js';
 import { renderHighlightedSnippet } from './highlight.js';
 import type { Reference } from './references.js';
+import { serializeStandaloneSvg, svgToPngBase64 } from './svg-export.js';
 import { SwimlaneCanvas, type SwimlaneLayout } from './swimlane-canvas.js';
 
 export interface JourneyControllerCallbacks {
@@ -28,6 +31,41 @@ export interface JourneyControllerCallbacks {
 }
 
 type CategoryFilter = 'all' | BusinessJourneyCategory;
+type CanvasExportDestination = 'workspace' | 'downloads' | 'desktop';
+
+/** 业务路线实时监听轮询周期与活跃窗口时长（毫秒） */
+const LIVE_WATCH_BURST_INTERVAL_MS = 3500;
+const LIVE_WATCH_IDLE_INTERVAL_MS = 9000;
+const LIVE_WATCH_BURST_DURATION_MS = 5 * 60 * 1000;
+
+/** 拼接业务路线轻量版本指纹串，覆盖路线增删、分类变化及关联功能标脏变动 */
+function formatJourneyRevisionKey(rev: AtlasRevisionResult): string {
+  return [
+    rev.revision,
+    rev.journeyStats.total,
+    rev.journeyStats.mainFlow,
+    rev.journeyStats.entityLifecycle,
+    rev.journeyStats.roleJourney,
+    rev.journeyStats.stale,
+    rev.flowStats.total,
+    rev.flowStats.stale ?? 0,
+  ].join('|');
+}
+
+/** 不支持 CSS Anchor Positioning 时按按钮边缘手动计算并钳制弹窗位置 */
+function positionExportPopover(trigger: HTMLElement, popover: HTMLElement): void {
+  const btnRect = trigger.getBoundingClientRect();
+  const popRect = popover.getBoundingClientRect();
+  const left = Math.max(8, Math.min(btnRect.right - popRect.width, window.innerWidth - popRect.width - 8));
+  let top = btnRect.bottom + 6;
+  if (top + popRect.height > window.innerHeight - 8 && btnRect.top - popRect.height - 6 >= 8) {
+    top = btnRect.top - popRect.height - 6;
+  } else {
+    top = Math.max(8, Math.min(top, window.innerHeight - popRect.height - 8));
+  }
+  popover.style.left = `${left}px`;
+  popover.style.top = `${top}px`;
+}
 
 const CATEGORY_LABELS: Record<BusinessJourneyCategory, string> = {
   main_flow: '端到端主流程',
@@ -186,13 +224,26 @@ export class JourneyController {
   private editingJourneyMetaId: string | null = null;
   private loadSeq = 0;
   private isRefreshingSilently = false;
+  /** P2-2 图片导出目标目录 */
+  private exportDestination: CanvasExportDestination = 'workspace';
+  /** P2-3 业务路线实时生长监听状态与并发保护 */
+  private liveWatchTimer: number | undefined;
+  private liveWatchSyncedTimer: number | undefined;
+  private liveWatchInFlight = false;
+  private liveWatchPaused = false;
+  private liveWatchBurstUntil = 0;
+  private lastAtlasRevisionKey = '';
+  private journeyTabObserver?: MutationObserver;
+  private readonly handleDocVisibilityChange: () => void;
   private snippetRenderToken = 0;
   private readonly snippetCache = new Map<string, CodeSnippetResult>();
   private pendingFocus: { journeyId: string; nodeId?: string } | null = null;
   private draftLinkedFlowIds = new Set<string>();
 
   // 关键 DOM 引用
+  private readonly viewJourneyEl = el<HTMLElement>('view-journey');
   private readonly workspaceEl = el<HTMLDivElement>('journey-workspace');
+  private readonly inspectorEl = el<HTMLElement>('journey-inspector');
   private readonly catFilterBox = el<HTMLDivElement>('journey-category-filter');
   private readonly catButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>('#journey-category-filter [data-journey-cat]'),
@@ -202,6 +253,8 @@ export class JourneyController {
 
   private readonly graphTitle = el<HTMLElement>('journey-graph-title');
   private readonly graphSub = el<HTMLParagraphElement>('journey-graph-sub');
+  private readonly btnLiveWatch = el<HTMLButtonElement>('btn-journey-live-watch');
+  private readonly liveWatchLabel = el<HTMLSpanElement>('journey-live-watch-label');
   private readonly btnAiDiscover = el<HTMLButtonElement>('btn-ai-discover-journeys');
   private readonly btnSyncStale = el<HTMLButtonElement>('btn-journey-sync-stale');
   private readonly btnFlowH = el<HTMLButtonElement>('btn-journey-flow-h');
@@ -211,6 +264,10 @@ export class JourneyController {
   private readonly btnZoomOut = el<HTMLButtonElement>('btn-journey-zoom-out');
   private readonly btnFit = el<HTMLButtonElement>('btn-journey-fit');
   private readonly btnZoomIn = el<HTMLButtonElement>('btn-journey-zoom-in');
+  private readonly btnExportImg = el<HTMLButtonElement>('btn-journey-export-img');
+  private readonly exportPopover = el<HTMLDivElement>('journey-export-popover') as HTMLDivElement & {
+    hidePopover?: () => void;
+  };
   private readonly btnExport = el<HTMLButtonElement>('btn-export-journey');
   private readonly btnNew = el<HTMLButtonElement>('btn-new-journey');
 
@@ -288,8 +345,36 @@ export class JourneyController {
       },
     });
 
+    // 监听页面可见性与业务路线面板显隐，不可见时立刻停止轮询避免占用请求槽位
+    this.handleDocVisibilityChange = () => {
+      if (this.isJourneyTabVisible()) {
+        this.scheduleLiveWatchPoll();
+      } else {
+        this.clearLiveWatchTimer();
+      }
+      this.syncLiveWatchUi();
+    };
+    document.addEventListener('visibilitychange', this.handleDocVisibilityChange);
+    if (typeof MutationObserver !== 'undefined') {
+      this.journeyTabObserver = new MutationObserver(() => {
+        if (this.isJourneyTabVisible()) {
+          this.scheduleLiveWatchPoll();
+        } else {
+          this.clearLiveWatchTimer();
+        }
+        this.syncLiveWatchUi();
+      });
+      this.journeyTabObserver.observe(this.viewJourneyEl, {
+        attributes: true,
+        attributeFilter: ['hidden'],
+      });
+    }
+
     this.bindEvents();
+    this.bindExportPopover();
+    this.bindLiveWatch();
     this.syncHostCapabilities();
+    this.syncLiveWatchUi();
   }
 
   /** 按当前宿主交互能力同步按钮文案 */
@@ -331,10 +416,19 @@ export class JourneyController {
     this.pendingFocus = null;
     this.snippetCache.clear();
     this.loadSeq += 1;
+    // 切换项目后清空实时监听版本号基线，防止跨工作区沿用旧 revision
+    this.lastAtlasRevisionKey = '';
+    this.liveWatchBurstUntil = 0;
+    this.clearLiveWatchTimer();
+    this.exportPopover.hidePopover?.();
     this.syncNodeFinder(null);
     this.canvas.render(null);
     this.renderList();
     this.renderInspector();
+    this.syncLiveWatchUi();
+    if (this.isJourneyTabVisible()) {
+      this.scheduleLiveWatchPoll();
+    }
   }
 
   /** 激活「业务路线」Tab 时拉取最新数据并聚焦指定路线或节点 */
@@ -357,8 +451,8 @@ export class JourneyController {
     }
   }
 
-  /** 切回工作台窗口时静默拉取最新业务路线状态（仅数据确有变更时重绘） */
-  async refreshSilently(): Promise<void> {
+  /** 切回工作台窗口或实时监听命中更新时静默拉取最新业务路线（仅数据确有变更时重绘并锁住视口） */
+  async refreshSilently(opts: { fromLiveWatch?: boolean } = {}): Promise<void> {
     if (!this.activeRepoPath || this.isEditingNode || this.isRefreshingSilently) return;
     const targetRepo = this.activeRepoPath;
     const seq = this.loadSeq;
@@ -372,11 +466,26 @@ export class JourneyController {
       if (!res || seq !== this.loadSeq || this.isEditingNode) return;
       if (JSON.stringify(this.journeys) === JSON.stringify(res.journeys)) return;
 
+      const prevCount = this.journeys.length;
+      const prevListScroll = this.listEl.scrollTop;
+      const prevInspectorScroll = this.inspectorEl.scrollTop;
+      const prevJourneyId = this.activeJourneyId;
+      const prevSelectedId = this.selectedNodeId;
+
       this.journeys = res.journeys;
       this.callbacks.onJourneysUpdated(this.journeys);
       this.ensureValidSelection();
       this.renderList();
-      this.renderActiveJourney({ preserveViewport: true });
+      // 首次从空画布长出路线时自适应居中，其余实时生长场景保持当前视口不动
+      this.renderActiveJourney({ preserveViewport: prevCount > 0 });
+
+      this.listEl.scrollTop = prevListScroll;
+      if (this.activeJourneyId === prevJourneyId && this.selectedNodeId === prevSelectedId) {
+        this.inspectorEl.scrollTop = prevInspectorScroll;
+      }
+      if (opts.fromLiveWatch) {
+        this.flashLiveWatchSynced();
+      }
     } finally {
       this.isRefreshingSilently = false;
     }
@@ -401,6 +510,8 @@ export class JourneyController {
     if (this.selectedNodeId) {
       this.canvas.focusNode(this.selectedNodeId);
     }
+    this.syncLiveWatchUi();
+    this.scheduleLiveWatchPoll();
   }
 
   private applyPendingFocus(): void {
@@ -568,12 +679,17 @@ export class JourneyController {
     this.graphSub.textContent = `${catText}${entityText}${laneText} · ${journey.nodes.length} 个环节`;
 
     this.syncNodeFinder(journey);
+    // 重绘前先抓取当前缩放/平移快照，并在渲染后显式恢复，彻底避免热刷新视口跳变
+    const viewportSnap = opts.preserveViewport ? this.canvas.getViewportSnapshot() : null;
     this.canvas.render(
       journey,
       this.flowMap,
       this.selectedNodeId,
       opts.preserveViewport,
     );
+    if (viewportSnap) {
+      this.canvas.restoreViewportSnapshot(viewportSnap);
+    }
     this.renderInspector();
   }
 
@@ -1572,6 +1688,7 @@ export class JourneyController {
     toastMsg: string,
     fallbackTitle: string,
   ): Promise<void> {
+    this.enterLiveWatchBurst();
     if (this.bridge.canSendMessage()) {
       const sent = await this.bridge.sendMessage(prompt);
       if (sent) {
@@ -1781,5 +1898,312 @@ export class JourneyController {
         this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
       }
     });
+  }
+
+  /** 绑定业务路线画布「导出图片」弹出面板（支持复制 SVG / 保存 SVG / 导出 2x PNG + CSP 降级） */
+  private bindExportPopover(): void {
+    const metaHintEl = this.exportPopover.querySelector<HTMLElement>('[data-export-meta]');
+    const actionBtns = Array.from(
+      this.exportPopover.querySelectorAll<HTMLButtonElement>('[data-export-action]'),
+    );
+    const destBtns = Array.from(
+      this.exportPopover.querySelectorAll<HTMLButtonElement>('[data-export-dest]'),
+    );
+    let isExporting = false;
+
+    const syncDestButtons = () => {
+      for (const btn of destBtns) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.exportDest === this.exportDestination));
+      }
+    };
+
+    const refreshPopoverState = () => {
+      const meta = this.canvas.getExportMeta();
+      if (metaHintEl) {
+        metaHintEl.textContent = meta.hasContent
+          ? `${Math.ceil(meta.worldW)}×${Math.ceil(meta.worldH)} px · 还原当前主题配色`
+          : '当前暂无可导出的业务路线图';
+      }
+      for (const btn of actionBtns) {
+        btn.disabled = isExporting || !meta.hasContent;
+      }
+      syncDestButtons();
+    };
+
+    this.exportPopover.addEventListener('toggle', (ev) => {
+      const isOpen = (ev as ToggleEvent).newState === 'open';
+      this.btnExportImg.setAttribute('aria-expanded', String(isOpen));
+      if (!isOpen) return;
+      refreshPopoverState();
+      if (!CSS.supports('position-area: block-end')) {
+        positionExportPopover(this.btnExportImg, this.exportPopover);
+      }
+    });
+
+    for (const destBtn of destBtns) {
+      destBtn.addEventListener('click', () => {
+        const nextDest = destBtn.dataset.exportDest as CanvasExportDestination | undefined;
+        if (!nextDest) return;
+        this.exportDestination = nextDest;
+        syncDestButtons();
+      });
+    }
+
+    for (const actionBtn of actionBtns) {
+      actionBtn.addEventListener('click', async () => {
+        if (isExporting) return;
+        const action = actionBtn.dataset.exportAction;
+        if (!action) return;
+
+        const meta = this.canvas.getExportMeta();
+        if (!meta.hasContent) {
+          this.callbacks.showToast('请先选择或创建包含环节的业务路线', 'info');
+          return;
+        }
+
+        const titleSpan = actionBtn.querySelector<HTMLElement>('.export-pop-item-title');
+        const originLabel = titleSpan?.textContent || '';
+        isExporting = true;
+        for (const btn of actionBtns) btn.disabled = true;
+        if (action === 'save-png' && titleSpan) {
+          titleSpan.textContent = '正在导出 2x PNG…';
+        }
+
+        try {
+          const { svgText, width, height } = serializeStandaloneSvg(this.canvas.getSvgElement(), {
+            title: meta.title,
+            fallbackWidth: meta.worldW,
+            fallbackHeight: meta.worldH,
+          });
+
+          if (action === 'copy-svg') {
+            const copied = await this.copySvgText(svgText);
+            if (copied) {
+              this.callbacks.showToast(`已复制高清 SVG（${width}×${height}）到剪贴板`, 'success');
+              this.exportPopover.hidePopover?.();
+            } else {
+              this.callbacks.showToast('当前环境限制剪贴板写入，请点击「保存 SVG 矢量图」', 'info');
+            }
+            return;
+          }
+
+          if (action === 'save-svg') {
+            const displayPath = await this.persistExportedAsset('svg', svgText, meta.suggestedFileName);
+            this.callbacks.showToast(`已保存高清 SVG：${displayPath}`, 'success');
+            this.exportPopover.hidePopover?.();
+            return;
+          }
+
+          if (action === 'save-png') {
+            const pngDataUrl = await svgToPngBase64(svgText, width, height, 2);
+            if (!pngDataUrl) {
+              // 受严格 CSP 或 canvas taint 限制时，温和切换为矢量 SVG 落盘绝不报错
+              const fallbackPath = await this.persistExportedAsset('svg', svgText, meta.suggestedFileName);
+              this.callbacks.showToast(
+                `当前环境限制浏览器位图转码，已为您切换为矢量 SVG 导出：${fallbackPath}`,
+                'info',
+              );
+              this.exportPopover.hidePopover?.();
+              return;
+            }
+            const displayPath = await this.persistExportedAsset(
+              'png',
+              pngDataUrl,
+              meta.suggestedFileName,
+            );
+            this.callbacks.showToast(`已导出 2x 高清 PNG：${displayPath}`, 'success');
+            this.exportPopover.hidePopover?.();
+          }
+        } catch (err) {
+          this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+        } finally {
+          isExporting = false;
+          if (titleSpan && originLabel) titleSpan.textContent = originLabel;
+          refreshPopoverState();
+        }
+      });
+    }
+  }
+
+  /** 安全写入剪贴板，兼容 iframe 权限受限场景 */
+  private async copySvgText(svgText: string): Promise<boolean> {
+    try {
+      await navigator.clipboard.writeText(svgText);
+      return true;
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = svgText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return ok;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  /** 调用后端 app_save_exported_asset 落盘并返回路径展示字符串 */
+  private async persistExportedAsset(
+    format: 'svg' | 'png',
+    content: string,
+    fileName: string,
+  ): Promise<string> {
+    const result = await this.bridge.callTool<SaveExportedAssetResult>('app_save_exported_asset', {
+      ...(this.activeRepoPath ? { rootPath: this.activeRepoPath } : {}),
+      format,
+      content,
+      destination: this.exportDestination,
+      fileName,
+    });
+    return result.relPath ? `${result.relPath}（${result.absPath}）` : result.absPath;
+  }
+
+  /** 绑定业务路线标题旁的实时监听开关（手动暂停 / 恢复） */
+  private bindLiveWatch(): void {
+    this.btnLiveWatch.addEventListener('click', () => {
+      this.liveWatchPaused = !this.liveWatchPaused;
+      if (this.liveWatchPaused) {
+        this.clearLiveWatchTimer();
+        this.syncLiveWatchUi();
+        return;
+      }
+      this.syncLiveWatchUi();
+      this.scheduleLiveWatchPoll();
+      void this.runLiveWatchTick();
+    });
+  }
+
+  /** 判断业务路线页签与当前窗口是否均处于可见激活状态 */
+  private isJourneyTabVisible(): boolean {
+    return !this.viewJourneyEl.hidden && document.visibilityState === 'visible';
+  }
+
+  /** 触发 AI 串联/核对后立即进入 3.5 秒高频实时刷新窗口 */
+  private enterLiveWatchBurst(durationMs = LIVE_WATCH_BURST_DURATION_MS): void {
+    this.liveWatchPaused = false;
+    this.liveWatchBurstUntil = Math.max(this.liveWatchBurstUntil, Date.now() + durationMs);
+    this.syncLiveWatchUi();
+    if (this.isJourneyTabVisible()) {
+      this.scheduleLiveWatchPoll();
+    }
+  }
+
+  /** 同步实时监听胶囊文案与视觉状态 */
+  private syncLiveWatchUi(syncedJustNow = false): void {
+    if (!this.activeRepoPath) {
+      this.btnLiveWatch.hidden = true;
+      return;
+    }
+    this.btnLiveWatch.hidden = false;
+    const inBurst = !this.liveWatchPaused && Date.now() < this.liveWatchBurstUntil;
+    this.btnLiveWatch.classList.toggle('is-paused', this.liveWatchPaused);
+    this.btnLiveWatch.classList.toggle('is-active-burst', inBurst);
+    if (syncedJustNow) {
+      this.btnLiveWatch.classList.add('is-synced');
+    }
+
+    if (this.liveWatchPaused) {
+      this.liveWatchLabel.textContent = '监听已暂停';
+      this.btnLiveWatch.title = '自动实时同步已暂停，点击恢复检测 AI 串联写入';
+      this.btnLiveWatch.setAttribute('aria-label', '实时监听已暂停，点击恢复自动同步');
+    } else if (syncedJustNow) {
+      this.liveWatchLabel.textContent = '已同步更新';
+      this.btnLiveWatch.title = '检测到业务路线已更新并静默重绘（点击可暂停）';
+      this.btnLiveWatch.setAttribute('aria-label', '已自动同步更新，点击暂停实时监听');
+    } else if (inBurst) {
+      this.liveWatchLabel.textContent = '自动同步中';
+      this.btnLiveWatch.title = 'AI 串联活跃窗口：每 3.5 秒无感刷新业务路线（点击可暂停）';
+      this.btnLiveWatch.setAttribute('aria-label', '自动同步中，点击暂停实时监听');
+    } else {
+      this.liveWatchLabel.textContent = '实时监听';
+      this.btnLiveWatch.title = '正在轻量监听业务路线变更，点击可暂停自动刷新';
+      this.btnLiveWatch.setAttribute('aria-label', '实时监听中，点击暂停自动同步');
+    }
+  }
+
+  /** 热刷新成功时短暂闪烁已同步标识 */
+  private flashLiveWatchSynced(): void {
+    window.clearTimeout(this.liveWatchSyncedTimer);
+    this.syncLiveWatchUi(true);
+    this.liveWatchSyncedTimer = window.setTimeout(() => {
+      this.btnLiveWatch.classList.remove('is-synced');
+      this.syncLiveWatchUi(false);
+    }, 1800);
+  }
+
+  private clearLiveWatchTimer(): void {
+    if (this.liveWatchTimer !== undefined) {
+      window.clearTimeout(this.liveWatchTimer);
+      this.liveWatchTimer = undefined;
+    }
+  }
+
+  private scheduleLiveWatchPoll(): void {
+    this.clearLiveWatchTimer();
+    this.syncLiveWatchUi();
+    if (!this.activeRepoPath || this.liveWatchPaused || !this.isJourneyTabVisible()) {
+      return;
+    }
+    const inBurst = Date.now() < this.liveWatchBurstUntil;
+    const delayMs = inBurst ? LIVE_WATCH_BURST_INTERVAL_MS : LIVE_WATCH_IDLE_INTERVAL_MS;
+    this.liveWatchTimer = window.setTimeout(() => {
+      void this.runLiveWatchTick();
+    }, delayMs);
+  }
+
+  /** 单轮轻量 revision 检查：发现变化时静默拉取最新路线并锁住视口位置 */
+  private async runLiveWatchTick(): Promise<void> {
+    this.liveWatchTimer = undefined;
+    if (!this.activeRepoPath || this.liveWatchPaused || !this.isJourneyTabVisible()) {
+      this.syncLiveWatchUi();
+      return;
+    }
+    if (this.liveWatchInFlight || this.isRefreshingSilently || this.isEditingNode) {
+      this.scheduleLiveWatchPoll();
+      return;
+    }
+
+    const targetRepo = this.activeRepoPath;
+    this.liveWatchInFlight = true;
+    try {
+      const rev = await this.bridge.callTool<AtlasRevisionResult>('app_get_atlas_revision', {
+        repoPath: targetRepo,
+      });
+      if (targetRepo !== this.activeRepoPath) return;
+
+      const nextKey = formatJourneyRevisionKey(rev);
+      if (this.lastAtlasRevisionKey === '') {
+        const curStale = this.journeys.filter((j) => j.stale).length;
+        const statsChanged =
+          rev.journeyStats.total !== this.journeys.length || rev.journeyStats.stale !== curStale;
+        this.lastAtlasRevisionKey = nextKey;
+        if (statsChanged || (Date.now() < this.liveWatchBurstUntil && rev.revision !== 'empty')) {
+          await this.refreshSilently({ fromLiveWatch: true });
+        }
+      } else if (nextKey !== this.lastAtlasRevisionKey) {
+        this.lastAtlasRevisionKey = nextKey;
+        this.liveWatchBurstUntil = Math.max(this.liveWatchBurstUntil, Date.now() + 90_000);
+        await this.refreshSilently({ fromLiveWatch: true });
+      }
+    } catch {
+      // 忽略瞬时轮询错误
+    } finally {
+      this.liveWatchInFlight = false;
+      this.scheduleLiveWatchPoll();
+    }
+  }
+
+  /** 释放监听与画布资源 */
+  dispose(): void {
+    this.clearLiveWatchTimer();
+    window.clearTimeout(this.liveWatchSyncedTimer);
+    this.journeyTabObserver?.disconnect();
+    document.removeEventListener('visibilitychange', this.handleDocVisibilityChange);
+    this.canvas.dispose();
   }
 }

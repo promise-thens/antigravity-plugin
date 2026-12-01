@@ -1,4 +1,5 @@
 import type {
+  AtlasRevisionResult,
   BusinessCodeRef,
   BusinessFlow,
   BusinessFlowStep,
@@ -16,6 +17,7 @@ import type {
   ProjectInfo,
   ProjectModuleNote,
   RouteSummary,
+  SaveExportedAssetResult,
   ScanJob,
   SearchHit,
   SearchResults,
@@ -28,6 +30,7 @@ import type {
 import { AtlasTreeView } from './atlas-tree.js';
 import { BusinessNodeFinder } from './business-node-finder.js';
 import type { AppBridge } from './bridge.js';
+import type { CanvasExportMeta } from './canvas-viewport.js';
 import { GraphCanvas } from './graph-canvas.js';
 import { renderHighlightedSnippet, renderInlinePreview } from './highlight.js';
 import { createFileIcon, createFolderIcon } from './icons.js';
@@ -38,6 +41,7 @@ import {
 } from './mindmap-canvas.js';
 import type { Reference } from './references.js';
 import { StackView } from './stack-view.js';
+import { serializeStandaloneSvg, svgToPngBase64 } from './svg-export.js';
 
 /** 将文件相对路径统一为 POSIX 正斜杠格式并去除前导斜杠 */
 function normalizeRelPath(rawPath?: string): string {
@@ -76,6 +80,41 @@ type BizExpandLevel = 'top-domains' | 'sub-domains' | 'flows' | 'steps';
 
 /** 顶栏视图层级按钮展示态（包含节点手动局部展开时的自定义态） */
 type BizExpandLevelDisplay = BizExpandLevel | 'custom';
+
+/** 画布导出保存目标目录 */
+type CanvasExportDestination = 'workspace' | 'downloads' | 'desktop';
+
+/** 实时监听激活态短周期与空闲检测周期（毫秒） */
+const LIVE_WATCH_BURST_INTERVAL_MS = 3500;
+const LIVE_WATCH_IDLE_INTERVAL_MS = 9000;
+const LIVE_WATCH_BURST_DURATION_MS = 5 * 60 * 1000;
+
+/** 拼接功能路线资产轻量指纹串，便于轮询比对是否有新增/变更 */
+function formatFeatureRevisionKey(rev: AtlasRevisionResult): string {
+  return [
+    rev.revision,
+    rev.flowStats.total,
+    rev.flowStats.detailed,
+    rev.flowStats.outline,
+    rev.flowStats.stale ?? 0,
+  ].join('|');
+}
+
+/** 根据锚点定位信息定位并防止原生不支持 anchor-positioning 的弹出层溢出视口 */
+function positionPopoverNearTrigger(trigger: HTMLElement, popover: HTMLElement, alignEnd = false): void {
+  const btnRect = trigger.getBoundingClientRect();
+  const popRect = popover.getBoundingClientRect();
+  const desiredLeft = alignEnd ? btnRect.right - popRect.width : btnRect.left;
+  const left = Math.max(8, Math.min(desiredLeft, window.innerWidth - popRect.width - 8));
+  let top = btnRect.bottom + 6;
+  if (top + popRect.height > window.innerHeight - 8 && btnRect.top - popRect.height - 6 >= 8) {
+    top = btnRect.top - popRect.height - 6;
+  } else {
+    top = Math.max(8, Math.min(top, window.innerHeight - popRect.height - 8));
+  }
+  popover.style.left = `${left}px`;
+  popover.style.top = `${top}px`;
+}
 
 /** 判断两个字符串集合包含的元素是否完全一致 */
 function setsEqual(a: Set<string>, b: Set<string>): boolean {
@@ -246,6 +285,17 @@ export class AtlasController {
   private isEditingBizStep = false;
   /** 防止切回工作台触发并发静默刷新 */
   private isRefreshingBizFlows = false;
+  /** P2-2 画布图片导出目标目录偏好 */
+  private exportDestination: CanvasExportDestination = 'workspace';
+  /** P2-3 功能路线实时生长监听状态与并发保护 */
+  private liveWatchTimer: number | undefined;
+  private liveWatchSyncedTimer: number | undefined;
+  private liveWatchInFlight = false;
+  private liveWatchPaused = false;
+  private liveWatchBurstUntil = 0;
+  private lastAtlasRevisionKey = '';
+  private featureTabObserver?: MutationObserver;
+  private readonly handleDocVisibilityChange: () => void;
   private currentMindMapRoot: MindMapNode | null = null;
   private pendingBizJump: { flowId: string; stepId?: string } | null = null;
   private pendingDeleteProject: ProjectInfo | null = null;
@@ -271,6 +321,8 @@ export class AtlasController {
 
   private readonly codeWorkspace = el<HTMLDivElement>('code-workspace');
   private readonly bizWorkspace = el<HTMLDivElement>('biz-workspace');
+  private readonly viewBusinessEl = el<HTMLElement>('view-business');
+  private readonly bizInspectorEl = el<HTMLElement>('biz-inspector');
   private readonly modeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#view-code .atlas-seg-btn'));
   private readonly codeSearchInput = el<HTMLInputElement>('code-search-input');
   private readonly chkHideVendor = el<HTMLInputElement>('chk-hide-vendor');
@@ -289,6 +341,10 @@ export class AtlasController {
   private readonly btnCodeZoomOut = el<HTMLButtonElement>('btn-code-zoom-out');
   private readonly btnCodeFit = el<HTMLButtonElement>('btn-code-fit');
   private readonly btnCodeZoomIn = el<HTMLButtonElement>('btn-code-zoom-in');
+  private readonly btnCodeExportImg = el<HTMLButtonElement>('btn-code-export-img');
+  private readonly codeExportPopover = el<HTMLDivElement>('code-export-popover') as HTMLDivElement & {
+    hidePopover?: () => void;
+  };
   private readonly btnAttachCodeRoute = el<HTMLButtonElement>('btn-attach-code-route');
   private readonly btnDeriveBusiness = el<HTMLButtonElement>('btn-derive-business');
   private readonly codeCanvasStage = el<HTMLDivElement>('code-canvas-stage');
@@ -326,6 +382,12 @@ export class AtlasController {
     document.querySelectorAll<HTMLButtonElement>('#biz-level-popover [data-biz-level]'),
   );
   private readonly btnBizFit = el<HTMLButtonElement>('btn-biz-fit');
+  private readonly btnBizExportImg = el<HTMLButtonElement>('btn-biz-export-img');
+  private readonly bizExportPopover = el<HTMLDivElement>('biz-export-popover') as HTMLDivElement & {
+    hidePopover?: () => void;
+  };
+  private readonly btnBizLiveWatch = el<HTMLButtonElement>('btn-biz-live-watch');
+  private readonly bizLiveWatchLabel = el<HTMLSpanElement>('biz-live-watch-label');
   private readonly bizCoverageStrip = el<HTMLDivElement>('biz-coverage-strip');
   private readonly bizCoverageBar = el<HTMLProgressElement>('biz-coverage-bar');
   private readonly bizCoverageText = el<HTMLSpanElement>('biz-coverage-text');
@@ -501,9 +563,38 @@ export class AtlasController {
       this.isEditingBizStep = false;
       this.rebuildAndRenderMindMap({ preserveViewport: true, focusNodeId: id });
     });
+
+    // 监听浏览器标签页前后台切换与功能路线面板显隐，隐藏时自动停表省资源
+    this.handleDocVisibilityChange = () => {
+      if (this.isFeatureTabVisible()) {
+        this.scheduleLiveWatchPoll();
+      } else {
+        this.clearLiveWatchTimer();
+      }
+      this.syncLiveWatchUi();
+    };
+    document.addEventListener('visibilitychange', this.handleDocVisibilityChange);
+    if (typeof MutationObserver !== 'undefined') {
+      this.featureTabObserver = new MutationObserver(() => {
+        if (this.isFeatureTabVisible()) {
+          this.scheduleLiveWatchPoll();
+        } else {
+          this.clearLiveWatchTimer();
+        }
+        this.syncLiveWatchUi();
+      });
+      this.featureTabObserver.observe(this.viewBusinessEl, {
+        attributes: true,
+        attributeFilter: ['hidden'],
+      });
+    }
+
     this.bindEvents();
+    this.bindExportPopovers();
+    this.bindLiveWatch();
     this.syncModeButtons();
     this.syncHostCapabilities();
+    this.syncLiveWatchUi();
   }
 
   /** 清空「项目文件」完整目录树的所有懒加载缓存与展开记忆 */
@@ -625,9 +716,19 @@ export class AtlasController {
     this.stackView.render(null);
     this.bizMindMap.render(null);
     this.bizLevelPopover.hidePopover?.();
+    this.codeExportPopover.hidePopover?.();
+    this.bizExportPopover.hidePopover?.();
+    // 切换工作区时重置实时生长基线与活跃窗口，避免跨项目误比对版本号
+    this.lastAtlasRevisionKey = '';
+    this.liveWatchBurstUntil = 0;
+    this.clearLiveWatchTimer();
     this.syncExpandLevelControl();
     this.syncBusinessCoverageUi();
     this.updateIndexStatusPill();
+    this.syncLiveWatchUi();
+    if (this.isFeatureTabVisible()) {
+      this.scheduleLiveWatchPoll();
+    }
   }
 
   /** 按当前活跃 Tab 控制代码/功能工作区的侧边栏展开/收起 */
@@ -956,10 +1057,12 @@ export class AtlasController {
     }
 
     this.rebuildAndRenderMindMap({ focusNodeId });
+    this.syncLiveWatchUi();
+    this.scheduleLiveWatchPoll();
   }
 
-  /** 切回工作台时静默刷新业务路线，仅在数据确有变动时重绘，避免视图闪烁 */
-  async refreshBusinessFlowsSilently(): Promise<void> {
+  /** 切回工作台或实时监听命中更新时静默刷新功能路线，仅在数据确有变动时重绘并锁住视口与阅读位置 */
+  async refreshBusinessFlowsSilently(opts: { fromLiveWatch?: boolean } = {}): Promise<void> {
     if (!this.activeRepoPath || this.isEditingBizStep || this.isRefreshingBizFlows) return;
     const targetRepo = this.activeRepoPath;
     this.isRefreshingBizFlows = true;
@@ -984,6 +1087,11 @@ export class AtlasController {
       });
       if (prevSnapshot === nextSnapshot) return;
 
+      const prevFlowCount = this.businessFlows.length;
+      const prevListScroll = this.bizList.scrollTop;
+      const prevInspectorScroll = this.bizInspectorEl.scrollTop;
+      const prevSelectedId = this.selectedBizNodeId;
+
       this.bizFlowsLoadedForRepo = targetRepo;
       this.projectOverview = nextOverview;
       this.commitBusinessFlows(res.flows);
@@ -991,7 +1099,17 @@ export class AtlasController {
       if (!this.bizExpandedInitialized) {
         this.bizExpandedInitialized = true;
       }
-      this.rebuildAndRenderMindMap({ preserveViewport: true });
+      // 空画布首次长出模块时自动居中适应，其余实时生长场景严格锁定当前视口避免跳动
+      const shouldPreserveViewport = prevFlowCount > 0;
+      this.rebuildAndRenderMindMap({ preserveViewport: shouldPreserveViewport });
+
+      this.bizList.scrollTop = prevListScroll;
+      if (this.selectedBizNodeId === prevSelectedId) {
+        this.bizInspectorEl.scrollTop = prevInspectorScroll;
+      }
+      if (opts.fromLiveWatch) {
+        this.flashLiveWatchSynced();
+      }
     } finally {
       this.isRefreshingBizFlows = false;
     }
@@ -2149,7 +2267,12 @@ export class AtlasController {
       this.selectedBizNodeId = 'root';
     }
 
+    // 热刷新重绘前先抓拍视口缩放与偏移，绘制后立即恢复，确保拖拽浏览期间不跳动
+    const viewportSnap = opts.preserveViewport ? this.bizMindMap.getViewportSnapshot() : null;
     this.bizMindMap.render(tree, this.selectedBizNodeId, Boolean(opts.preserveViewport));
+    if (viewportSnap) {
+      this.bizMindMap.restoreViewportSnapshot(viewportSnap);
+    }
     if (opts.focusNodeId) {
       this.bizMindMap.focusNode(opts.focusNodeId);
     }
@@ -2409,6 +2532,7 @@ export class AtlasController {
     if (this.bridge.canSendMessage()) {
       const sent = await this.bridge.sendMessage(prompt);
       if (sent) {
+        this.enterFeatureLiveWatchBurst();
         this.callbacks.showToast(
           `已派发 ${targetFlows.length} 条业务的局部增量同步任务`,
           'success',
@@ -2417,6 +2541,7 @@ export class AtlasController {
       }
     }
 
+    this.enterFeatureLiveWatchBurst();
     this.modalExportTitle.textContent = '复制下方局部增量同步指令发给对话即可更新';
     this.modalExportText.value = prompt;
     this.modalExport.showModal();
@@ -4200,11 +4325,13 @@ export class AtlasController {
       if (this.bridge.canSendMessage()) {
         const sent = await this.bridge.sendMessage(prompt);
         if (sent) {
+          this.enterFeatureLiveWatchBurst();
           this.callbacks.showToast('已发送功能路线反推指令，生成后在「功能路线」查看', 'success');
           return;
         }
       }
 
+      this.enterFeatureLiveWatchBurst();
       this.modalExportTitle.textContent = '当前为独立全屏视图：复制下方指令发给对话即可反推';
       this.modalExportText.value = prompt;
       this.modalExport.showModal();
@@ -4917,6 +5044,7 @@ export class AtlasController {
     toastMsg: string,
     fallbackModalTitle: string,
   ): Promise<void> {
+    this.enterFeatureLiveWatchBurst();
     if (this.bridge.canSendMessage()) {
       try {
         const sent = await this.bridge.sendMessage(prompt);
@@ -5249,21 +5377,360 @@ export class AtlasController {
     this.modalExport.showModal();
   }
 
-  /** 将文本写入剪贴板并给出轻提示 */
-  private async copyTextToClipboard(text: string, toastMsg: string): Promise<void> {
+  /** 将文本写入剪贴板并给出轻提示，失败时静默降级并在返回值告知调用方 */
+  private async copyTextToClipboard(text: string, toastMsg: string): Promise<boolean> {
     try {
       await navigator.clipboard.writeText(text);
       this.callbacks.showToast(toastMsg, 'success');
+      return true;
     } catch {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
-      this.callbacks.showToast(toastMsg, 'success');
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const copied = document.execCommand('copy');
+        ta.remove();
+        if (copied) {
+          this.callbacks.showToast(toastMsg, 'success');
+          return true;
+        }
+      } catch {
+        // 受限沙箱禁用剪贴板时由调用方提示文件落盘替代方案
+      }
+      return false;
     }
+  }
+
+  /** 为代码路线与功能思维导图统一绑定高清 SVG / 2x PNG 导出弹出面板（避免两套重复实现） */
+  private bindExportPopovers(): void {
+    this.setupCanvasExportPopover({
+      triggerBtn: this.btnCodeExportImg,
+      popoverEl: this.codeExportPopover,
+      getCanvas: () => {
+        // 步骤卡片模式下同步隐藏画布内容，确保随时都能导出完整矢量/位图
+        if (this.codeDisplayView === 'stack' && this.currentCodeGraph) {
+          this.codeCanvas.render(this.currentCodeGraph, this.selectedCodeNode?.id, true);
+        }
+        return {
+          svgEl: this.codeCanvas.getSvgElement(),
+          meta: this.codeCanvas.getExportMeta(),
+        };
+      },
+    });
+
+    this.setupCanvasExportPopover({
+      triggerBtn: this.btnBizExportImg,
+      popoverEl: this.bizExportPopover,
+      getCanvas: () => ({
+        svgEl: this.bizMindMap.getSvgElement(),
+        meta: this.bizMindMap.getExportMeta(),
+      }),
+    });
+  }
+
+  /** 同步全部导出弹出面板中的保存目录选中态，保持跨画布偏好一致 */
+  private syncExportDestinationButtons(): void {
+    for (const pop of [this.codeExportPopover, this.bizExportPopover]) {
+      for (const btn of pop.querySelectorAll<HTMLButtonElement>('[data-export-dest]')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.exportDest === this.exportDestination));
+      }
+    }
+  }
+
+  /** 初始化单个画布的导出图片弹出面板交互（复制 SVG / 保存 SVG / 导出 2x PNG + CSP 温和降级） */
+  private setupCanvasExportPopover(config: {
+    triggerBtn: HTMLButtonElement;
+    popoverEl: HTMLDivElement & { hidePopover?: () => void };
+    getCanvas: () => { svgEl: SVGSVGElement; meta: CanvasExportMeta };
+  }): void {
+    const { triggerBtn, popoverEl, getCanvas } = config;
+    const metaHintEl = popoverEl.querySelector<HTMLElement>('[data-export-meta]');
+    const actionBtns = Array.from(
+      popoverEl.querySelectorAll<HTMLButtonElement>('[data-export-action]'),
+    );
+    const destBtns = Array.from(
+      popoverEl.querySelectorAll<HTMLButtonElement>('[data-export-dest]'),
+    );
+    let isExporting = false;
+
+    const refreshPopoverState = () => {
+      const { meta } = getCanvas();
+      if (metaHintEl) {
+        metaHintEl.textContent = meta.hasContent
+          ? `${Math.ceil(meta.worldW)}×${Math.ceil(meta.worldH)} px · 还原当前主题配色`
+          : '当前画布暂无可导出图形';
+      }
+      for (const btn of actionBtns) {
+        btn.disabled = isExporting || !meta.hasContent;
+      }
+      this.syncExportDestinationButtons();
+    };
+
+    popoverEl.addEventListener('toggle', (ev) => {
+      const isOpen = (ev as ToggleEvent).newState === 'open';
+      triggerBtn.setAttribute('aria-expanded', String(isOpen));
+      if (!isOpen) return;
+      refreshPopoverState();
+      if (!CSS.supports('position-area: block-end')) {
+        positionPopoverNearTrigger(triggerBtn, popoverEl, true);
+      }
+    });
+
+    for (const destBtn of destBtns) {
+      destBtn.addEventListener('click', () => {
+        const nextDest = destBtn.dataset.exportDest as CanvasExportDestination | undefined;
+        if (!nextDest) return;
+        this.exportDestination = nextDest;
+        this.syncExportDestinationButtons();
+      });
+    }
+
+    for (const actionBtn of actionBtns) {
+      actionBtn.addEventListener('click', async () => {
+        if (isExporting) return;
+        const action = actionBtn.dataset.exportAction;
+        if (!action) return;
+
+        const { svgEl, meta } = getCanvas();
+        if (!meta.hasContent) {
+          this.callbacks.showToast('请先选择或展开有效图形后再导出', 'info');
+          return;
+        }
+
+        const titleSpan = actionBtn.querySelector<HTMLElement>('.export-pop-item-title');
+        const originLabel = titleSpan?.textContent || '';
+        isExporting = true;
+        for (const btn of actionBtns) btn.disabled = true;
+        if (action === 'save-png' && titleSpan) {
+          titleSpan.textContent = '正在导出 2x PNG…';
+        }
+
+        try {
+          const { svgText, width, height } = serializeStandaloneSvg(svgEl, {
+            title: meta.title,
+            fallbackWidth: meta.worldW,
+            fallbackHeight: meta.worldH,
+          });
+
+          if (action === 'copy-svg') {
+            const copied = await this.copyTextToClipboard(
+              svgText,
+              `已复制高清 SVG（${width}×${height}）到剪贴板`,
+            );
+            if (!copied) {
+              this.callbacks.showToast('当前环境限制剪贴板写入，请点击「保存 SVG 矢量图」', 'info');
+              return;
+            }
+            popoverEl.hidePopover?.();
+            return;
+          }
+
+          if (action === 'save-svg') {
+            const saved = await this.persistExportedAsset('svg', svgText, meta);
+            this.callbacks.showToast(`已保存高清 SVG：${saved.displayPath}`, 'success');
+            popoverEl.hidePopover?.();
+            return;
+          }
+
+          if (action === 'save-png') {
+            const pngDataUrl = await svgToPngBase64(svgText, width, height, 2);
+            if (!pngDataUrl) {
+              // 受 CSP 或 iframe 限制无法客户端栅格化时，自动降级保存矢量 SVG 绝不报错弹窗
+              const fallbackSaved = await this.persistExportedAsset('svg', svgText, meta);
+              this.callbacks.showToast(
+                `当前环境限制浏览器位图转码，已为您切换为矢量 SVG 导出：${fallbackSaved.displayPath}`,
+                'info',
+              );
+              popoverEl.hidePopover?.();
+              return;
+            }
+            const saved = await this.persistExportedAsset('png', pngDataUrl, meta);
+            this.callbacks.showToast(`已导出 2x 高清 PNG：${saved.displayPath}`, 'success');
+            popoverEl.hidePopover?.();
+          }
+        } catch (err) {
+          this.callbacks.showToast(err instanceof Error ? err.message : String(err), 'error');
+        } finally {
+          isExporting = false;
+          if (titleSpan && originLabel) titleSpan.textContent = originLabel;
+          refreshPopoverState();
+        }
+      });
+    }
+  }
+
+  /** 调用后端 app_save_exported_asset 安全落盘导出文件并返回可读路径提示 */
+  private async persistExportedAsset(
+    format: 'svg' | 'png',
+    content: string,
+    meta: CanvasExportMeta,
+  ): Promise<{ result: SaveExportedAssetResult; displayPath: string }> {
+    const result = await this.bridge.callTool<SaveExportedAssetResult>('app_save_exported_asset', {
+      ...(this.activeRepoPath ? { rootPath: this.activeRepoPath } : {}),
+      format,
+      content,
+      destination: this.exportDestination,
+      fileName: meta.suggestedFileName,
+    });
+    const displayPath = result.relPath ? `${result.relPath}（${result.absPath}）` : result.absPath;
+    return { result, displayPath };
+  }
+
+  /** 绑定功能路线实时生长状态胶囊点击暂停/恢复交互 */
+  private bindLiveWatch(): void {
+    this.btnBizLiveWatch.addEventListener('click', () => {
+      this.liveWatchPaused = !this.liveWatchPaused;
+      if (this.liveWatchPaused) {
+        this.clearLiveWatchTimer();
+        this.syncLiveWatchUi();
+        return;
+      }
+      this.syncLiveWatchUi();
+      this.scheduleLiveWatchPoll();
+      void this.runLiveWatchTick();
+    });
+  }
+
+  /** 判断当前功能路线页签是否处于可见激活态（同时校验宿主标签页与浏览器页面可见性） */
+  private isFeatureTabVisible(): boolean {
+    return !this.viewBusinessEl.hidden && document.visibilityState === 'visible';
+  }
+
+  /** 触发 AI 梳理/续挖/同步后立即切入 3.5 秒高频实时生长窗口 */
+  private enterFeatureLiveWatchBurst(durationMs = LIVE_WATCH_BURST_DURATION_MS): void {
+    this.liveWatchPaused = false;
+    this.liveWatchBurstUntil = Math.max(this.liveWatchBurstUntil, Date.now() + durationMs);
+    this.syncLiveWatchUi();
+    if (this.isFeatureTabVisible()) {
+      this.scheduleLiveWatchPoll();
+    }
+  }
+
+  /** 同步功能路线标题旁的实时监听微状态胶囊文案与呼吸样式 */
+  private syncLiveWatchUi(syncedJustNow = false): void {
+    if (!this.activeRepoPath) {
+      this.btnBizLiveWatch.hidden = true;
+      return;
+    }
+    this.btnBizLiveWatch.hidden = false;
+    const inBurst = !this.liveWatchPaused && Date.now() < this.liveWatchBurstUntil;
+    this.btnBizLiveWatch.classList.toggle('is-paused', this.liveWatchPaused);
+    this.btnBizLiveWatch.classList.toggle('is-active-burst', inBurst);
+    if (syncedJustNow) {
+      this.btnBizLiveWatch.classList.add('is-synced');
+    }
+
+    if (this.liveWatchPaused) {
+      this.bizLiveWatchLabel.textContent = '监听已暂停';
+      this.btnBizLiveWatch.title = '自动实时同步已暂停，点击恢复检测 AI 梳理写入';
+      this.btnBizLiveWatch.setAttribute('aria-label', '实时监听已暂停，点击恢复自动同步');
+    } else if (syncedJustNow) {
+      this.bizLiveWatchLabel.textContent = '已同步更新';
+      this.btnBizLiveWatch.title = '检测到 AI 写入新内容，已无跳动更新导图（点击可暂停）';
+      this.btnBizLiveWatch.setAttribute('aria-label', '已自动同步更新，点击暂停实时监听');
+    } else if (inBurst) {
+      this.bizLiveWatchLabel.textContent = '自动同步中';
+      this.btnBizLiveWatch.title = 'AI 梳理活跃窗口：每 3.5 秒无感同步画布生长（点击可暂停）';
+      this.btnBizLiveWatch.setAttribute('aria-label', '自动同步中，点击暂停实时监听');
+    } else {
+      this.bizLiveWatchLabel.textContent = '实时监听';
+      this.btnBizLiveWatch.title = '正在轻量监听业务路线变更，点击可暂停自动刷新';
+      this.btnBizLiveWatch.setAttribute('aria-label', '实时监听中，点击暂停自动同步');
+    }
+  }
+
+  /** 收到热刷新内容时短暂点亮胶囊反馈，随后恢复常态 */
+  private flashLiveWatchSynced(): void {
+    window.clearTimeout(this.liveWatchSyncedTimer);
+    this.syncLiveWatchUi(true);
+    this.liveWatchSyncedTimer = window.setTimeout(() => {
+      this.btnBizLiveWatch.classList.remove('is-synced');
+      this.syncLiveWatchUi(false);
+    }, 1800);
+  }
+
+  /** 清理功能路线轮询定时器 */
+  private clearLiveWatchTimer(): void {
+    if (this.liveWatchTimer !== undefined) {
+      window.clearTimeout(this.liveWatchTimer);
+      this.liveWatchTimer = undefined;
+    }
+  }
+
+  /** 仅当功能路线页签可见、存在仓库且未暂停时安排下一轮轻量版本检查 */
+  private scheduleLiveWatchPoll(): void {
+    this.clearLiveWatchTimer();
+    this.syncLiveWatchUi();
+    if (!this.activeRepoPath || this.liveWatchPaused || !this.isFeatureTabVisible()) {
+      return;
+    }
+    const inBurst = Date.now() < this.liveWatchBurstUntil;
+    const delayMs = inBurst ? LIVE_WATCH_BURST_INTERVAL_MS : LIVE_WATCH_IDLE_INTERVAL_MS;
+    this.liveWatchTimer = window.setTimeout(() => {
+      void this.runLiveWatchTick();
+    }, delayMs);
+  }
+
+  /** 单轮轻量 revision 探测（严格并发保护，避免挤占 AppBridge MAX_IN_FLIGHT = 3） */
+  private async runLiveWatchTick(): Promise<void> {
+    this.liveWatchTimer = undefined;
+    if (!this.activeRepoPath || this.liveWatchPaused || !this.isFeatureTabVisible()) {
+      this.syncLiveWatchUi();
+      return;
+    }
+    if (this.liveWatchInFlight || this.isRefreshingBizFlows || this.isEditingBizStep) {
+      this.scheduleLiveWatchPoll();
+      return;
+    }
+
+    const targetRepo = this.activeRepoPath;
+    this.liveWatchInFlight = true;
+    try {
+      const rev = await this.bridge.callTool<AtlasRevisionResult>('app_get_atlas_revision', {
+        repoPath: targetRepo,
+      });
+      if (targetRepo !== this.activeRepoPath) return;
+
+      const nextKey = formatFeatureRevisionKey(rev);
+      if (this.lastAtlasRevisionKey === '') {
+        // 首次对齐：若统计值已与本地不一致或刚发起 AI 梳理则刷新，否则仅记录基线省去全量拉取
+        const progress = computeFlowProgress(this.businessFlows);
+        const curStale = this.businessFlows.filter((f) => f.stale).length;
+        const statsChanged =
+          rev.flowStats.total !== progress.total ||
+          rev.flowStats.detailed !== progress.detailed ||
+          rev.flowStats.outline !== progress.outline ||
+          (rev.flowStats.stale ?? 0) !== curStale;
+        this.lastAtlasRevisionKey = nextKey;
+        if (statsChanged || (Date.now() < this.liveWatchBurstUntil && rev.revision !== 'empty')) {
+          await this.refreshBusinessFlowsSilently({ fromLiveWatch: true });
+        }
+      } else if (nextKey !== this.lastAtlasRevisionKey) {
+        this.lastAtlasRevisionKey = nextKey;
+        // 检测到连续写入时顺延活跃窗口，保证多模块分批落盘期间始终维持 3.5s 实时生长
+        this.liveWatchBurstUntil = Math.max(this.liveWatchBurstUntil, Date.now() + 90_000);
+        await this.refreshBusinessFlowsSilently({ fromLiveWatch: true });
+      }
+    } catch {
+      // 忽略瞬时轮询错误，保持界面零打扰
+    } finally {
+      this.liveWatchInFlight = false;
+      this.scheduleLiveWatchPoll();
+    }
+  }
+
+  /** 释放轮询定时器、可见性监听与画布资源 */
+  dispose(): void {
+    this.clearLiveWatchTimer();
+    window.clearTimeout(this.liveWatchSyncedTimer);
+    window.clearTimeout(this.scanPollTimer);
+    window.clearTimeout(this.searchTimer);
+    this.featureTabObserver?.disconnect();
+    document.removeEventListener('visibilitychange', this.handleDocVisibilityChange);
+    this.codeCanvas.dispose();
+    this.bizMindMap.dispose();
   }
 }
