@@ -448,15 +448,21 @@
 
             <div class="canvas-body">
               <div id="biz-mindmap-stage" class="canvas-stage"></div>
-              <div id="biz-node-finder" class="biz-node-finder atlas-search-wrap" hidden>
-                <input id="biz-node-query" type="search" role="combobox" placeholder="查找节点…" aria-label="查找项目中的节点" aria-autocomplete="list" aria-expanded="false" aria-controls="biz-node-options" autocomplete="off" />
-                <div id="biz-node-popup" class="biz-node-popup" hidden>
-                  <div class="biz-node-status">
-                    <span id="biz-node-count" role="status"></span>
+              <div id="biz-node-finder" class="node-finder biz-node-finder atlas-search-wrap" hidden>
+                <div class="node-finder-input-wrap">
+                  <svg class="node-finder-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <circle cx="7" cy="7" r="4.5"></circle>
+                    <line x1="10.4" y1="10.4" x2="13.8" y2="13.8" stroke-linecap="round"></line>
+                  </svg>
+                  <input id="biz-node-query" type="search" role="combobox" placeholder="查找节点…" aria-label="查找项目中的节点" aria-autocomplete="list" aria-expanded="false" aria-controls="biz-node-options" autocomplete="off" />
+                </div>
+                <div id="biz-node-popup" class="node-finder-popup biz-node-popup" hidden>
+                  <div class="node-finder-status biz-node-status">
+                    <span id="biz-node-count" class="node-finder-count" role="status"></span>
                     <button id="biz-node-prev" class="btn-xs" type="button" tabindex="-1">上一页</button>
                     <button id="biz-node-next" class="btn-xs" type="button" tabindex="-1">下一页</button>
                   </div>
-                  <div id="biz-node-options" role="listbox" aria-label="匹配节点"></div>
+                  <div id="biz-node-options" class="node-finder-options" role="listbox" aria-label="匹配节点"></div>
                 </div>
               </div>
               <div id="biz-canvas-empty" class="canvas-empty" hidden>
@@ -570,6 +576,24 @@
 
             <div class="canvas-body">
               <div id="journey-swimlane-stage" class="canvas-stage"></div>
+              <!-- 业务路线本地环节查找器浮层，支持按标题、泳道、阶段、状态或关联功能快速定位 -->
+              <div id="journey-node-finder" class="node-finder journey-node-finder atlas-search-wrap" hidden>
+                <div class="node-finder-input-wrap">
+                  <svg class="node-finder-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <circle cx="7" cy="7" r="4.5"></circle>
+                    <line x1="10.4" y1="10.4" x2="13.8" y2="13.8" stroke-linecap="round"></line>
+                  </svg>
+                  <input id="journey-node-query" type="search" role="combobox" placeholder="查找环节、阶段、状态或功能…" aria-label="查找业务路线中的环节节点" aria-autocomplete="list" aria-expanded="false" aria-controls="journey-node-options" autocomplete="off" />
+                </div>
+                <div id="journey-node-popup" class="node-finder-popup" hidden>
+                  <div class="node-finder-status">
+                    <span id="journey-node-count" class="node-finder-count" role="status"></span>
+                    <button id="journey-node-prev" class="btn-xs" type="button" tabindex="-1">上一页</button>
+                    <button id="journey-node-next" class="btn-xs" type="button" tabindex="-1">下一页</button>
+                  </div>
+                  <div id="journey-node-options" class="node-finder-options" role="listbox" aria-label="匹配的业务环节"></div>
+                </div>
+              </div>
               <div id="journey-canvas-empty" class="canvas-empty" hidden>
                 <div class="canvas-empty-card">
                   <h3>还没有梳理过整体业务路线</h3>
