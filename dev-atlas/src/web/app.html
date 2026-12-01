@@ -174,6 +174,9 @@
           <div id="sidebar-resizer" class="sidebar-resizer" title="拖拽调整侧边栏宽度"></div>
 
           <section class="editor-pane">
+            <!-- 多标签页横栏（P2-4：最多保留 10 个 LRU 打开文件，无打开文件时保持 hidden） -->
+            <div id="editor-tabs" class="editor-tabs" role="tablist" aria-label="已打开文件标签页" hidden></div>
+
             <div class="editor-toolbar">
               <div class="editor-nav">
                 <button id="btn-nav-back" class="icon-btn" type="button" title="后退到上一个文件" disabled>
@@ -245,6 +248,13 @@
                 <span id="status-message" class="status-item"></span>
               </div>
             </footer>
+
+            <!-- 多标签页右键快捷菜单（关闭当前 / 关闭其他 / 关闭已保存） -->
+            <div id="editor-tab-context-menu" class="context-menu editor-tab-context-menu" role="menu" aria-label="标签页右键菜单" hidden>
+              <button type="button" role="menuitem" data-tab-action="close-current">关闭当前</button>
+              <button type="button" role="menuitem" data-tab-action="close-others">关闭其他</button>
+              <button type="button" role="menuitem" data-tab-action="close-saved">关闭已保存</button>
+            </div>
           </section>
         </div>
       </section>
@@ -307,6 +317,58 @@
                   <button id="btn-code-zoom-out" class="icon-btn" type="button" title="缩小">−</button>
                   <button id="btn-code-fit" class="btn-xs" type="button" title="居中适应画布">居中</button>
                   <button id="btn-code-zoom-in" class="icon-btn" type="button" title="放大">+</button>
+                </div>
+
+                <!-- 代码路线画布导出高清 SVG / 2x PNG 弹出面板 -->
+                <button
+                  id="btn-code-export-img"
+                  class="toolbar-btn export-img-trigger"
+                  type="button"
+                  popovertarget="code-export-popover"
+                  aria-expanded="false"
+                  title="将当前代码路线导出为高清 SVG 矢量图或 2x PNG 位图"
+                >
+                  <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true">
+                    <rect x="2" y="2.5" width="12" height="11" rx="1.6"></rect>
+                    <circle cx="5.7" cy="6" r="1.1"></circle>
+                    <path d="M2.5 11.5l3.2-3 2.5 2.3 2.2-2 3.1 2.7"></path>
+                  </svg>
+                  <span>导出图片</span>
+                  <span class="biz-level-caret" aria-hidden="true">▾</span>
+                </button>
+                <div id="code-export-popover" popover="auto" class="canvas-export-popover" aria-label="导出代码路线高清图片">
+                  <div class="export-pop-head">
+                    <span class="export-pop-title">导出代码路线图片</span>
+                    <span class="export-pop-hint" data-export-meta>自动还原当前主题配色</span>
+                  </div>
+                  <div class="export-pop-dest" role="group" aria-label="保存目录">
+                    <button type="button" class="export-dest-btn" data-export-dest="workspace" aria-pressed="true">项目 docs/exports</button>
+                    <button type="button" class="export-dest-btn" data-export-dest="downloads" aria-pressed="false">下载目录</button>
+                    <button type="button" class="export-dest-btn" data-export-dest="desktop" aria-pressed="false">桌面</button>
+                  </div>
+                  <div class="export-pop-actions">
+                    <button type="button" class="export-pop-item" data-export-action="copy-svg">
+                      <span class="export-pop-item-main">
+                        <span class="export-pop-item-title">复制 SVG</span>
+                        <span class="export-pop-item-desc">写入剪贴板，可直接粘贴进文档或 Figma</span>
+                      </span>
+                      <span class="export-pop-badge">剪贴板</span>
+                    </button>
+                    <button type="button" class="export-pop-item" data-export-action="save-svg">
+                      <span class="export-pop-item-main">
+                        <span class="export-pop-item-title">保存 SVG 矢量图</span>
+                        <span class="export-pop-item-desc">自包含配色样式，任意放大不失真</span>
+                      </span>
+                      <span class="export-pop-badge">.svg</span>
+                    </button>
+                    <button type="button" class="export-pop-item" data-export-action="save-png">
+                      <span class="export-pop-item-main">
+                        <span class="export-pop-item-title">导出 2x 高清 PNG</span>
+                        <span class="export-pop-item-desc">高清位图落盘，受限环境自动切换 SVG</span>
+                      </span>
+                      <span class="export-pop-badge is-accent">2x PNG</span>
+                    </button>
+                  </div>
                 </div>
 
                 <button id="btn-attach-code-route" class="toolbar-btn" type="button" title="把当前路线摘要附带到 AI 对话">附带路线</button>
@@ -387,7 +449,19 @@
           <section class="atlas-canvas-pane">
             <div class="canvas-topbar">
               <div class="canvas-heading">
-                <h2 id="biz-graph-title" class="canvas-title">功能思维导图</h2>
+                <div class="canvas-title-row">
+                  <h2 id="biz-graph-title" class="canvas-title">功能思维导图</h2>
+                  <button
+                    id="btn-biz-live-watch"
+                    class="live-watch-pill"
+                    type="button"
+                    hidden
+                    title="自动检测 AI 梳理写入并实时生长导图，点击可暂停或恢复"
+                  >
+                    <span class="live-watch-dot" aria-hidden="true"></span>
+                    <span id="biz-live-watch-label" class="live-watch-label">实时监听</span>
+                  </button>
+                </div>
                 <p id="biz-graph-sub" class="canvas-sub">点击节点 + 号逐层展开模块、功能与前后端步骤</p>
                 <div id="biz-coverage-strip" class="biz-coverage-strip" hidden>
                   <progress id="biz-coverage-bar" class="biz-progress" value="0" max="1" aria-label="功能深挖进度"></progress>
@@ -441,6 +515,57 @@
                   </button>
                 </div>
                 <button id="btn-biz-fit" class="btn-xs" type="button" title="居中适应画布">居中</button>
+                <!-- 功能思维导图导出高清 SVG / 2x PNG 弹出面板 -->
+                <button
+                  id="btn-biz-export-img"
+                  class="toolbar-btn export-img-trigger"
+                  type="button"
+                  popovertarget="biz-export-popover"
+                  aria-expanded="false"
+                  title="将当前功能思维导图导出为高清 SVG 矢量图或 2x PNG 位图"
+                >
+                  <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true">
+                    <rect x="2" y="2.5" width="12" height="11" rx="1.6"></rect>
+                    <circle cx="5.7" cy="6" r="1.1"></circle>
+                    <path d="M2.5 11.5l3.2-3 2.5 2.3 2.2-2 3.1 2.7"></path>
+                  </svg>
+                  <span>导出图片</span>
+                  <span class="biz-level-caret" aria-hidden="true">▾</span>
+                </button>
+                <div id="biz-export-popover" popover="auto" class="canvas-export-popover" aria-label="导出功能导图高清图片">
+                  <div class="export-pop-head">
+                    <span class="export-pop-title">导出功能导图图片</span>
+                    <span class="export-pop-hint" data-export-meta>自动还原当前主题配色</span>
+                  </div>
+                  <div class="export-pop-dest" role="group" aria-label="保存目录">
+                    <button type="button" class="export-dest-btn" data-export-dest="workspace" aria-pressed="true">项目 docs/exports</button>
+                    <button type="button" class="export-dest-btn" data-export-dest="downloads" aria-pressed="false">下载目录</button>
+                    <button type="button" class="export-dest-btn" data-export-dest="desktop" aria-pressed="false">桌面</button>
+                  </div>
+                  <div class="export-pop-actions">
+                    <button type="button" class="export-pop-item" data-export-action="copy-svg">
+                      <span class="export-pop-item-main">
+                        <span class="export-pop-item-title">复制 SVG</span>
+                        <span class="export-pop-item-desc">写入剪贴板，可直接粘贴进文档或 Figma</span>
+                      </span>
+                      <span class="export-pop-badge">剪贴板</span>
+                    </button>
+                    <button type="button" class="export-pop-item" data-export-action="save-svg">
+                      <span class="export-pop-item-main">
+                        <span class="export-pop-item-title">保存 SVG 矢量图</span>
+                        <span class="export-pop-item-desc">自包含配色样式，任意放大不失真</span>
+                      </span>
+                      <span class="export-pop-badge">.svg</span>
+                    </button>
+                    <button type="button" class="export-pop-item" data-export-action="save-png">
+                      <span class="export-pop-item-main">
+                        <span class="export-pop-item-title">导出 2x 高清 PNG</span>
+                        <span class="export-pop-item-desc">高清位图落盘，受限环境自动切换 SVG</span>
+                      </span>
+                      <span class="export-pop-badge is-accent">2x PNG</span>
+                    </button>
+                  </div>
+                </div>
                 <button id="btn-export-biz-tree" class="toolbar-btn" type="button" title="导出完整业务与功能路线上手手册">导出手册</button>
                 <button id="btn-new-business-flow" class="toolbar-btn" type="button" title="手动添加一条功能卡片">+ 新建</button>
               </div>
@@ -551,7 +676,19 @@
           <section class="atlas-canvas-pane">
             <div class="canvas-topbar">
               <div class="canvas-heading">
-                <h2 id="journey-graph-title" class="canvas-title">业务路线（整体业务流程）</h2>
+                <div class="canvas-title-row">
+                  <h2 id="journey-graph-title" class="canvas-title">业务路线（整体业务流程）</h2>
+                  <button
+                    id="btn-journey-live-watch"
+                    class="live-watch-pill"
+                    type="button"
+                    hidden
+                    title="自动检测 AI 串联写入并实时刷新业务路线，点击可暂停或恢复"
+                  >
+                    <span class="live-watch-dot" aria-hidden="true"></span>
+                    <span id="journey-live-watch-label" class="live-watch-label">实时监听</span>
+                  </button>
+                </div>
                 <p id="journey-graph-sub" class="canvas-sub">从前置准备、发起上报、计划派单到执行验收的端到端整体流程</p>
               </div>
 
@@ -568,6 +705,57 @@
                   <button id="btn-journey-zoom-out" class="icon-btn" type="button" title="缩小">−</button>
                   <button id="btn-journey-fit" class="btn-xs" type="button" title="居中适应画布">居中</button>
                   <button id="btn-journey-zoom-in" class="icon-btn" type="button" title="放大">+</button>
+                </div>
+                <!-- 业务路线泳道图导出高清 SVG / 2x PNG 弹出面板 -->
+                <button
+                  id="btn-journey-export-img"
+                  class="toolbar-btn export-img-trigger"
+                  type="button"
+                  popovertarget="journey-export-popover"
+                  aria-expanded="false"
+                  title="将当前业务路线导出为高清 SVG 矢量图或 2x PNG 位图"
+                >
+                  <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true">
+                    <rect x="2" y="2.5" width="12" height="11" rx="1.6"></rect>
+                    <circle cx="5.7" cy="6" r="1.1"></circle>
+                    <path d="M2.5 11.5l3.2-3 2.5 2.3 2.2-2 3.1 2.7"></path>
+                  </svg>
+                  <span>导出图片</span>
+                  <span class="biz-level-caret" aria-hidden="true">▾</span>
+                </button>
+                <div id="journey-export-popover" popover="auto" class="canvas-export-popover" aria-label="导出业务路线高清图片">
+                  <div class="export-pop-head">
+                    <span class="export-pop-title">导出业务路线图片</span>
+                    <span class="export-pop-hint" data-export-meta>自动还原当前主题配色</span>
+                  </div>
+                  <div class="export-pop-dest" role="group" aria-label="保存目录">
+                    <button type="button" class="export-dest-btn" data-export-dest="workspace" aria-pressed="true">项目 docs/exports</button>
+                    <button type="button" class="export-dest-btn" data-export-dest="downloads" aria-pressed="false">下载目录</button>
+                    <button type="button" class="export-dest-btn" data-export-dest="desktop" aria-pressed="false">桌面</button>
+                  </div>
+                  <div class="export-pop-actions">
+                    <button type="button" class="export-pop-item" data-export-action="copy-svg">
+                      <span class="export-pop-item-main">
+                        <span class="export-pop-item-title">复制 SVG</span>
+                        <span class="export-pop-item-desc">写入剪贴板，可直接粘贴进文档或 Figma</span>
+                      </span>
+                      <span class="export-pop-badge">剪贴板</span>
+                    </button>
+                    <button type="button" class="export-pop-item" data-export-action="save-svg">
+                      <span class="export-pop-item-main">
+                        <span class="export-pop-item-title">保存 SVG 矢量图</span>
+                        <span class="export-pop-item-desc">自包含配色样式，任意放大不失真</span>
+                      </span>
+                      <span class="export-pop-badge">.svg</span>
+                    </button>
+                    <button type="button" class="export-pop-item" data-export-action="save-png">
+                      <span class="export-pop-item-main">
+                        <span class="export-pop-item-title">导出 2x 高清 PNG</span>
+                        <span class="export-pop-item-desc">高清位图落盘，受限环境自动切换 SVG</span>
+                      </span>
+                      <span class="export-pop-badge is-accent">2x PNG</span>
+                    </button>
+                  </div>
                 </div>
                 <button id="btn-export-journey" class="toolbar-btn" type="button" title="导出当前业务路线的 Mermaid 流程图与对照表">导出手册</button>
                 <button id="btn-new-journey" class="toolbar-btn" type="button" title="新建一条整体业务路线">+ 新建</button>
