@@ -42,6 +42,8 @@ import {
   revealFileForGroup,
   resolveRootDir,
   resolveSafePath,
+  saveExportedAsset,
+  saveExportedAssetForGroup,
   searchFiles,
   searchFilesForGroup,
   statFileSafe,
@@ -726,6 +728,19 @@ const InspectRouteSchema = z.object({
   sourceKind: z.enum(['process', 'route', 'symbol']),
   target: z.string().min(1),
   includeSnippets: z.boolean().optional().default(true),
+});
+/** 轻量检查业务资产版本号的入参校验 */
+const GetAtlasRevisionSchema = z.object({
+  repoPath: z.string().optional(),
+});
+/** 画布导出 SVG / PNG 落盘工具的入参校验 */
+const SaveExportedAssetSchema = z.object({
+  rootPath: z.string().optional(),
+  format: z.enum(['svg', 'png']),
+  content: z.string().min(1, '导出内容不能为空'),
+  destination: z.enum(['workspace', 'downloads', 'desktop']).optional().default('workspace'),
+  relPath: z.string().optional(),
+  fileName: z.string().optional(),
 });
 
 const APP_ONLY_META = { ui: { visibility: ['app'] } };
@@ -1617,6 +1632,42 @@ const TOOLS = [
     },
     _meta: APP_ONLY_META,
   },
+  {
+    name: 'app_save_exported_asset',
+    title: '保存导出画布图片或矢量图',
+    description:
+      '安全将前端序列化的 SVG 文本或 Base64 PNG 图片写入当前工作区（支持 group:<id>）或用户 Downloads/Desktop 目录（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rootPath: {
+          type: 'string',
+          description: '可选：单仓路径或组合标识 group:<id>，省略时自动解析当前工作区',
+        },
+        format: { type: 'string', enum: ['svg', 'png'] },
+        content: {
+          type: 'string',
+          description: 'SVG UTF-8 文本或 PNG Base64 字符串（支持 data:image/png;base64, 前缀，上限 20 MiB）',
+        },
+        destination: {
+          type: 'string',
+          enum: ['workspace', 'downloads', 'desktop'],
+          description: '落盘目标位置，默认 workspace',
+        },
+        relPath: {
+          type: 'string',
+          description: 'workspace 模式下的相对保存路径（如 docs/exports/flow.svg 或 <alias>/...），省略时默认 docs/exports/',
+        },
+        fileName: {
+          type: 'string',
+          description: '可选：默认导出文件名（downloads/desktop 模式自动防重名覆盖）',
+        },
+      },
+      required: ['format', 'content'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
   // ---------- 代码与业务路线内部工具 ----------
   {
     name: 'app_list_projects',
@@ -1986,6 +2037,23 @@ const TOOLS = [
         journeyIds: { type: 'array', minItems: 1, items: { type: 'string' } },
       },
       required: ['repoPath', 'journeyIds'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_get_atlas_revision',
+    title: '轻量获取业务路线版本号',
+    description:
+      '仅通过 stat 轻缓存检查功能路线与业务路线是否变化，绝不重算源码 SHA-256（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: {
+          type: 'string',
+          description: '可选：单仓路径或组合标识 group:<id>，省略时自动解析当前工作区',
+        },
+      },
       additionalProperties: false,
     },
     _meta: APP_ONLY_META,
@@ -2745,6 +2813,44 @@ async function main() {
           return appJsonResult(result as unknown as Record<string, unknown>);
         }
 
+        case 'app_save_exported_asset': {
+          const args = SaveExportedAssetSchema.parse(rawArgs);
+          if (args.destination === 'downloads' || args.destination === 'desktop') {
+            const result = await saveExportedAsset('', {
+              format: args.format,
+              content: args.content,
+              destination: args.destination,
+              relPath: args.relPath,
+              fileName: args.fileName,
+            });
+            return appJsonResult(result as unknown as Record<string, unknown>);
+          }
+          let targetRoot = args.rootPath?.trim();
+          if (!targetRoot) {
+            targetRoot = (await resolveOpenTarget(server, store, undefined, undefined, convId)).rootPath;
+          } else if (!isGroupRef(targetRoot)) {
+            const matchedGroup = await store.findGroupByRefOrName(targetRoot);
+            if (matchedGroup) targetRoot = buildGroupRef(matchedGroup.id);
+          }
+          const members = await resolveGroupMembersIfNeeded(store, targetRoot);
+          const result = members
+            ? await saveExportedAssetForGroup(members, {
+                format: args.format,
+                content: args.content,
+                destination: 'workspace',
+                relPath: args.relPath,
+                fileName: args.fileName,
+              })
+            : await saveExportedAsset(targetRoot, {
+                format: args.format,
+                content: args.content,
+                destination: 'workspace',
+                relPath: args.relPath,
+                fileName: args.fileName,
+              });
+          return appJsonResult(result as unknown as Record<string, unknown>);
+        }
+
         // -------------------- App-Only 图谱与业务路线工具 --------------------
         case 'app_list_projects': {
           const activeWorkspaces = await discoverActiveWorkspaces(server, store, convId);
@@ -3148,6 +3254,16 @@ async function main() {
           return appJsonResult({ markdown, title: journey.title });
         }
 
+        case 'app_get_atlas_revision': {
+          const args = GetAtlasRevisionSchema.parse(rawArgs);
+          const rootPath = args.repoPath?.trim()
+            ? args.repoPath.trim()
+            : (await resolveOpenTarget(server, store, undefined, undefined, convId)).rootPath;
+          const canonical = await resolveRepoOrGroupRef(store, engine, rootPath);
+          const revision = await flowStore.getRevision(canonical);
+          return appJsonResult(revision as unknown as Record<string, unknown>);
+        }
+
         default:
           return {
             isError: true,
@@ -3181,7 +3297,10 @@ async function main() {
       return typeof value === 'function' ? value.bind(target) : value;
     },
   });
-  const transport = new StdioServerTransport(process.stdin, protectedStdout);
+  // 将 stdio 单帧接收缓冲区上限提升至 32 MiB，兼容最大 20 MiB PNG Base64 导出请求而不触发 10 MiB 默认断连
+  const transport = new StdioServerTransport(process.stdin, protectedStdout, {
+    maxBufferSize: 32 * 1024 * 1024,
+  });
   await server.connect(transport);
 }
 

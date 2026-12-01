@@ -532,8 +532,10 @@ async function main() {
       'atlas_get_module_workpack',
       'atlas_save_business_outlines',
       'atlas_list_business_flows',
+      'atlas_get_business_flow',
       'atlas_ack_business_flows',
       'atlas_list_business_journeys',
+      'atlas_get_business_journey',
       'atlas_save_business_journey',
       'atlas_save_business_journeys',
       'atlas_ack_business_journeys',
@@ -546,8 +548,8 @@ async function main() {
     const appTools = tools.filter((t) => t.name.startsWith('app_'));
     assert.equal(
       appTools.length,
-      41,
-      '12 个文件工作台工具 + 26 个图谱、功能路线与业务路线工具 + 3 个组合工作区工具共计 41 个 app_* 内部工具',
+      43,
+      '13 个文件与导出工作台工具 + 27 个图谱、功能路线与业务路线工具 + 3 个组合工作区工具共计 43 个 app_* 内部工具',
     );
     for (const t of appTools) {
       assert.deepEqual(t._meta?.ui?.visibility, ['app'], `${t.name} 必须设置 visibility: ["app"]`);
@@ -630,9 +632,44 @@ async function main() {
       arguments: { rootPath: realWorkspaceA, query: 'reserveInventory', mode: 'content' },
     });
     assert.ok(
-      searchContentRes.structuredContent.hits.some((h) => h.relPath === 'src/order.ts'),
-      '全文内容搜索必须命中 src/order.ts',
+      searchContentRes.structuredContent.hits.some(
+        (h) => h.relPath === 'src/order.ts' && h.line === 8 && (h.excerpt || '').includes('reserveInventory'),
+      ) &&
+        searchContentRes.structuredContent.hits.some(
+          (h) => h.relPath === 'src/inventory.ts' && h.line === 6 && (h.excerpt || '').includes('reserveInventory'),
+        ),
+      'P1-1 全文内容搜索必须命中 src/order.ts 与 src/inventory.ts 并返回准确行号与摘要',
     );
+
+    // 验证 P1-1 符号链接逃逸拦截：指向工作区外的软链文件绝不可被搜索或读取
+    const outsideSecretPath = path.join(realWorkspaceB, 'outside-secret.txt');
+    const escapedLinkPath = path.join(realWorkspaceA, 'escaped-secret-link.txt');
+    await fs.writeFile(outsideSecretPath, 'OUTSIDE_ESCAPE_SECRET_TOKEN_P1\n', 'utf8');
+    await fs.symlink(outsideSecretPath, escapedLinkPath);
+    try {
+      const escapedSearchRes = await client.callTool({
+        name: 'app_search_files',
+        arguments: { rootPath: realWorkspaceA, query: 'OUTSIDE_ESCAPE_SECRET_TOKEN_P1', mode: 'content' },
+      });
+      assert.equal(
+        escapedSearchRes.structuredContent.hits.length,
+        0,
+        'P1-1 全文搜索必须拦截指向根目录之外的符号链接',
+      );
+      const escapedReadRes = await client.callTool({
+        name: 'app_read_file',
+        arguments: { rootPath: realWorkspaceA, relPath: 'escaped-secret-link.txt' },
+      });
+      assert.equal(escapedReadRes.isError, true, '读取指向工作区外的符号链接必须报错拦截');
+    } finally {
+      await fs.rm(escapedLinkPath, { force: true });
+    }
+
+    const searchInvalidRoot = await client.callTool({
+      name: 'app_search_files',
+      arguments: { rootPath: path.join(tempBase, 'nonexistent-root-dir'), query: 'order', mode: 'content' },
+    });
+    assert.equal(searchInvalidRoot.isError, true, '不存在的根目录搜索必须返回错误');
 
     await client.callTool({
       name: 'app_fs_mutate',
@@ -657,6 +694,55 @@ async function main() {
       arguments: { rootPath: realWorkspaceA, relPath: '../../etc/passwd' },
     });
     assert.equal(fsEscape.isError, true, '文件编辑器读取必须拦截路径越界');
+
+    // 5.1 验证 P2-2 画布导出资产安全落盘（单仓 SVG/PNG 保存、默认 docs/exports/ 路径与越界/非法后缀拦截）
+    const sampleSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#fff"/></svg>';
+    const saveSvgRes = await client.callTool({
+      name: 'app_save_exported_asset',
+      arguments: {
+        rootPath: realWorkspaceA,
+        format: 'svg',
+        content: sampleSvg,
+        destination: 'workspace',
+        fileName: 'order-mindmap.svg',
+      },
+    });
+    assert.equal(saveSvgRes.structuredContent.relPath, 'docs/exports/order-mindmap.svg');
+    assert.equal(saveSvgRes.structuredContent.format, 'svg');
+    assert.equal(
+      await fs.readFile(saveSvgRes.structuredContent.absPath, 'utf8'),
+      sampleSvg,
+      'P2-2 保存的 SVG 文件内容必须与输入一致',
+    );
+
+    // 1x1 透明 PNG Base64 夹具（带 data:image/png;base64, 前缀，校验前缀剥离与二进制落盘）
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+    const savePngRes = await client.callTool({
+      name: 'app_save_exported_asset',
+      arguments: {
+        rootPath: realWorkspaceA,
+        format: 'png',
+        content: `data:image/png;base64,${pngBase64}`,
+        destination: 'workspace',
+        relPath: 'docs/exports/custom-flow.png',
+      },
+    });
+    assert.equal(savePngRes.structuredContent.relPath, 'docs/exports/custom-flow.png');
+    assert.equal(savePngRes.structuredContent.format, 'png');
+    const savedPngBytes = await fs.readFile(savePngRes.structuredContent.absPath);
+    assert.deepEqual(savedPngBytes.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]), 'P2-2 必须写入有效 PNG 二进制头');
+
+    for (const badExport of [
+      { rootPath: realWorkspaceA, format: 'svg', content: sampleSvg, destination: 'workspace', relPath: '../../outside.svg' },
+      { rootPath: realWorkspaceA, format: 'svg', content: sampleSvg, destination: 'workspace', relPath: '/tmp/abs-outside.svg' },
+      { rootPath: realWorkspaceA, format: 'svg', content: sampleSvg, destination: 'workspace', relPath: 'docs/exports/evil.html' },
+      { rootPath: realWorkspaceA, format: 'svg', content: sampleSvg, destination: 'workspace', relPath: 'docs/exports/mismatch.png' },
+      { rootPath: realWorkspaceA, format: 'png', content: 'not_valid_base64!!!', destination: 'workspace', relPath: 'docs/exports/bad.png' },
+    ]) {
+      const badRes = await client.callTool({ name: 'app_save_exported_asset', arguments: badExport });
+      assert.equal(badRes.isError, true, `P2-2 必须拦截非法导出请求：${JSON.stringify(badExport.relPath || badExport.format)}`);
+    }
+    await fs.rm(path.join(realWorkspaceA, 'docs'), { recursive: true, force: true });
 
     // 6. 启动后台 --index-only 扫描并验证零污染
     const scanStart = await client.callTool({
@@ -2065,6 +2151,80 @@ async function main() {
     assert.equal(filteredQuery.structuredContent.journeys.length, 1);
     assert.equal(filteredQuery.structuredContent.journeys[0].id, mainJourneyId);
 
+    // 校验 P1-2 模型精准读取工具：atlas_get_business_flow 与 atlas_get_business_journey
+    const getSingleFlowRes = await client.callTool({
+      name: 'atlas_get_business_flow',
+      arguments: { repoPath: realWorkspaceA, flowId: linkedFlowId },
+    });
+    assert.equal(getSingleFlowRes.structuredContent.flows.length, 1);
+    assert.equal(getSingleFlowRes.structuredContent.flows[0].id, linkedFlowId);
+    assert.equal(getSingleFlowRes.structuredContent.flows[0].steps.length, 1);
+    assert.deepEqual(getSingleFlowRes.structuredContent.missingIds, []);
+
+    const getBatchFlowRes = await client.callTool({
+      name: 'atlas_get_business_flow',
+      arguments: { repoPath: realWorkspaceA, flowIds: [linkedFlowId, 'missing-flow-x', linkedFlowId] },
+    });
+    assert.equal(getBatchFlowRes.structuredContent.flows.length, 1, '重复 ID 必须去重');
+    assert.deepEqual(getBatchFlowRes.structuredContent.missingIds, ['missing-flow-x']);
+
+    const tooManyFlowsErr = await client.callTool({
+      name: 'atlas_get_business_flow',
+      arguments: { repoPath: realWorkspaceA, flowIds: ['f1', 'f2', 'f3', 'f4', 'f5', 'f6'] },
+    });
+    assert.equal(tooManyFlowsErr.isError, true, 'P1-2 超过 5 条 flowIds 必须报错');
+
+    const emptyFlowReqErr = await client.callTool({
+      name: 'atlas_get_business_flow',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    assert.equal(emptyFlowReqErr.isError, true, 'P1-2 未传 flowId 与 flowIds 必须报错');
+
+    const getJourneyWithFlowsRes = await client.callTool({
+      name: 'atlas_get_business_journey',
+      arguments: { repoPath: realWorkspaceA, journeyId: mainJourneyId, includeLinkedFlows: true },
+    });
+    assert.equal(getJourneyWithFlowsRes.structuredContent.journeys.length, 1);
+    assert.equal(getJourneyWithFlowsRes.structuredContent.journeys[0].nodes.length, 3);
+    assert.deepEqual(getJourneyWithFlowsRes.structuredContent.missingIds, []);
+    assert.equal(getJourneyWithFlowsRes.structuredContent.linkedFlows?.length, 1);
+    assert.equal(getJourneyWithFlowsRes.structuredContent.linkedFlows[0].id, linkedFlowId);
+    assert.equal(
+      getJourneyWithFlowsRes.structuredContent.linkedFlows[0].steps,
+      undefined,
+      'includeLinkedFlows 返回的关联功能卡必须是轻量摘要（不含 steps）',
+    );
+
+    const getBatchJourneyRes = await client.callTool({
+      name: 'atlas_get_business_journey',
+      arguments: { repoPath: realWorkspaceA, journeyIds: [mainJourneyId, 'missing-journey-y'] },
+    });
+    assert.equal(getBatchJourneyRes.structuredContent.journeys.length, 1);
+    assert.deepEqual(getBatchJourneyRes.structuredContent.missingIds, ['missing-journey-y']);
+    assert.equal(getBatchJourneyRes.structuredContent.linkedFlows, undefined);
+
+    const tooManyJourneysErr = await client.callTool({
+      name: 'atlas_get_business_journey',
+      arguments: { repoPath: realWorkspaceA, journeyIds: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6'] },
+    });
+    assert.equal(tooManyJourneysErr.isError, true, 'P1-2 超过 5 条 journeyIds 必须报错');
+
+    // 校验 P2-3 轻量 revision 检查接口：缓存命中一致 + 新增骨架后 revision 与统计即时递增
+    const revBeforeOutline = await client.callTool({
+      name: 'app_get_atlas_revision',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    const revCachedHit = await client.callTool({
+      name: 'app_get_atlas_revision',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    assert.equal(
+      revCachedHit.structuredContent.revision,
+      revBeforeOutline.structuredContent.revision,
+      'P2-3 文件未变更时连续查询 revision 必须保持一致（命中缓存）',
+    );
+    assert.equal(revBeforeOutline.structuredContent.journeyStats.total, 3);
+
     // 校验交叉写入互不擦除：写入/更新功能路线后业务路线必须 100% 保留
     const flowsCountBefore = (
       await client.callTool({
@@ -2088,6 +2248,24 @@ async function main() {
         ],
       },
     });
+
+    const revAfterOutline = await client.callTool({
+      name: 'app_get_atlas_revision',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    assert.notEqual(
+      revAfterOutline.structuredContent.revision,
+      revBeforeOutline.structuredContent.revision,
+      'P2-3 新增功能骨架后 revision 必须立即变化',
+    );
+    assert.equal(
+      revAfterOutline.structuredContent.flowStats.total,
+      revBeforeOutline.structuredContent.flowStats.total + 1,
+    );
+    assert.equal(
+      revAfterOutline.structuredContent.flowStats.outline,
+      revBeforeOutline.structuredContent.flowStats.outline + 1,
+    );
 
     const journeysAfterFlowWrite = await client.callTool({
       name: 'atlas_list_business_journeys',
@@ -2278,6 +2456,20 @@ async function main() {
     });
     assert.equal(delAllRes.structuredContent.deletedFlows, true);
 
+    // 彻底删除后，P2-3 必须返回稳定空版本号与零统计
+    const emptyRevRes1 = await client.callTool({
+      name: 'app_get_atlas_revision',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    const emptyRevRes2 = await client.callTool({
+      name: 'app_get_atlas_revision',
+      arguments: { repoPath: realWorkspaceA },
+    });
+    assert.equal(emptyRevRes1.structuredContent.revision, 'empty');
+    assert.equal(emptyRevRes2.structuredContent.revision, emptyRevRes1.structuredContent.revision);
+    assert.equal(emptyRevRes1.structuredContent.flowStats.total, 0);
+    assert.equal(emptyRevRes1.structuredContent.journeyStats.total, 0);
+
     // 9. 验证「多文件夹组合项目」跨独立仓库联合检索、跨仓接口配对、符号追踪与业务路线标脏闭环
     const splitFrontend = path.join(tempBase, 'split-frontend');
     const splitBackend = path.join(tempBase, 'split-backend');
@@ -2399,12 +2591,73 @@ async function main() {
       arguments: { rootPath: groupRef, query: 'cancelSplitOrder', mode: 'content' },
     });
     assert.ok(
-      groupContentSearch.structuredContent.hits.some((h) => h.relPath === 'web-fe/src/api/orderApi.ts') &&
-        groupContentSearch.structuredContent.hits.some((h) =>
-          h.relPath.startsWith('java-be/') && h.relPath.endsWith('SplitOrderController.java'),
+      groupContentSearch.structuredContent.hits.some(
+        (h) =>
+          h.relPath === 'web-fe/src/api/orderApi.ts' &&
+          h.line === 2 &&
+          (h.excerpt || '').includes('cancelSplitOrderApi'),
+      ) &&
+        groupContentSearch.structuredContent.hits.some(
+          (h) =>
+            h.relPath === 'java-be/src/main/java/com/split/SplitOrderController.java' &&
+            h.line === 8 &&
+            (h.excerpt || '').includes('cancelSplitOrder'),
         ),
-      '组合项目全文搜索必须同时命中分散的前端与后端成员文件',
+      '组合项目全文搜索必须同时命中分散的前端与后端成员文件并给出准确行号与摘要',
     );
+
+    const groupLinkEscape = path.join(realSplitFe, 'group-escape-link.txt');
+    await fs.symlink(path.join(realWorkspaceB, 'outside-secret.txt'), groupLinkEscape);
+    try {
+      const groupEscapeSearch = await client.callTool({
+        name: 'app_search_files',
+        arguments: { rootPath: groupRef, query: 'OUTSIDE_ESCAPE_SECRET_TOKEN_P1', mode: 'content' },
+      });
+      assert.equal(groupEscapeSearch.structuredContent.hits.length, 0, '组合项目搜索必须拦截跨出成员目录的符号链接');
+    } finally {
+      await fs.rm(groupLinkEscape, { force: true });
+    }
+
+    // 验证组合项目下的 P2-2 画布导出落盘（指定成员前缀 & 默认首个成员 & 越界拦截）
+    const saveGroupExplicitRes = await client.callTool({
+      name: 'app_save_exported_asset',
+      arguments: {
+        rootPath: groupRef,
+        format: 'svg',
+        content: sampleSvg,
+        destination: 'workspace',
+        relPath: 'java-be/docs/exports/group-be.svg',
+      },
+    });
+    assert.equal(saveGroupExplicitRes.structuredContent.relPath, 'java-be/docs/exports/group-be.svg');
+    assert.equal(await fs.readFile(saveGroupExplicitRes.structuredContent.absPath, 'utf8'), sampleSvg);
+
+    const saveGroupDefaultRes = await client.callTool({
+      name: 'app_save_exported_asset',
+      arguments: {
+        rootPath: groupRef,
+        format: 'svg',
+        content: sampleSvg,
+        destination: 'workspace',
+        fileName: 'group-default.svg',
+      },
+    });
+    assert.equal(saveGroupDefaultRes.structuredContent.relPath, 'web-fe/docs/exports/group-default.svg');
+    assert.equal(await fs.readFile(saveGroupDefaultRes.structuredContent.absPath, 'utf8'), sampleSvg);
+
+    const groupExportEscape = await client.callTool({
+      name: 'app_save_exported_asset',
+      arguments: {
+        rootPath: groupRef,
+        format: 'svg',
+        content: sampleSvg,
+        destination: 'workspace',
+        relPath: 'web-fe/../../outside.svg',
+      },
+    });
+    assert.equal(groupExportEscape.isError, true, '组合项目导出必须拦截成员目录越界');
+    await fs.rm(path.join(realSplitBe, 'docs'), { recursive: true, force: true });
+    await fs.rm(path.join(realSplitFe, 'docs'), { recursive: true, force: true });
 
     const readSplitFeFile = await client.callTool({
       name: 'app_read_file',
@@ -2601,6 +2854,22 @@ async function main() {
       },
     });
     const groupFlowId = groupFlowSave.structuredContent.flow.id;
+
+    // 校验组合项目下 P1-2 精准读取与 P2-3 revision 检查
+    const groupFlowGet = await client.callTool({
+      name: 'atlas_get_business_flow',
+      arguments: { repoPath: groupRef, flowId: groupFlowId },
+    });
+    assert.equal(groupFlowGet.structuredContent.flows[0]?.id, groupFlowId);
+    assert.equal(groupFlowGet.structuredContent.flows[0]?.steps.length, 2);
+
+    const groupRev = await client.callTool({
+      name: 'app_get_atlas_revision',
+      arguments: { repoPath: groupRef },
+    });
+    assert.equal(groupRev.structuredContent.repoPath, groupRef);
+    assert.equal(groupRev.structuredContent.flowStats.total, 1);
+    assert.notEqual(groupRev.structuredContent.revision, 'empty');
 
     // 修改前端成员文件，验证跨仓业务路线精准识别仅前端步骤 gs1 变更
     await fs.writeFile(
@@ -2918,6 +3187,126 @@ async function main() {
       );
     } finally {
       await migClient2.close().catch(() => undefined);
+    }
+
+    // 11. 使用隔离 HOME 验证 P2-2 downloads/desktop 导出（不污染真实用户目录）与 P2-3 省略 repoPath 自动解析
+    const fakeHome = path.join(tempBase, 'isolated-home');
+    const isoDataDir = path.join(tempBase, 'isolated-export-data');
+    const isoSharedDir = path.join(tempBase, 'isolated-export-shared');
+    await fs.mkdir(fakeHome, { recursive: true });
+    const realFakeHome = await fs.realpath(fakeHome);
+    await fs.mkdir(isoDataDir, { recursive: true });
+    await fs.mkdir(isoSharedDir, { recursive: true });
+    const isoTransport = new StdioClientTransport({
+      command: 'bash',
+      args: [INSTALL_BIN, `--data-dir=${isoDataDir}`],
+      cwd: INSTALL_DIR,
+      env: {
+        ...process.env,
+        HOME: realFakeHome,
+        PATH: `${path.dirname(process.execPath)}:${process.env.PATH || ''}`,
+        GITNEXUS_HOME: gitnexusHome,
+        PLUGIN_DATA: isoDataDir,
+        DEV_ATLAS_SHARED_DIR: isoSharedDir,
+      },
+    });
+    const isoClient = new Client({ name: 'isolated-export-tester', version: '1.0.0' });
+    await isoClient.connect(isoTransport);
+    try {
+      await isoClient.callTool({
+        name: 'app_set_root',
+        arguments: { rootPath: realWorkspaceB },
+      });
+      // 省略 repoPath 应自动解析当前工作区（realWorkspaceB）
+      const omittedRev0 = await isoClient.callTool({
+        name: 'app_get_atlas_revision',
+        arguments: {},
+      });
+      assert.equal(omittedRev0.structuredContent.repoPath, realWorkspaceB);
+      assert.equal(omittedRev0.structuredContent.revision, 'empty');
+
+      await isoClient.callTool({
+        name: 'atlas_save_business_outlines',
+        arguments: {
+          flows: [
+            {
+              title: '自动工作区骨架',
+              description: '验证省略 repoPath 时 revision 即时变化',
+              domainPath: ['隔离测试'],
+              sourceKind: 'manual',
+              sourceRef: 'manual:iso',
+            },
+          ],
+        },
+      });
+      const omittedRev1 = await isoClient.callTool({
+        name: 'app_get_atlas_revision',
+        arguments: {},
+      });
+      assert.equal(omittedRev1.structuredContent.repoPath, realWorkspaceB);
+      assert.equal(omittedRev1.structuredContent.flowStats.total, 1);
+      assert.notEqual(omittedRev1.structuredContent.revision, 'empty');
+
+      // Downloads 重名防覆盖校验
+      const dl1 = await isoClient.callTool({
+        name: 'app_save_exported_asset',
+        arguments: {
+          format: 'svg',
+          content: sampleSvg,
+          destination: 'downloads',
+          fileName: 'atlas-chart.svg',
+        },
+      });
+      const dl2 = await isoClient.callTool({
+        name: 'app_save_exported_asset',
+        arguments: {
+          format: 'svg',
+          content: sampleSvg,
+          destination: 'downloads',
+          fileName: 'atlas-chart.svg',
+        },
+      });
+      assert.equal(dl1.structuredContent.relPath, undefined);
+      assert.equal(path.basename(dl1.structuredContent.absPath), 'atlas-chart.svg');
+      assert.notEqual(dl2.structuredContent.absPath, dl1.structuredContent.absPath, 'Downloads 重名时必须自动追加时间戳/序号避免覆盖');
+      assert.ok(dl2.structuredContent.absPath.startsWith(path.join(realFakeHome, 'Downloads')));
+
+      // Desktop 路径穿越文件名清洗校验
+      const dt1 = await isoClient.callTool({
+        name: 'app_save_exported_asset',
+        arguments: {
+          format: 'png',
+          content: pngBase64,
+          destination: 'desktop',
+          fileName: '../../evil-hop.png',
+        },
+      });
+      assert.equal(path.basename(dt1.structuredContent.absPath), 'evil-hop.png');
+      assert.ok(dt1.structuredContent.absPath.startsWith(path.join(realFakeHome, 'Desktop')));
+
+      const badExtDl = await isoClient.callTool({
+        name: 'app_save_exported_asset',
+        arguments: {
+          format: 'svg',
+          content: sampleSvg,
+          destination: 'downloads',
+          fileName: 'bad-ext.sh',
+        },
+      });
+      assert.equal(badExtDl.isError, true, 'downloads 模式也必须拦截非法扩展名');
+
+      const oversizedRes = await isoClient.callTool({
+        name: 'app_save_exported_asset',
+        arguments: {
+          format: 'svg',
+          content: `<svg>${'x'.repeat(20 * 1024 * 1024)}</svg>`,
+          destination: 'downloads',
+          fileName: 'too-big.svg',
+        },
+      });
+      assert.equal(oversizedRes.isError, true, 'P2-2 必须拦截超出 20 MiB 上限的导出内容');
+    } finally {
+      await isoClient.close().catch(() => undefined);
     }
 
     console.log('✅ Dev Atlas 全链路端到端验证通过（文件编辑/冲突检测/图谱扫描/路由映射/业务路线/两档删除/多文件夹组合/跨宿主共享与迁移全部正常）！');

@@ -4,6 +4,12 @@ import type {
   BusinessTriggerKind,
   ProjectBusinessOverview,
 } from '../shared/protocol.js';
+import {
+  CanvasViewport,
+  type CanvasExportMeta,
+  type ViewportSnapshot,
+} from './canvas-viewport.js';
+import { sanitizeExportFileName } from './svg-export.js';
 
 export type MindMapNodeKind = 'root' | 'domain' | 'flow' | 'step';
 export type StepLaneKind = 'fe' | 'api' | 'be' | 'db' | 'async' | 'error';
@@ -330,21 +336,7 @@ export class BusinessMindMap {
   private boxes = new Map<string, LayoutBox>();
   private parentMap = new Map<string, string>();
   private selectedNodeId: string | null = null;
-
-  private scale = 1;
-  private tx = 32;
-  private ty = 32;
-  private worldW = 800;
-  private worldH = 500;
-
-  private dragging = false;
-  private dragMoved = false;
-  private dragStartX = 0;
-  private dragStartY = 0;
-  private dragStartTx = 0;
-  private dragStartTy = 0;
-  private userAdjusted = false;
-  private resizeObserver?: ResizeObserver;
+  private readonly viewportCtrl: CanvasViewport;
 
   private readonly onSelectNode: (node: MindMapNode) => void;
   private readonly onToggleExpand: (nodeId: string) => void;
@@ -411,76 +403,23 @@ export class BusinessMindMap {
     this.svg.appendChild(this.viewport);
     this.host.appendChild(this.svg);
 
-    this.bindInteractions();
-
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
-        if (this.rootNode && !this.userAdjusted) {
-          this.fitView();
-        }
-      });
-      this.resizeObserver.observe(this.host);
-    }
-  }
-
-  private bindInteractions(): void {
-    this.svg.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0) return;
-      const target = ev.target as Element | null;
-      if (target?.closest('.mm-node') || target?.closest('.mm-toggle-btn')) return;
-      this.dragging = true;
-      this.dragMoved = false;
-      this.dragStartX = ev.clientX;
-      this.dragStartY = ev.clientY;
-      this.dragStartTx = this.tx;
-      this.dragStartTy = this.ty;
-      this.svg.setPointerCapture(ev.pointerId);
-      this.svg.classList.add('is-dragging');
-    });
-
-    this.svg.addEventListener('pointermove', (ev) => {
-      if (!this.dragging) return;
-      const dx = ev.clientX - this.dragStartX;
-      const dy = ev.clientY - this.dragStartY;
-      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-        this.dragMoved = true;
-        this.userAdjusted = true;
-      }
-      this.tx = this.dragStartTx + dx;
-      this.ty = this.dragStartTy + dy;
-      this.applyTransform();
-    });
-
-    const endDrag = (ev: PointerEvent) => {
-      if (!this.dragging) return;
-      this.dragging = false;
-      this.svg.classList.remove('is-dragging');
-      if (this.svg.hasPointerCapture(ev.pointerId)) {
-        this.svg.releasePointerCapture(ev.pointerId);
-      }
-    };
-
-    this.svg.addEventListener('pointerup', endDrag);
-    this.svg.addEventListener('pointercancel', endDrag);
-
-    this.svg.addEventListener(
-      'wheel',
-      (ev) => {
-        ev.preventDefault();
-        this.userAdjusted = true;
-        const rect = this.svg.getBoundingClientRect();
-        const pointerX = ev.clientX - rect.left;
-        const pointerY = ev.clientY - rect.top;
-        const factor = ev.deltaY < 0 ? 1.12 : 0.89;
-        const nextScale = Math.max(0.32, Math.min(2.0, this.scale * factor));
-        const ratio = nextScale / this.scale;
-        this.tx = pointerX - (pointerX - this.tx) * ratio;
-        this.ty = pointerY - (pointerY - this.ty) * ratio;
-        this.scale = nextScale;
-        this.applyTransform();
+    // 交由公共 CanvasViewport 统一管理拖拽平移、滚轮/触控板缩放与自适应居中
+    this.viewportCtrl = new CanvasViewport(this.host, this.svg, this.viewport, {
+      initialScale: 1,
+      initialTx: 32,
+      initialTy: 32,
+      minScale: 0.32,
+      maxScale: 2.0,
+      fallbackSize: { width: 720, height: 460 },
+      minViewSize: { width: 300, height: 220 },
+      ignoreDragSelector: '.mm-node, .mm-toggle-btn',
+      fitOptions: {
+        padding: 18,
+        minScale: 0.55,
+        maxScale: 1.06,
       },
-      { passive: false },
-    );
+      canAutoFit: () => Boolean(this.rootNode && this.boxes.size > 0),
+    });
   }
 
   /** 渲染横向思维导图并保持或更新选中节点高亮 */
@@ -489,6 +428,7 @@ export class BusinessMindMap {
     selectedId: string | null = 'root',
     preserveViewport = false,
   ): void {
+    this.viewportCtrl.cancelAnimation();
     this.rootNode = root;
     this.edgeLayer.textContent = '';
     this.nodeLayer.textContent = '';
@@ -544,8 +484,9 @@ export class BusinessMindMap {
     };
 
     place(root, PAD_X, PAD_Y, rootHeight);
-    this.worldW = Math.max(360, maxRight + PAD_X);
-    this.worldH = Math.max(240, rootHeight + PAD_Y * 2);
+    const worldW = Math.max(360, maxRight + PAD_X);
+    const worldH = Math.max(240, rootHeight + PAD_Y * 2);
+    this.viewportCtrl.setWorldSize(worldW, worldH);
 
     // 3. 绘制平滑贝塞尔分支连线
     for (const box of this.boxes.values()) {
@@ -611,11 +552,13 @@ export class BusinessMindMap {
     this.selectNode(nextSelected, false);
 
     if (!preserveViewport) {
-      this.userAdjusted = false;
+      this.viewportCtrl.resetUserAdjusted();
       this.fitView();
       requestAnimationFrame(() => {
-        if (!this.userAdjusted) this.fitView();
+        if (!this.viewportCtrl.isUserAdjusted()) this.fitView();
       });
+    } else {
+      this.viewportCtrl.applyTransform();
     }
   }
 
@@ -903,43 +846,59 @@ export class BusinessMindMap {
     }
   }
 
-  /** 将指定节点平滑移动到可视区舒适位置 */
+  /** 按步进缩放思维导图画布 */
+  zoomBy(factor: number): void {
+    this.viewportCtrl.zoomBy(factor);
+  }
+
+  /** 将指定节点平滑移动到可视区舒适位置（自动兼容减弱动态效果偏好） */
   focusNode(nodeId: string): void {
     const box = this.boxes.get(nodeId);
     if (!box) return;
-    const rect = this.svg.getBoundingClientRect();
-    const viewW = Math.max(300, rect.width || this.host.clientWidth || 720);
-    const viewH = Math.max(220, rect.height || this.host.clientHeight || 460);
-
-    this.userAdjusted = true;
-    this.scale = Math.max(0.78, Math.min(1.12, this.scale));
-    const cx = box.x + box.w / 2;
-    const cy = box.y + box.h / 2;
-    this.tx = viewW * 0.42 - cx * this.scale;
-    this.ty = viewH * 0.5 - cy * this.scale;
-    this.applyTransform();
+    this.viewportCtrl.focusRect(
+      { x: box.x, y: box.y, w: box.w, h: box.h },
+      { anchorXRatio: 0.42, anchorYRatio: 0.5, minScale: 0.78, maxScale: 1.12 },
+    );
   }
 
   /** 自适应居中展示当前思维导图 */
   fitView(): void {
     if (!this.rootNode || this.boxes.size === 0) return;
-    const rect = this.svg.getBoundingClientRect();
-    const viewW = Math.max(300, rect.width || this.host.clientWidth || 720);
-    const viewH = Math.max(220, rect.height || this.host.clientHeight || 460);
-
-    const availW = Math.max(240, viewW - 36);
-    const availH = Math.max(180, viewH - 36);
-    const fitScale = Math.min(availW / this.worldW, availH / this.worldH);
-    this.scale = Math.max(0.55, Math.min(1.06, fitScale));
-
-    const contentW = this.worldW * this.scale;
-    const contentH = this.worldH * this.scale;
-    this.tx = contentW > availW ? 18 : (viewW - contentW) / 2;
-    this.ty = contentH > availH ? 18 : (viewH - contentH) / 2;
-    this.applyTransform();
+    this.viewportCtrl.fit();
   }
 
-  private applyTransform(): void {
-    this.viewport.setAttribute('transform', `translate(${this.tx}, ${this.ty}) scale(${this.scale})`);
+  /** 获取底层 SVG 根节点供导出引擎序列化 */
+  getSvgElement(): SVGSVGElement {
+    return this.svg;
+  }
+
+  /** 返回当前思维导图导出元信息 */
+  getExportMeta(): CanvasExportMeta {
+    const { width, height } = this.viewportCtrl.getWorldSize();
+    const rootTitle = this.rootNode?.title?.trim() || '';
+    const title = rootTitle ? `${rootTitle} - 业务思维导图` : '业务思维导图';
+    return {
+      title,
+      kind: 'business-mindmap',
+      worldW: width,
+      worldH: height,
+      hasContent: Boolean(this.rootNode && this.boxes.size > 0),
+      suggestedFileName: sanitizeExportFileName(title, 'business-mindmap'),
+    };
+  }
+
+  /** 获取视口快照（用于热刷新锁住当前视野） */
+  getViewportSnapshot(): ViewportSnapshot {
+    return this.viewportCtrl.getSnapshot();
+  }
+
+  /** 恢复视口快照 */
+  restoreViewportSnapshot(snap: ViewportSnapshot | null | undefined): void {
+    this.viewportCtrl.restoreSnapshot(snap);
+  }
+
+  /** 释放视口监听与动画资源 */
+  dispose(): void {
+    this.viewportCtrl.dispose();
   }
 }

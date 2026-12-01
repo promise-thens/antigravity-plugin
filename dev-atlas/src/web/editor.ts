@@ -449,6 +449,7 @@ export class CodeEditor {
   private readonly wrapCompartment = new Compartment();
   private suppressChange = false;
   private currentLangLabel = '纯文本';
+  private restoreRafId: number | undefined;
 
   constructor(
     container: HTMLElement,
@@ -534,8 +535,17 @@ export class CodeEditor {
     });
   }
 
-  /** 加载新文件到编辑器并重置撤销历史 */
+  /** 取消尚未执行的异步视口恢复帧，防止覆盖最新跳转或手动滚动 */
+  private cancelPendingViewportRestore(): void {
+    if (this.restoreRafId !== undefined) {
+      window.cancelAnimationFrame(this.restoreRafId);
+      this.restoreRafId = undefined;
+    }
+  }
+
+  /** 无破坏切换文档内容并重置独立撤销历史，避免跨标签页误撤销 */
   setDocument(content: string, filePath: string): string {
+    this.cancelPendingViewportRestore();
     const { ext, label, wrap } = languageForPath(filePath);
     this.currentLangLabel = label;
     this.suppressChange = true;
@@ -545,6 +555,11 @@ export class CodeEditor {
       this.suppressChange = false;
     }
     return label;
+  }
+
+  /** 清空编辑器内容与语言状态（关闭全部标签页时调用） */
+  clearDocument(): void {
+    this.setDocument('', '');
   }
 
   /** 在当前文档中替换文本（用于预览区勾选任务列表后同步源码并保留撤销栈） */
@@ -558,20 +573,45 @@ export class CodeEditor {
 
   /** 定位项目搜索命中行，并将该行滚动到视野中央。 */
   jumpToLine(number: number): void {
+    this.cancelPendingViewportRestore();
     const line = this.view.state.doc.line(Math.max(1, Math.min(number, this.view.state.doc.lines)));
     this.view.dispatch({ selection: { anchor: line.from }, effects: EditorView.scrollIntoView(line.from, { y: 'center' }) });
     this.view.focus();
   }
 
+  /** 读取当前主光标字符偏移位置 */
+  getCursorPos(): number {
+    return this.view.state.selection.main.head;
+  }
+
+  /** 读取当前编辑器垂直滚动条像素偏移 */
+  getScrollTop(): number {
+    return this.view.scrollDOM.scrollTop;
+  }
+
+  /** 恢复指定光标位置与垂直滚动偏移（用于多标签页与历史栈秒切） */
+  restoreViewport(cursorPos: number, scrollTop: number): void {
+    this.cancelPendingViewportRestore();
+    const clampedCursor = Math.max(0, Math.min(cursorPos, this.view.state.doc.length));
+    const targetTop = Math.max(0, scrollTop);
+    this.view.dispatch({ selection: { anchor: clampedCursor } });
+    this.view.scrollDOM.scrollTop = targetTop;
+    // 若容器刚从隐藏态切回可见或超长文档尚未完成首次布局测量，在下一帧补一次对齐
+    if (targetTop > 0 && Math.abs(this.view.scrollDOM.scrollTop - targetTop) > 2) {
+      this.restoreRafId = window.requestAnimationFrame(() => {
+        this.restoreRafId = undefined;
+        this.view.scrollDOM.scrollTop = targetTop;
+      });
+    }
+  }
+
   /** 记录和恢复阅读位置，包含源码滚动偏移和光标。 */
   getReadingPosition() {
-    return { cursor: this.view.state.selection.main.head, top: this.view.scrollDOM.scrollTop };
+    return { cursor: this.getCursorPos(), top: this.getScrollTop() };
   }
 
   restoreReadingPosition(position: { cursor: number; top: number }): void {
-    const cursor = Math.min(position.cursor, this.view.state.doc.length);
-    this.view.dispatch({ selection: { anchor: cursor } });
-    this.view.scrollDOM.scrollTop = position.top;
+    this.restoreViewport(position.cursor, position.top);
   }
 
   /** 获取当前全部文本内容 */

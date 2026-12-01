@@ -63,10 +63,15 @@ export function dedentLines(rawContent: string): string[] {
   return expanded.map((line) => (line.length >= strip ? line.slice(strip) : line));
 }
 
+const MAX_HIGHLIGHT_LINES = 500;
+const MAX_HIGHLIGHT_BYTES = 30 * 1024;
+
 /** 对单行代码执行轻量安全词法切分，纯 DOM 构建节点（无 innerHTML 注入风险） */
-function appendHighlightedLine(target: HTMLElement, lineText: string): void {
+function appendHighlightedLine(target: ParentNode, lineText: string, spaceWhenEmpty = true): void {
   if (!lineText) {
-    target.appendChild(document.createTextNode(' '));
+    if (spaceWhenEmpty) {
+      target.appendChild(document.createTextNode(' '));
+    }
     return;
   }
 
@@ -164,4 +169,42 @@ export function renderInlinePreview(container: HTMLElement, lines: string[]): vo
     frag.appendChild(row);
   }
   container.appendChild(frag);
+}
+
+/**
+ * 为 Markdown 预览等独立代码块执行安全纯 DOM 语法上色：
+ * 复用现有词法器按行构造 .tok-* span（天然适配浅/深色 --hl-* 变量），
+ * 遇到 > 500 行或 > 30KB 的超大代码块时自动跳过高亮以防界面卡顿。
+ */
+export function highlightCodeElement(preOrCodeEl: HTMLElement, text: string): void {
+  const target =
+    preOrCodeEl.tagName === 'PRE'
+      ? (preOrCodeEl.querySelector<HTMLElement>(':scope > code') ?? preOrCodeEl)
+      : preOrCodeEl;
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\n$/, '');
+  target.textContent = '';
+
+  if (!normalized) return;
+
+  if (normalized.length > MAX_HIGHLIGHT_BYTES) {
+    target.textContent = normalized;
+    return;
+  }
+
+  const lines = normalized.split('\n');
+  if (lines.length > MAX_HIGHLIGHT_LINES) {
+    target.textContent = normalized;
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i > 0) {
+      frag.appendChild(document.createTextNode('\n'));
+    }
+    if (lines[i].length > 0) {
+      appendHighlightedLine(frag, lines[i], false);
+    }
+  }
+  target.appendChild(frag);
 }

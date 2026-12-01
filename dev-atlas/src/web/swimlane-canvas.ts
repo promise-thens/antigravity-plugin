@@ -7,6 +7,12 @@ import type {
   BusinessJourneyNode,
   BusinessJourneyNodeKind,
 } from '../shared/protocol.js';
+import {
+  CanvasViewport,
+  type CanvasExportMeta,
+  type ViewportSnapshot,
+} from './canvas-viewport.js';
+import { sanitizeExportFileName } from './svg-export.js';
 
 /** 业务路线画布布局方向：横向整体流程（默认，无泳道分块） / 纵向整体流程 / 横向泳道 / 纵向泳道 */
 export type SwimlaneLayout = 'flow-horizontal' | 'flow-vertical' | 'horizontal' | 'vertical';
@@ -100,22 +106,7 @@ export class SwimlaneCanvas {
   private layout: SwimlaneLayout = 'flow-horizontal';
   private selectedNodeId: string | null = null;
   private posMap = new Map<string, NodePos>();
-
-  private scale = 1;
-  private tx = 24;
-  private ty = 24;
-  private worldW = 900;
-  private worldH = 520;
-
-  private dragging = false;
-  private dragMoved = false;
-  private dragStartX = 0;
-  private dragStartY = 0;
-  private dragStartTx = 0;
-  private dragStartTy = 0;
-  private userAdjusted = false;
-  private focusAnimFrame = 0;
-  private resizeObserver?: ResizeObserver;
+  private readonly viewportCtrl: CanvasViewport;
 
   private readonly onSelectNode: (node: BusinessJourneyNode | null) => void;
   private readonly onDoubleClickNode?: (node: BusinessJourneyNode) => void;
@@ -192,30 +183,34 @@ export class SwimlaneCanvas {
     this.svg.appendChild(this.viewport);
     this.host.appendChild(this.svg);
 
-    this.bindInteractions();
-
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
-        if (this.journey && this.journey.nodes.length > 0 && !this.userAdjusted) {
-          this.fitView();
-        }
-      });
-      this.resizeObserver.observe(this.host);
-    }
+    // 交由公共 CanvasViewport 统一管理拖拽平移、滚轮/触控板缩放、平滑聚焦与自适应居中
+    this.viewportCtrl = new CanvasViewport(this.host, this.svg, this.viewport, {
+      initialScale: 1,
+      initialTx: 24,
+      initialTy: 24,
+      minScale: 0.24,
+      maxScale: 2.2,
+      fallbackSize: { width: 760, height: 480 },
+      minViewSize: { width: 300, height: 240 },
+      ignoreDragSelector: '.swim-node',
+      fitOptions: {
+        paddingTop: 32,
+        paddingRight: 20,
+        paddingBottom: 28,
+        paddingLeft: 20,
+        minScale: 0.28,
+        maxScale: 1.02,
+      },
+      canAutoFit: () => Boolean(this.journey && this.journey.nodes.length > 0),
+      onBlankClick: () => {
+        this.selectNode(null, true);
+      },
+    });
   }
 
-  /** 释放容器观察器与动画帧资源 */
+  /** 释放容器观察器、事件监听与动画帧资源 */
   dispose(): void {
-    this.cancelFocusAnimation();
-    this.resizeObserver?.disconnect();
-  }
-
-  /** 中断正在进行的视口居中补间动画，避免与用户拖拽/缩放冲突 */
-  private cancelFocusAnimation(): void {
-    if (this.focusAnimFrame) {
-      cancelAnimationFrame(this.focusAnimFrame);
-      this.focusAnimFrame = 0;
-    }
+    this.viewportCtrl.dispose();
   }
 
   private createArrowMarker(id: string, fill: string): SVGMarkerElement {
@@ -230,71 +225,6 @@ export class SwimlaneCanvas {
     });
     marker.appendChild(svgEl('path', { d: 'M 0 1.5 L 9 5 L 0 8.5 z', fill }));
     return marker;
-  }
-
-  private bindInteractions(): void {
-    this.svg.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0) return;
-      const target = ev.target as Element | null;
-      if (target?.closest('.swim-node')) return;
-      this.cancelFocusAnimation();
-      this.dragging = true;
-      this.dragMoved = false;
-      this.dragStartX = ev.clientX;
-      this.dragStartY = ev.clientY;
-      this.dragStartTx = this.tx;
-      this.dragStartTy = this.ty;
-      this.svg.setPointerCapture(ev.pointerId);
-      this.svg.classList.add('is-dragging');
-    });
-
-    this.svg.addEventListener('pointermove', (ev) => {
-      if (!this.dragging) return;
-      const dx = ev.clientX - this.dragStartX;
-      const dy = ev.clientY - this.dragStartY;
-      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-        this.dragMoved = true;
-        this.userAdjusted = true;
-      }
-      this.tx = this.dragStartTx + dx;
-      this.ty = this.dragStartTy + dy;
-      this.applyTransform();
-    });
-
-    const endDrag = (ev: PointerEvent) => {
-      if (!this.dragging) return;
-      this.dragging = false;
-      this.svg.classList.remove('is-dragging');
-      if (this.svg.hasPointerCapture(ev.pointerId)) {
-        this.svg.releasePointerCapture(ev.pointerId);
-      }
-      if (!this.dragMoved && !(ev.target as Element | null)?.closest('.swim-node')) {
-        this.selectNode(null, true);
-      }
-    };
-
-    this.svg.addEventListener('pointerup', endDrag);
-    this.svg.addEventListener('pointercancel', endDrag);
-
-    this.svg.addEventListener(
-      'wheel',
-      (ev) => {
-        ev.preventDefault();
-        this.cancelFocusAnimation();
-        this.userAdjusted = true;
-        const rect = this.svg.getBoundingClientRect();
-        const pointerX = ev.clientX - rect.left;
-        const pointerY = ev.clientY - rect.top;
-        const factor = ev.deltaY < 0 ? 1.12 : 0.89;
-        const nextScale = Math.max(0.24, Math.min(2.2, this.scale * factor));
-        const ratio = nextScale / this.scale;
-        this.tx = pointerX - (pointerX - this.tx) * ratio;
-        this.ty = pointerY - (pointerY - this.ty) * ratio;
-        this.scale = nextScale;
-        this.applyTransform();
-      },
-      { passive: false },
-    );
   }
 
   /** 切换横向/纵向泳道排版并重绘 */
@@ -317,7 +247,7 @@ export class SwimlaneCanvas {
     preserveSelectionId?: string | null,
     preserveViewport = false,
   ): void {
-    this.cancelFocusAnimation();
+    this.viewportCtrl.cancelAnimation();
     this.journey = journey;
     if (flowMap) this.flowMap = flowMap;
     this.laneLayer.replaceChildren();
@@ -433,6 +363,9 @@ export class SwimlaneCanvas {
     const isHorizontalAxis =
       this.layout === 'horizontal' || this.layout === 'flow-horizontal';
 
+    let worldW = 900;
+    let worldH = 520;
+
     // 4. 根据当前视角布局计算节点坐标（整体流程图不画泳道底框，泳道图按泳道分组排布）
     if (isFlowMode) {
       // 构建无向回溯用入边映射，用于重心排序减少分支与汇合连线交叉
@@ -487,9 +420,8 @@ export class SwimlaneCanvas {
             });
           });
         });
-        this.worldW =
-          PAD_X * 2 + numCols * CARD_W + Math.max(0, numCols - 1) * FLOW_COL_GAP;
-        this.worldH = PAD_Y * 2 + maxColH;
+        worldW = PAD_X * 2 + numCols * CARD_W + Math.max(0, numCols - 1) * FLOW_COL_GAP;
+        worldH = PAD_Y * 2 + maxColH;
       } else {
         const maxRowW = maxStack * CARD_W + Math.max(0, maxStack - 1) * FLOW_STACK_GAP;
         colBuckets.forEach((bucket, c) => {
@@ -506,9 +438,8 @@ export class SwimlaneCanvas {
             });
           });
         });
-        this.worldW = PAD_X * 2 + maxRowW;
-        this.worldH =
-          PAD_Y * 2 + numCols * CARD_H + Math.max(0, numCols - 1) * FLOW_ROW_GAP;
+        worldW = PAD_X * 2 + maxRowW;
+        worldH = PAD_Y * 2 + numCols * CARD_H + Math.max(0, numCols - 1) * FLOW_ROW_GAP;
       }
     } else {
       const cellNodes = new Map<string, BusinessJourneyNode[]>();
@@ -564,8 +495,8 @@ export class SwimlaneCanvas {
           cursorY += lh + LANE_GAP;
         });
 
-        this.worldW = PAD_X * 2 + laneWidth;
-        this.worldH = cursorY - LANE_GAP + PAD_Y;
+        worldW = PAD_X * 2 + laneWidth;
+        worldH = cursorY - LANE_GAP + PAD_Y;
       } else {
         const laneWidths = laneMaxStack.map((stack) =>
           Math.max(
@@ -601,8 +532,8 @@ export class SwimlaneCanvas {
           cursorX += lw + LANE_GAP;
         });
 
-        this.worldW = cursorX - LANE_GAP + PAD_X;
-        this.worldH = PAD_Y * 2 + laneHeight;
+        worldW = cursorX - LANE_GAP + PAD_X;
+        worldH = PAD_Y * 2 + laneHeight;
       }
     }
 
@@ -625,9 +556,10 @@ export class SwimlaneCanvas {
     }
 
     if (maxLoopExpand > 0) {
-      if (isHorizontalAxis) this.worldH += maxLoopExpand;
-      else this.worldW += maxLoopExpand;
+      if (isHorizontalAxis) worldH += maxLoopExpand;
+      else worldW += maxLoopExpand;
     }
+    this.viewportCtrl.setWorldSize(worldW, worldH);
 
     // 6. 绘制业务环节立体卡片
     const changedSet = new Set(journey.changedNodeIds || []);
@@ -658,13 +590,13 @@ export class SwimlaneCanvas {
     this.selectNode(validSelection, false);
 
     if (!preserveViewport) {
-      this.userAdjusted = false;
+      this.viewportCtrl.resetUserAdjusted();
       this.fitView();
       requestAnimationFrame(() => {
-        if (!this.userAdjusted) this.fitView();
+        if (!this.viewportCtrl.isUserAdjusted()) this.fitView();
       });
     } else {
-      this.applyTransform();
+      this.viewportCtrl.applyTransform();
     }
   }
 
@@ -1202,42 +1134,12 @@ export class SwimlaneCanvas {
 
   /** 按步进缩放泳道画布 */
   zoomBy(factor: number): void {
-    this.cancelFocusAnimation();
-    this.userAdjusted = true;
-    const rect = this.svg.getBoundingClientRect();
-    const cx = rect.width / 2;
-    const cy = rect.height / 2;
-    const nextScale = Math.max(0.24, Math.min(2.2, this.scale * factor));
-    const ratio = nextScale / this.scale;
-    this.tx = cx - (cx - this.tx) * ratio;
-    this.ty = cy - (cy - this.ty) * ratio;
-    this.scale = nextScale;
-    this.applyTransform();
+    this.viewportCtrl.zoomBy(factor);
   }
 
   /** 将整张泳道图自适应居中和缩放进可视区域 */
   fitView(): void {
-    this.cancelFocusAnimation();
-    const rect = this.svg.getBoundingClientRect();
-    const viewW = Math.max(300, rect.width || this.host.clientWidth || 760);
-    const viewH = Math.max(240, rect.height || this.host.clientHeight || 480);
-
-    const topSafe = 32;
-    const availW = Math.max(240, viewW - 40);
-    const availH = Math.max(180, viewH - topSafe - 28);
-
-    const scaleX = availW / Math.max(1, this.worldW);
-    const scaleY = availH / Math.max(1, this.worldH);
-    const fitScale = Math.min(scaleX, scaleY);
-    // 放宽最小缩放比例至 0.28，确保长链条整体流程首次居中即可看全貌
-    this.scale = Math.max(0.28, Math.min(1.02, fitScale));
-
-    const contentW = this.worldW * this.scale;
-    const contentH = this.worldH * this.scale;
-
-    this.tx = contentW > availW ? 20 : (viewW - contentW) / 2;
-    this.ty = contentH > availH ? topSafe : topSafe + Math.max(0, (availH - contentH) / 2);
-    this.applyTransform();
+    this.viewportCtrl.fit();
   }
 
   /** 选中并高亮指定泳道节点，同时将其平滑居中到当前视口（支持减弱动态偏好即时定位） */
@@ -1250,66 +1152,38 @@ export class SwimlaneCanvas {
       this.selectNode(nodeId, false);
     }
 
-    const rect = this.svg.getBoundingClientRect();
-    const viewW = Math.max(300, rect.width || this.host.clientWidth || 760);
-    const viewH = Math.max(240, rect.height || this.host.clientHeight || 480);
-
-    this.cancelFocusAnimation();
-    this.userAdjusted = true;
-
-    const targetScale = this.scale < 0.72 ? 0.88 : Math.min(1.5, this.scale);
-    const targetCx = pos.x + CARD_W / 2;
-    const targetCy = pos.y + CARD_H / 2;
-    const targetTx = viewW / 2 - targetCx * targetScale;
-    const targetTy = viewH / 2 - targetCy * targetScale;
-
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const distance = Math.hypot(targetTx - this.tx, targetTy - this.ty);
-    const scaleDelta = Math.abs(targetScale - this.scale);
-
-    // 视图未完成排版测量、减弱动效或距离极近时直接落位重绘
-    if (reducedMotion || rect.width === 0 || (distance < 2 && scaleDelta < 0.01)) {
-      this.scale = targetScale;
-      this.tx = targetTx;
-      this.ty = targetTy;
-      this.applyTransform();
-      return;
-    }
-
-    const startScale = this.scale;
-    const startCx = (viewW / 2 - this.tx) / startScale;
-    const startCy = (viewH / 2 - this.ty) / startScale;
-    const startTime = performance.now();
-    const duration = 220;
-
-    const step = (now: number) => {
-      const t = Math.min(1, (now - startTime) / duration);
-      // 沿世界坐标直线插值视口中心并应用 ease-out cubic，缩放平移同步不漂移
-      const eased = 1 - Math.pow(1 - t, 3);
-      const curScale = startScale + (targetScale - startScale) * eased;
-      const curCx = startCx + (targetCx - startCx) * eased;
-      const curCy = startCy + (targetCy - startCy) * eased;
-      this.scale = curScale;
-      this.tx = viewW / 2 - curCx * curScale;
-      this.ty = viewH / 2 - curCy * curScale;
-      this.applyTransform();
-      if (t < 1) {
-        this.focusAnimFrame = requestAnimationFrame(step);
-      } else {
-        this.focusAnimFrame = 0;
-      }
-    };
-
-    this.focusAnimFrame = requestAnimationFrame(step);
+    this.viewportCtrl.focusRect(
+      { x: pos.x, y: pos.y, w: CARD_W, h: CARD_H },
+      { minScale: 0.72, bumpToScale: 0.88, maxScale: 1.5 },
+    );
   }
 
-  private applyTransform(): void {
-    this.viewport.setAttribute(
-      'transform',
-      `translate(${this.tx}, ${this.ty}) scale(${this.scale})`,
-    );
+  /** 获取底层 SVG 根节点供导出引擎序列化 */
+  getSvgElement(): SVGSVGElement {
+    return this.svg;
+  }
+
+  /** 返回当前业务路线泳道图导出元信息 */
+  getExportMeta(): CanvasExportMeta {
+    const { width, height } = this.viewportCtrl.getWorldSize();
+    const title = this.journey?.title?.trim() || '业务路线泳道图';
+    return {
+      title,
+      kind: 'business-journey',
+      worldW: width,
+      worldH: height,
+      hasContent: Boolean(this.journey && this.journey.nodes.length > 0),
+      suggestedFileName: sanitizeExportFileName(title, 'business-journey'),
+    };
+  }
+
+  /** 获取视口快照（用于热刷新锁住当前视野） */
+  getViewportSnapshot(): ViewportSnapshot {
+    return this.viewportCtrl.getSnapshot();
+  }
+
+  /** 恢复视口快照 */
+  restoreViewportSnapshot(snap: ViewportSnapshot | null | undefined): void {
+    this.viewportCtrl.restoreSnapshot(snap);
   }
 }
