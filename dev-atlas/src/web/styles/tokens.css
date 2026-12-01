@@ -1,0 +1,542 @@
+/* ============================================================
+ * Dev Atlas 设计令牌与基础样式（styles/tokens.css）
+ * 职责：明暗主题 CSS 变量、light-dark()/prefers-color-scheme/data-theme 适配、
+ *       全局 Reset、自定义细滚动条以及通用按钮与状态标签样式。
+ * ============================================================ */
+
+:root {
+  /* 声明同时支持浅色/深色系统配色，遵循 modern-web-guidance */
+  color-scheme: light dark;
+
+  --bg-app: #f6f7f9;
+  --bg-chrome: #ffffff;
+  --bg-editor: #ffffff;
+  --bg-elevated: #f8fafc;
+  --bg-subtle: #f1f5f9;
+  --bg-hover: rgba(15, 23, 42, 0.055);
+  --bg-active-row: rgba(37, 99, 235, 0.11);
+  --bg-canvas: #f5f7fb;
+
+  --fg-primary: #0f172a;
+  --fg-secondary: #475569;
+  --fg-tertiary: #64748b;
+  --fg-muted: #64748b;
+  --fg-accent: #2563eb;
+  --fg-on-accent: #ffffff;
+  --fg-danger: #dc2626;
+  --fg-success: #16a34a;
+  --fg-warning: #d97706;
+
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --bd-subtle: var(--border-subtle);
+  --bd-primary: var(--border-strong);
+  --bg-warning: rgba(245, 158, 11, 0.16);
+  --bd-warning: rgba(217, 119, 6, 0.45);
+  --ring-focus: rgba(37, 99, 235, 0.25);
+
+  --card-shadow: 0 4px 14px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --card-shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --canvas-dot: rgba(100, 116, 139, 0.24);
+  --node-card-bg: #ffffff;
+  --node-card-stroke: #dbe3ee;
+  --edge-stroke: #94a3b8;
+  --edge-active: #2563eb;
+
+  --scrollbar-thumb: rgba(100, 116, 139, 0.32);
+  --scrollbar-thumb-hover: rgba(100, 116, 139, 0.55);
+
+  /* 编辑器选区、当前行与浮动快捷键徽章浅/深色原始配色 */
+  --editor-selection-light: rgba(37, 99, 235, 0.22);
+  --editor-selection-dark: rgba(56, 139, 253, 0.34);
+  --editor-selection-unfocused-light: rgba(100, 116, 139, 0.18);
+  --editor-selection-unfocused-dark: rgba(148, 163, 184, 0.22);
+  --editor-active-line-light: rgba(15, 23, 42, 0.04);
+  --editor-active-line-dark: rgba(148, 163, 184, 0.08);
+  --editor-match-light: rgba(37, 99, 235, 0.18);
+  --editor-match-dark: rgba(96, 165, 250, 0.28);
+  --selection-pill-kbd-bg-light: rgba(15, 23, 42, 0.24);
+  --selection-pill-kbd-bg-dark: rgba(255, 255, 255, 0.3);
+  --selection-pill-kbd-border-light: rgba(255, 255, 255, 0.3);
+  --selection-pill-kbd-border-dark: rgba(9, 17, 31, 0.26);
+
+  --editor-selection: var(--editor-selection-light);
+  --editor-selection-unfocused: var(--editor-selection-unfocused-light);
+  --editor-active-line: var(--editor-active-line-light);
+  --editor-match: var(--editor-match-light);
+  --selection-pill-kbd-bg: var(--selection-pill-kbd-bg-light);
+  --selection-pill-kbd-border: var(--selection-pill-kbd-border-light);
+
+  /* 源码高亮词法配色（浅色默认） */
+  --hl-comment: #64748b;
+  --hl-string: #047857;
+  --hl-regexp: #b45309;
+  --hl-number: #c2410c;
+  --hl-keyword: #7c3aed;
+  --hl-operator: #0369a1;
+  --hl-fn: #1d4ed8;
+  --hl-func: var(--hl-fn);
+  --hl-type: #0f766e;
+  --hl-def: #1e40af;
+  --hl-var: #1e293b;
+  --hl-prop: #0369a1;
+  --hl-tag: #be123c;
+  --hl-attr: #b45309;
+  --hl-bracket: #475569;
+  --hl-punct: #64748b;
+  --hl-meta: #6d28d9;
+  --hl-heading: #1d4ed8;
+  --hl-link: #2563eb;
+  --hl-line-bg: rgba(37, 99, 235, 0.1);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, "JetBrains Mono", monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+}
+
+/* 支持 light-dark() 的现代浏览器随计算 color-scheme 动态适配内置 UI 配色 */
+@supports (color: light-dark(white, black)) {
+  :root {
+    --editor-selection: light-dark(var(--editor-selection-light), var(--editor-selection-dark));
+    --editor-selection-unfocused: light-dark(
+      var(--editor-selection-unfocused-light),
+      var(--editor-selection-unfocused-dark)
+    );
+    --editor-active-line: light-dark(var(--editor-active-line-light), var(--editor-active-line-dark));
+    --editor-match: light-dark(var(--editor-match-light), var(--editor-match-dark));
+    --selection-pill-kbd-bg: light-dark(
+      var(--selection-pill-kbd-bg-light),
+      var(--selection-pill-kbd-bg-dark)
+    );
+    --selection-pill-kbd-border: light-dark(
+      var(--selection-pill-kbd-border-light),
+      var(--selection-pill-kbd-border-dark)
+    );
+  }
+}
+
+/* 跟随系统暗色偏好（当宿主未显式强制切为浅色时生效） */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg-app: #0e131b;
+    --bg-chrome: #141a24;
+    --bg-editor: #10151e;
+    --bg-elevated: #1a2230;
+    --bg-subtle: #1e2838;
+    --bg-hover: rgba(255, 255, 255, 0.06);
+    --bg-active-row: rgba(96, 165, 250, 0.17);
+    --bg-canvas: #0d121a;
+
+    --fg-primary: #e5ecf5;
+    --fg-secondary: #9aa9be;
+    --fg-tertiary: #7f91aa;
+    --fg-muted: #78889e;
+    --fg-accent: #60a5fa;
+    --fg-on-accent: #09111f;
+    --fg-danger: #f87171;
+    --fg-success: #4ade80;
+    --fg-warning: #fbbf24;
+
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.17);
+    --bd-subtle: var(--border-subtle);
+    --bd-primary: var(--border-strong);
+    --bg-warning: rgba(251, 191, 36, 0.2);
+    --bd-warning: rgba(251, 191, 36, 0.55);
+    --ring-focus: rgba(96, 165, 250, 0.28);
+
+    --card-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+    --card-shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.5);
+    --canvas-dot: rgba(148, 163, 184, 0.16);
+    --node-card-bg: #17202e;
+    --node-card-stroke: #2a374c;
+    --edge-stroke: #475569;
+    --edge-active: #60a5fa;
+
+    --scrollbar-thumb: rgba(148, 163, 184, 0.28);
+    --scrollbar-thumb-hover: rgba(148, 163, 184, 0.48);
+
+    --editor-selection: var(--editor-selection-dark);
+    --editor-selection-unfocused: var(--editor-selection-unfocused-dark);
+    --editor-active-line: var(--editor-active-line-dark);
+    --editor-match: var(--editor-match-dark);
+    --selection-pill-kbd-bg: var(--selection-pill-kbd-bg-dark);
+    --selection-pill-kbd-border: var(--selection-pill-kbd-border-dark);
+
+    --hl-comment: #8b9bb4;
+    --hl-string: #6ee7b7;
+    --hl-regexp: #fdba74;
+    --hl-number: #fcd34d;
+    --hl-keyword: #d8b4fe;
+    --hl-operator: #7dd3fc;
+    --hl-fn: #7cb7ff;
+    --hl-func: var(--hl-fn);
+    --hl-type: #5eead4;
+    --hl-def: #93c5fd;
+    --hl-var: #e5ecf5;
+    --hl-prop: #7dd3fc;
+    --hl-tag: #fda4af;
+    --hl-attr: #fde68a;
+    --hl-bracket: #cbd5e1;
+    --hl-punct: #94a3b8;
+    --hl-meta: #c4b5fd;
+    --hl-heading: #93c5fd;
+    --hl-link: #60a5fa;
+    --hl-line-bg: rgba(96, 165, 250, 0.16);
+  }
+}
+
+/* 响应 MCP 宿主 applyDocumentTheme 显式注入的 data-theme，防止 iframe 脱离系统偏好 */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-app: #0e131b;
+  --bg-chrome: #141a24;
+  --bg-editor: #10151e;
+  --bg-elevated: #1a2230;
+  --bg-subtle: #1e2838;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-active-row: rgba(96, 165, 250, 0.17);
+  --bg-canvas: #0d121a;
+
+  --fg-primary: #e5ecf5;
+  --fg-secondary: #9aa9be;
+  --fg-tertiary: #7f91aa;
+  --fg-muted: #78889e;
+  --fg-accent: #60a5fa;
+  --fg-on-accent: #09111f;
+  --fg-danger: #f87171;
+  --fg-success: #4ade80;
+  --fg-warning: #fbbf24;
+
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.17);
+  --bd-subtle: var(--border-subtle);
+  --bd-primary: var(--border-strong);
+  --bg-warning: rgba(251, 191, 36, 0.2);
+  --bd-warning: rgba(251, 191, 36, 0.55);
+  --ring-focus: rgba(96, 165, 250, 0.28);
+
+  --card-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  --card-shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.5);
+  --canvas-dot: rgba(148, 163, 184, 0.16);
+  --node-card-bg: #17202e;
+  --node-card-stroke: #2a374c;
+  --edge-stroke: #475569;
+  --edge-active: #60a5fa;
+
+  --scrollbar-thumb: rgba(148, 163, 184, 0.28);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.48);
+
+  --editor-selection: var(--editor-selection-dark);
+  --editor-selection-unfocused: var(--editor-selection-unfocused-dark);
+  --editor-active-line: var(--editor-active-line-dark);
+  --editor-match: var(--editor-match-dark);
+  --selection-pill-kbd-bg: var(--selection-pill-kbd-bg-dark);
+  --selection-pill-kbd-border: var(--selection-pill-kbd-border-dark);
+
+  --hl-comment: #8b9bb4;
+  --hl-string: #6ee7b7;
+  --hl-regexp: #fdba74;
+  --hl-number: #fcd34d;
+  --hl-keyword: #d8b4fe;
+  --hl-operator: #7dd3fc;
+  --hl-fn: #7cb7ff;
+  --hl-func: var(--hl-fn);
+  --hl-type: #5eead4;
+  --hl-def: #93c5fd;
+  --hl-var: #e5ecf5;
+  --hl-prop: #7dd3fc;
+  --hl-tag: #fda4af;
+  --hl-attr: #fde68a;
+  --hl-bracket: #cbd5e1;
+  --hl-punct: #94a3b8;
+  --hl-meta: #c4b5fd;
+  --hl-heading: #93c5fd;
+  --hl-link: #60a5fa;
+  --hl-line-bg: rgba(96, 165, 250, 0.16);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg-app);
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 统一全站文本选区（含右侧源码片段、Markdown 预览等），保持暗色/浅色文字清晰可读 */
+::selection {
+  background: var(--editor-selection);
+  color: inherit;
+}
+
+/* 自定义细滚动条，并提供 @supports not (scrollbar-color: auto) 降级 */
+.scrollable,
+.tree-container,
+.search-results,
+.atlas-tree-scroll,
+.biz-list,
+.atlas-inspector,
+.code-viewer-wrap,
+.md-preview,
+.stack-stage,
+.project-grid,
+.conflict-diff,
+.context-list,
+.node-finder-options {
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+  scrollbar-width: thin;
+}
+
+@supports not (scrollbar-color: auto) {
+  .scrollable,
+  .tree-container,
+  .search-results,
+  .atlas-tree-scroll,
+  .biz-list,
+  .atlas-inspector,
+  .code-viewer-wrap,
+  .md-preview,
+  .stack-stage,
+  .project-grid,
+  .conflict-diff,
+  .context-list,
+  .node-finder-options {
+    scrollbar-width: auto;
+  }
+
+  .scrollable::-webkit-scrollbar,
+  .tree-container::-webkit-scrollbar,
+  .search-results::-webkit-scrollbar,
+  .atlas-tree-scroll::-webkit-scrollbar,
+  .biz-list::-webkit-scrollbar,
+  .atlas-inspector::-webkit-scrollbar,
+  .code-viewer-wrap::-webkit-scrollbar,
+  .md-preview::-webkit-scrollbar,
+  .stack-stage::-webkit-scrollbar,
+  .project-grid::-webkit-scrollbar,
+  .conflict-diff::-webkit-scrollbar,
+  .context-list::-webkit-scrollbar,
+  .node-finder-options::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+
+  .scrollable::-webkit-scrollbar-thumb,
+  .tree-container::-webkit-scrollbar-thumb,
+  .search-results::-webkit-scrollbar-thumb,
+  .atlas-tree-scroll::-webkit-scrollbar-thumb,
+  .biz-list::-webkit-scrollbar-thumb,
+  .atlas-inspector::-webkit-scrollbar-thumb,
+  .code-viewer-wrap::-webkit-scrollbar-thumb,
+  .md-preview::-webkit-scrollbar-thumb,
+  .stack-stage::-webkit-scrollbar-thumb,
+  .project-grid::-webkit-scrollbar-thumb,
+  .conflict-diff::-webkit-scrollbar-thumb,
+  .context-list::-webkit-scrollbar-thumb,
+  .node-finder-options::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+  color: inherit;
+}
+
+.ui-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+/* 通用按钮与图标按钮 */
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
+.icon-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg-primary);
+}
+
+.icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.top-action-btn,
+.toolbar-btn,
+.btn-primary,
+.btn-ghost,
+.btn-danger,
+.btn-xs,
+.btn-sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 29px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+  color: var(--fg-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, border-color 0.14s, transform 0.08s;
+}
+
+.top-action-btn:hover,
+.toolbar-btn:hover,
+.btn-ghost:hover,
+.btn-xs:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.btn-primary,
+.top-action-btn.primary,
+.toolbar-btn.primary {
+  background: var(--fg-accent);
+  border-color: transparent;
+  color: var(--fg-on-accent);
+}
+
+.btn-primary:hover,
+.top-action-btn.primary:hover,
+.toolbar-btn.primary:hover {
+  filter: brightness(1.06);
+}
+
+.btn-danger,
+.toolbar-btn.danger {
+  background: var(--fg-danger);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.btn-xs {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.btn-sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 通用状态标签胶囊与语义色修饰（.index-pill 专属样式位于 editor.css） */
+/* 通用状态标签胶囊 */
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.status-badge.is-fresh {
+  color: var(--fg-success);
+  border-color: rgba(22, 163, 74, 0.28);
+  background: rgba(22, 163, 74, 0.1);
+}
+
+.status-badge.is-stale {
+  color: var(--fg-warning);
+  border-color: rgba(217, 119, 6, 0.28);
+  background: rgba(217, 119, 6, 0.1);
+}
+
+.status-badge.is-missing {
+  color: var(--fg-danger);
+  border-color: rgba(220, 38, 38, 0.28);
+  background: rgba(220, 38, 38, 0.1);
+}
+
+.status-badge.is-info {
+  color: var(--fg-accent);
+  border-color: rgba(37, 99, 235, 0.28);
+  background: rgba(37, 99, 235, 0.1);
+}
+
+/* 通用按钮修饰类（对齐 AtlasController 中 .btn / .btn-secondary） */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 29px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+  color: var(--fg-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-secondary {
+  background: var(--bg-elevated);
+  border-color: var(--border-subtle);
+  color: var(--fg-primary);
+}
+
+.btn-secondary:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.btn-text-danger {
+  color: var(--fg-danger);
+}
