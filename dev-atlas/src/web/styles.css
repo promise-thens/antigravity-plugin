@@ -2039,8 +2039,20 @@ kbd {
   top: 10px;
   right: 10px;
   z-index: 4;
-  display: block;
   width: min(210px, calc(100% - 20px));
+}
+
+/* 显式区分显示态与 [hidden] 隐藏态，防止覆写浏览器默认 hidden 属性 */
+.node-finder:not([hidden]),
+.biz-node-finder:not([hidden]) {
+  display: block;
+}
+
+.node-finder[hidden],
+.biz-node-finder[hidden],
+.node-finder-popup[hidden],
+.biz-node-popup[hidden] {
+  display: none;
 }
 
 @media (prefers-reduced-motion: no-preference) {
