@@ -10,26 +10,136 @@ DATA_DIR="${PLUGIN_DATA:-$HOME/.gemini/antigravity/plugin_data/dev-atlas}"
 
 INPUT_JSON="$(cat || true)"
 
-find_node() {
-  if command -v node >/dev/null 2>&1; then
-    command -v node
-    return 0
-  fi
-  if [[ -d "$HOME/.nvm/versions/node" ]]; then
-    local latest_nvm
-    latest_nvm="$(ls -1d "$HOME/.nvm/versions/node"/*/bin/node 2>/dev/null | sort -V | tail -n 1 || true)"
-    if [[ -n "$latest_nvm" && -x "$latest_nvm" ]]; then
-      echo "$latest_nvm"
+# 检查目标 Node 可执行文件版本号；min_major=22 时要求 >=22，min_major=0 时仅确认可正常执行
+check_node_min_major() {
+  local bin="$1"
+  local min_major="${2:-22}"
+  local major
+  major="$("$bin" -p "Number(process.versions.node.split('.')[0])" 2>/dev/null || echo -1)"
+  [[ "$major" =~ ^[0-9]+$ ]] && [[ "$major" -ge "$min_major" ]]
+}
+
+# 按版本号倒序扫描通配目录，命中首个满足最低主版本号的 Node
+pick_node_from_glob() {
+  local pattern="$1"
+  local min_major="$2"
+  local candidate
+  while IFS= read -r candidate; do
+    if [[ -n "$candidate" && -x "$candidate" ]] && check_node_min_major "$candidate" "$min_major"; then
+      echo "$candidate"
       return 0
     fi
-  fi
-  for candidate in /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
-    if [[ -x "$candidate" ]]; then
+  done < <(compgen -G "$pattern" 2>/dev/null | sort -rV || true)
+  return 1
+}
+
+# 按给定路径依次检查，命中首个满足最低主版本号的 Node
+pick_node_from_bin() {
+  local min_major="$1"
+  shift
+  local candidate
+  for candidate in "$@"; do
+    if [[ -n "$candidate" && -x "$candidate" ]] && check_node_min_major "$candidate" "$min_major"; then
       echo "$candidate"
       return 0
     fi
   done
   return 1
+}
+
+# 在指定最低主版本号要求下扫描 PATH、nvm、fnm、volta、mise、asdf 与系统目录
+find_node_with_min_major() {
+  local min_major="$1"
+  local sys_node=""
+  if command -v node >/dev/null 2>&1; then
+    sys_node="$(command -v node)"
+    if check_node_min_major "$sys_node" "$min_major"; then
+      echo "$sys_node"
+      return 0
+    fi
+  fi
+
+  local home_dir="${HOME:-}"
+  local xdg_data="${XDG_DATA_HOME:-}"
+  local dir
+
+  # 1. 探测 nvm 版本目录
+  local nvm_dirs=()
+  [[ -n "${NVM_DIR:-}" ]] && nvm_dirs+=("$NVM_DIR")
+  [[ -n "$home_dir" ]] && nvm_dirs+=("$home_dir/.nvm")
+  for dir in ${nvm_dirs[@]+"${nvm_dirs[@]}"}; do
+    if [[ -d "$dir/versions/node" ]] && pick_node_from_glob "$dir/versions/node/*/bin/node" "$min_major"; then
+      return 0
+    fi
+  done
+
+  # 2. 探测 fnm 版本目录（覆盖 XDG、~/.local/share/fnm 与 macOS Application Support）
+  local fnm_dirs=()
+  [[ -n "${FNM_DIR:-}" ]] && fnm_dirs+=("$FNM_DIR")
+  [[ -n "$xdg_data" ]] && fnm_dirs+=("$xdg_data/fnm")
+  if [[ -n "$home_dir" ]]; then
+    fnm_dirs+=("$home_dir/.local/share/fnm" "$home_dir/Library/Application Support/fnm")
+  fi
+  for dir in ${fnm_dirs[@]+"${fnm_dirs[@]}"}; do
+    [[ -d "$dir" ]] || continue
+    if pick_node_from_bin "$min_major" "$dir/aliases/default/bin/node"; then
+      return 0
+    fi
+    if [[ -d "$dir/node-versions" ]] && pick_node_from_glob "$dir/node-versions/*/installation/bin/node" "$min_major"; then
+      return 0
+    fi
+  done
+
+  # 3. 探测 volta 入口 shim 与 tools/image/node 目录
+  local volta_dirs=()
+  [[ -n "${VOLTA_HOME:-}" ]] && volta_dirs+=("$VOLTA_HOME")
+  [[ -n "$home_dir" ]] && volta_dirs+=("$home_dir/.volta")
+  for dir in ${volta_dirs[@]+"${volta_dirs[@]}"}; do
+    [[ -d "$dir" ]] || continue
+    if pick_node_from_bin "$min_major" "$dir/bin/node"; then
+      return 0
+    fi
+    if [[ -d "$dir/tools/image/node" ]] && pick_node_from_glob "$dir/tools/image/node/*/bin/node" "$min_major"; then
+      return 0
+    fi
+  done
+
+  # 4. 探测 mise shims 与 installs/node 目录
+  local mise_dirs=()
+  [[ -n "${MISE_DATA_DIR:-}" ]] && mise_dirs+=("$MISE_DATA_DIR")
+  [[ -n "$xdg_data" ]] && mise_dirs+=("$xdg_data/mise")
+  [[ -n "$home_dir" ]] && mise_dirs+=("$home_dir/.local/share/mise")
+  for dir in ${mise_dirs[@]+"${mise_dirs[@]}"}; do
+    [[ -d "$dir" ]] || continue
+    if pick_node_from_bin "$min_major" "$dir/shims/node"; then
+      return 0
+    fi
+    if [[ -d "$dir/installs/node" ]] && pick_node_from_glob "$dir/installs/node/*/bin/node" "$min_major"; then
+      return 0
+    fi
+  done
+
+  # 5. 探测 asdf shims 与 installs/nodejs 目录
+  local asdf_dirs=()
+  [[ -n "${ASDF_DATA_DIR:-}" ]] && asdf_dirs+=("$ASDF_DATA_DIR")
+  [[ -n "$home_dir" ]] && asdf_dirs+=("$home_dir/.asdf")
+  for dir in ${asdf_dirs[@]+"${asdf_dirs[@]}"}; do
+    [[ -d "$dir" ]] || continue
+    if pick_node_from_bin "$min_major" "$dir/shims/node"; then
+      return 0
+    fi
+    if [[ -d "$dir/installs/nodejs" ]] && pick_node_from_glob "$dir/installs/nodejs/*/bin/node" "$min_major"; then
+      return 0
+    fi
+  done
+
+  # 6. 探测 Homebrew 与常见系统路径
+  pick_node_from_bin "$min_major" /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node
+}
+
+# 优先命中 Node >= 22；若本机仅存在旧版本 Node，则回退到可用版本以保证 hook 正常工作
+find_node() {
+  find_node_with_min_major 22 || find_node_with_min_major 0
 }
 
 if [[ -n "$INPUT_JSON" ]]; then

@@ -302,7 +302,8 @@ body {
 .stack-stage,
 .project-grid,
 .conflict-diff,
-.context-list {
+.context-list,
+.node-finder-options {
   scrollbar-color: var(--scrollbar-thumb) transparent;
   scrollbar-width: thin;
 }
@@ -319,7 +320,8 @@ body {
   .stack-stage,
   .project-grid,
   .conflict-diff,
-  .context-list {
+  .context-list,
+  .node-finder-options {
     scrollbar-width: auto;
   }
 
@@ -334,7 +336,8 @@ body {
   .stack-stage::-webkit-scrollbar,
   .project-grid::-webkit-scrollbar,
   .conflict-diff::-webkit-scrollbar,
-  .context-list::-webkit-scrollbar {
+  .context-list::-webkit-scrollbar,
+  .node-finder-options::-webkit-scrollbar {
     width: 7px;
     height: 7px;
   }
@@ -350,7 +353,8 @@ body {
   .stack-stage::-webkit-scrollbar-thumb,
   .project-grid::-webkit-scrollbar-thumb,
   .conflict-diff::-webkit-scrollbar-thumb,
-  .context-list::-webkit-scrollbar-thumb {
+  .context-list::-webkit-scrollbar-thumb,
+  .node-finder-options::-webkit-scrollbar-thumb {
     background: var(--scrollbar-thumb);
     border-radius: 999px;
   }
@@ -2023,63 +2027,280 @@ kbd {
   height: 100%;
 }
 
-/* 查询框固定在画布角落，只让结果列表滚动，保留导图的平移与缩放位置。 */
+/* 画布节点查找器浮层（功能路线与业务路线共用）：毛玻璃质感、聚焦微光扩展、浅深双主题高对比度自适应 */
+#view-business .canvas-body,
+#view-journey .canvas-body {
+  container-type: size;
+}
+
+.node-finder,
 .biz-node-finder {
   position: absolute;
   top: 10px;
   right: 10px;
-  z-index: 1;
-  width: min(156px, calc(100% - 20px));
+  z-index: 4;
+  width: min(210px, calc(100% - 20px));
 }
 
+/* 显式区分显示态与 [hidden] 隐藏态，防止覆写浏览器默认 hidden 属性 */
+.node-finder:not([hidden]),
+.biz-node-finder:not([hidden]) {
+  display: block;
+}
+
+.node-finder[hidden],
+.biz-node-finder[hidden],
+.node-finder-popup[hidden],
+.biz-node-popup[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .node-finder,
+  .biz-node-finder {
+    transition: width 180ms ease-out;
+  }
+}
+
+.node-finder:focus-within,
+.biz-node-finder:focus-within {
+  width: min(276px, calc(100% - 20px));
+}
+
+.node-finder-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.node-finder-icon {
+  position: absolute;
+  left: 10px;
+  width: 13px;
+  height: 13px;
+  color: var(--fg-tertiary);
+  pointer-events: none;
+  transition: color 140ms ease;
+}
+
+.node-finder:focus-within .node-finder-icon,
+.biz-node-finder:focus-within .node-finder-icon {
+  color: var(--fg-accent);
+}
+
+.node-finder input,
 .biz-node-finder input {
   width: 100%;
-  background: var(--bg-chrome);
+  height: 31px;
+  padding: 0 9px 0 29px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-chrome) 88%, transparent);
+  backdrop-filter: blur(12px) saturate(150%);
+  color: var(--fg-primary);
+  font-size: 12px;
   box-shadow: var(--card-shadow);
+  transition: border-color 140ms ease, box-shadow 140ms ease, background 140ms ease;
 }
 
+.node-finder input::placeholder,
+.biz-node-finder input::placeholder {
+  color: var(--fg-tertiary);
+}
+
+.node-finder input:hover,
+.biz-node-finder input:hover {
+  border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--border-strong));
+}
+
+.node-finder input:focus,
+.biz-node-finder input:focus {
+  border-color: var(--fg-accent);
+  background: var(--bg-chrome);
+  box-shadow: 0 0 0 3px var(--ring-focus), var(--card-shadow);
+}
+
+.node-finder input:focus-visible,
+.biz-node-finder input:focus-visible {
+  outline: 2px solid transparent;
+}
+
+.node-finder-popup,
 .biz-node-popup {
   position: absolute;
-  top: calc(100% + 4px);
+  top: calc(100% + 6px);
   right: 0;
   width: max-content;
-  max-width: min(340px, calc(100cqw - 20px));
+  max-width: min(376px, calc(100cqw - 20px));
   min-width: 100%;
   overflow: hidden;
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  background: var(--bg-chrome);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--bg-chrome) 94%, transparent);
+  backdrop-filter: blur(16px) saturate(160%);
   box-shadow: var(--card-shadow-lg);
+  transform-origin: top right;
 }
 
-#view-business .canvas-body { container-type: size; }
+@supports not (backdrop-filter: blur(1px)) {
+  .node-finder input,
+  .biz-node-finder input,
+  .node-finder-popup,
+  .biz-node-popup {
+    background: var(--bg-chrome);
+  }
+}
 
+@media (prefers-reduced-motion: no-preference) {
+  .node-finder-popup:not([hidden]),
+  .biz-node-popup:not([hidden]) {
+    animation: node-finder-pop 150ms ease-out both;
+  }
+}
+
+@keyframes node-finder-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
+.node-finder-status,
 .biz-node-status {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 6px 8px;
-  color: var(--fg-muted);
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-elevated) 72%, transparent);
+  color: var(--fg-secondary);
   font-size: 11px;
+  font-weight: 500;
 }
 
-#biz-node-count { flex: 1; }
+.node-finder-count,
+#biz-node-count {
+  flex: 1;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.node-finder-status .btn-xs,
+.biz-node-status .btn-xs {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+  border-radius: calc(var(--radius-sm) - 1px);
+}
+
+.node-finder-options,
 #biz-node-options {
   position: relative;
-  max-height: min(300px, calc(100cqh - 92px));
-  overflow: auto;
+  padding: 4px;
+  max-height: min(320px, calc(100cqh - 104px));
+  overflow-y: auto;
   overscroll-behavior: contain;
 }
 
+.node-finder-option,
 .biz-node-option {
-  padding: 6px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
   font-size: 12px;
   overflow-wrap: anywhere;
   cursor: pointer;
+  transition: background 110ms ease, box-shadow 110ms ease;
 }
 
-.biz-node-option small { display: block; color: var(--fg-muted); }
-.biz-node-option:hover, .biz-node-option[aria-selected="true"] { background: var(--bg-active-row); }
+.node-finder-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.node-finder-option-title {
+  font-weight: 600;
+  color: var(--fg-primary);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.node-finder-option-badge {
+  flex: 0 0 auto;
+  max-width: 110px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.node-finder-option-ctx,
+.biz-node-option small {
+  display: block;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-muted);
+}
+
+.node-finder-option:hover,
+.biz-node-option:hover {
+  background: var(--bg-hover);
+}
+
+.node-finder-option[aria-selected="true"],
+.biz-node-option[aria-selected="true"] {
+  background: var(--bg-active-row);
+  box-shadow: inset 3px 0 0 var(--fg-accent);
+}
+
+.node-finder-option[aria-selected="true"] .node-finder-option-title {
+  color: var(--fg-accent);
+}
+
+.node-finder-option[aria-selected="true"] .node-finder-option-badge {
+  border-color: color-mix(in srgb, var(--fg-accent) 35%, transparent);
+  background: color-mix(in srgb, var(--fg-accent) 14%, transparent);
+  color: var(--fg-accent);
+}
+
+.node-finder-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+}
+
+@media (forced-colors: active) {
+  .node-finder input:focus-visible,
+  .biz-node-finder input:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+
+  .node-finder-option[aria-selected="true"],
+  .biz-node-option[aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
 
 .stack-stage {
   overflow-y: auto;

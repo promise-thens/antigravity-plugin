@@ -85,7 +85,7 @@ Dev Atlas 将业务理解拆分为两个互补层级（存储互通、变更自�
 1. **全局 0 残留核验**：
    - 主控调用 `atlas_list_business_flows(repoPath, compact=true)`（轻量模式，不返回冗长 steps），确认 `stats.outline === 0`。若仍有残余骨架，立即再跑 `atlas_get_module_workpack` 自动补齐直至 `outline === 0`。
 2. **跨模块缝合与去重对账**：
-   - 仅基于阶段 2 回收的战报摘要 + 轻量 `compact` 清单做全局审计：
+   - 仅基于阶段 2 回收的战报摘要 + 轻量 `compact` 清单做全局审计（确需核对某条卡片具体步骤时，凭 `id` 调用 `atlas_get_business_flow(repoPath, flowId / flowIds)` 精准读取，最多 5 条/次，禁止全量拉取完整明细）：
      - 把“A 模块触发事件/接口 → B 模块异步消费或状态变更”的跨模块关联补齐衔接说明（必要时局部调用 `atlas_save_business_flow` 或 `atlas_save_business_flows` 修订受影响路线）；
      - 核对是否存在跨模块重复建卡或术语不一致并按原 `id` 归并。
 3. **展示与强制模块覆盖对账表**：
@@ -121,8 +121,9 @@ Dev Atlas 将业务理解拆分为两个互补层级（存储互通、变更自�
 
 当用户修改了部分源码或触发增量同步时，**严禁全仓重新梳理或覆盖未受影响的业务路线**：
 
-1. **精准定位受影响业务**：
-   - 优先调用 `atlas_list_business_flows(repoPath, compact=true)`（节省上下文）筛选 `stale: true` 的条目（包含 `changedFiles` 与 `changedStepIds`），仅在需要修改某条具体步骤时再按条件拉取明细。
+1. **精准定位受影响业务（两段式低 Token 检索）**：
+   - 第一步：先调用 `atlas_list_business_flows(repoPath, compact=true)`（节省上下文）筛选 `stale: true` 的条目，拿到目标 `id`、`changedFiles` 与 `changedStepIds`；
+   - 第二步：仅当需要修改或核对具体步骤口径时，再调用 `atlas_get_business_flow(repoPath, flowId / flowIds)`（单次最多 5 条）精准拉取目标卡片的完整 `steps`/`edges`/`codeRefs` 明细，严禁直接不带 `compact=true` 扫全量列表。
 2. **仅核对变动部分并原地补丁更新**：
    - 结合 `git diff` 或直接读取 `changedFiles` 对应源码，只重新核对受影响步骤的 `dataSources`、`inputs`/`outputs`、`formula`、`rules`、`uiEffect` 与行号；
    - **必须携带原有 `id`** 调用 `atlas_save_business_flow`，完整保留原有 `domainPath`、未受影响的步骤内容与用户手工修改过的描述；
@@ -157,8 +158,9 @@ Dev Atlas 将业务理解拆分为两个互补层级（存储互通、变更自�
 
 当用户要求梳理整体业务流程（或点击 Dev Atlas「业务路线 → ✨ AI 串联业务路线」）时，目标是用**少而整（通常 1~4 条）的整体流程图**把系统“怎么从头用到尾”串起来，**绝不按菜单、微服务或角色切分成一堆碎片**，优先复用「功能路线」积木而非重读全仓源码：
 
-1. **优先基于已有功能目录与菜单结构识别业务依赖（极省 Token）**：
-   - 先调用 `atlas_list_business_flows(repoPath, compact=true)`、`atlas_list_business_journeys(repoPath, compact=true)` 与 `atlas_project_overview(repoPath, includeRouteDetails=false)`；
+1. **优先基于已有功能目录与菜单结构识别业务依赖（两段式极省 Token）**：
+   - 先调用 `atlas_list_business_flows(repoPath, compact=true)`、`atlas_list_business_journeys(repoPath, compact=true)` 与 `atlas_project_overview(repoPath, includeRouteDetails=false)` 拿全仓轻量清单与 `id`；
+   - 若需核对关键功能卡片的分支/状态流转细节或修订已有业务路线，再凭 `id` 调用 `atlas_get_business_flow(repoPath, flowId / flowIds)` 或 `atlas_get_business_journey(repoPath, journeyId / journeyIds, includeLinkedFlows=true)` 精准读取明细；
    - 若项目尚未梳理功能路线，再按需查阅前端路由/菜单树、`atlas_project_overview`、`atlas_inspect_route` 和关键入口，理清业务先后依赖。
 2. **整体流程串联五大铁律（反切块、反代码化）**：
    - **按“使用顺序与前置依赖”一链到底**：必须把「前置基础配置 → 业务发起/上报 → 计划/派单 → 执行/作业分流 → 验收/结算/归档闭环」串成连续主线。例如：
@@ -170,13 +172,13 @@ Dev Atlas 将业务理解拆分为两个互补层级（存储互通、变更自�
    - **整体无泳道优先**：默认可省略 `lanes` 与节点 `laneId`（系统自动归为单一整体流程），改用 `stage` 标明所属业务阶段（如「前置准备」「上报受理」「计划派单」「现场作业」「验收闭环」），用 `edges` 显式画出分流分支（`branch`）和驳回/复检回环（`error`）；仅当确需体现跨系统/跨角色切分时才按业务角色或大阶段选填少量 `lanes`。
 3. **落盘、替换旧碎片与增量维护**：
    - 批量串联调用 `atlas_save_business_journeys`；如果工作区已有旧的碎片化业务路线需要重梳整合成整体流程，传入 `replaceExisting: true` 一次性替换为新的整体路线；单条修订（务必传原 `id`）调用 `atlas_save_business_journey`；
-   - 增量核对时先查 `atlas_list_business_journeys(repoPath)` 中 `stale: true` 的条目，若仅直挂源码调整而流转未变（且 `staleFlowIds` 为空），可调用 `atlas_ack_business_journeys` 刷新指纹；
+   - 增量核对时先调用 `atlas_list_business_journeys(repoPath, compact=true)` 定位 `stale: true` 的条目拿到 `id`（含 `staleFlowIds` 与 `changedNodeIds`），需要调整节点时再调用 `atlas_get_business_journey(repoPath, journeyId / journeyIds, includeLinkedFlows=true)` 精准读完整明细与关联功能摘要；若仅直挂源码调整而流转未变（且 `staleFlowIds` 为空），可调用 `atlas_ack_business_journeys` 刷新指纹；
    - 完成后调用 `open_dev_atlas(rootPath=..., tab="business")` 展示整体业务流程图。
 
 ---
 
 ## AI 改完业务代码后的顺手同步约定
 
-- 日常帮用户修改或新增某个业务功能的代码后，先用改动的**文件名或核心业务关键词**调用 `atlas_list_business_flows(repoPath, query)` 检查是否命中已沉淀的功能路线；
-- 若核心取数表字段、计算公式、校验规则或页面联动口径确实发生了变化，**顺手携带原 `id` 调用 `atlas_save_business_flow` 增量更新受影响的步骤**（不重梳其他功能），并在回复末尾简要说明同步更新了哪条功能、哪一步；若该功能被跨角色「业务路线」挂载且状态流转发生变化，一并检查 `atlas_list_business_journeys` 并按需更新；
+- 日常帮用户修改或新增某个业务功能的代码后，先用改动的**文件名或核心业务关键词**调用 `atlas_list_business_flows(repoPath, query, compact=true)` 扫描轻量摘要定位命中的功能 `id`（避免同名模块一次拉回多条完整 JSON）；
+- 若需要核对或改写具体步骤，再调用 `atlas_get_business_flow(repoPath, flowId / flowIds)`（单次最多 5 条）精准读取明细；若核心取数表字段、计算公式、校验规则或页面联动口径确实发生了变化，**顺手携带原 `id` 调用 `atlas_save_business_flow` 增量更新受影响的步骤**（不重梳其他功能），并在回复末尾简要说明同步更新了哪条功能、哪一步；若该功能被跨角色「业务路线」挂载且状态流转发生变化，一并用 `atlas_list_business_journeys(repoPath, compact=true)` + `atlas_get_business_journey(..., includeLinkedFlows=true)` 检查并按需更新；
 - 若命中已沉淀路线但确认本次改动未影响其业务口径（且锚定文件未缺失），**顺手调用 `atlas_ack_business_flows(repoPath, flowIds)` 刷新文件指纹**清除变更黄标（被其挂载的业务路线也会自动解除关联标脏），并在回复末尾注明已核对无变化。

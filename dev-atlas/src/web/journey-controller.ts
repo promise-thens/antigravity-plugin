@@ -13,6 +13,7 @@ import type {
   WorkspaceGroup,
 } from '../shared/protocol.js';
 import type { AppBridge } from './bridge.js';
+import { type FinderItem, NodeFinder } from './business-node-finder.js';
 import { renderHighlightedSnippet } from './highlight.js';
 import type { Reference } from './references.js';
 import { SwimlaneCanvas, type SwimlaneLayout } from './swimlane-canvas.js';
@@ -170,6 +171,7 @@ export class JourneyController {
   private readonly bridge: AppBridge;
   private readonly callbacks: JourneyControllerCallbacks;
   private readonly canvas: SwimlaneCanvas;
+  private readonly nodeFinder: NodeFinder;
 
   private activeRepoPath = '';
   private activeGroup: WorkspaceGroup | null = null;
@@ -179,6 +181,7 @@ export class JourneyController {
   private categoryFilter: CategoryFilter = 'all';
   private activeJourneyId: string | null = null;
   private selectedNodeId: string | null = null;
+  private finderJourneyId: string | null = null;
   private isEditingNode = false;
   private editingJourneyMetaId: string | null = null;
   private loadSeq = 0;
@@ -271,6 +274,20 @@ export class JourneyController {
       'flow-horizontal',
     );
 
+    // 接入通用节点查找器，选中业务环节后联动右侧详情并平滑居中到画布视野
+    this.nodeFinder = new NodeFinder({
+      idPrefix: 'journey-node',
+      placeholder: '查找环节、阶段、状态或功能…',
+      ariaLabel: '查找业务路线中的环节节点',
+      emptyText: '没有找到匹配的环节',
+      unitLabel: '个环节',
+      openOnEmpty: true,
+      onPick: (item) => {
+        this.canvas.selectNode(item.id, true);
+        this.canvas.focusNode(item.id);
+      },
+    });
+
     this.bindEvents();
     this.syncHostCapabilities();
   }
@@ -314,6 +331,7 @@ export class JourneyController {
     this.pendingFocus = null;
     this.snippetCache.clear();
     this.loadSeq += 1;
+    this.syncNodeFinder(null);
     this.canvas.render(null);
     this.renderList();
     this.renderInspector();
@@ -536,6 +554,7 @@ export class JourneyController {
       this.emptyEl.hidden = false;
       this.graphTitle.textContent = '业务路线（整体业务流程）';
       this.graphSub.textContent = '从前置准备、发起上报、计划派单到执行验收的端到端整体流程';
+      this.syncNodeFinder(null);
       this.canvas.render(null);
       this.renderInspector();
       return;
@@ -548,6 +567,7 @@ export class JourneyController {
     const laneText = journey.lanes.length > 1 ? ` · ${journey.lanes.length} 条泳道` : '';
     this.graphSub.textContent = `${catText}${entityText}${laneText} · ${journey.nodes.length} 个环节`;
 
+    this.syncNodeFinder(journey);
     this.canvas.render(
       journey,
       this.flowMap,
@@ -555,6 +575,69 @@ export class JourneyController {
       opts.preserveViewport,
     );
     this.renderInspector();
+  }
+
+  /**
+   * 同步业务路线节点查找器索引：
+   * 合并节点标题、所属泳道、业务阶段(stage)、状态变化(stateChange)与关联功能卡片名称，
+   * 支持按任意业务关键词秒级命中目标环节。
+   */
+  private syncNodeFinder(journey: BusinessJourney | null): void {
+    if (!journey || journey.nodes.length === 0) {
+      this.finderJourneyId = null;
+      this.nodeFinder.setItems([], { visible: false, resetQuery: true });
+      return;
+    }
+
+    const journeyChanged = this.finderJourneyId !== journey.id;
+    this.finderJourneyId = journey.id;
+
+    const laneLabelMap = new Map(journey.lanes.map((l) => [l.id, l.label]));
+    const isDefaultSingleLane =
+      journey.lanes.length === 1 && journey.lanes[0]?.label === '核心流程';
+
+    const items: FinderItem[] = journey.nodes.map((node, idx) => {
+      const laneLabel = laneLabelMap.get(node.laneId) || node.laneId;
+      const stage = node.stage?.trim() || '';
+      const stateChange = node.stateChange?.trim() || '';
+      const linkedFlowTitles = (node.linkedFlowIds || [])
+        .map((fid) => this.flowMap.get(fid)?.title?.trim() || '')
+        .filter(Boolean);
+      const kindLabel = node.nodeKind ? NODE_KIND_LABELS[node.nodeKind] : '业务环节';
+
+      const contextParts = [`环节 ${idx + 1}`];
+      if (laneLabel && (!isDefaultSingleLane || journey.lanes.length > 1)) {
+        contextParts.push(laneLabel);
+      }
+      if (stateChange) {
+        contextParts.push(`状态：${stateChange}`);
+      }
+      if (linkedFlowTitles.length > 0) {
+        contextParts.push(`功能：${linkedFlowTitles.join('、')}`);
+      }
+
+      // 将多维语义字段拼入 searchText，保证搜阶段、状态、泳道或功能卡均能命中
+      const searchParts = [
+        node.title,
+        laneLabel,
+        stage,
+        stateChange,
+        ...linkedFlowTitles,
+      ].filter(Boolean);
+
+      return {
+        id: node.id,
+        title: node.title,
+        badge: stage || kindLabel,
+        context: contextParts.join(' · '),
+        searchText: searchParts.join(' '),
+      };
+    });
+
+    this.nodeFinder.setItems(items, {
+      visible: true,
+      resetQuery: journeyChanged,
+    });
   }
 
   private setLayout(layout: SwimlaneLayout): void {

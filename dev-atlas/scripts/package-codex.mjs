@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,7 +46,16 @@ try {
   });
   await cp(path.join(project, 'pnpm-lock.yaml'), path.join(runtime, 'pnpm-lock.yaml'));
   execFileSync('pnpm', ['install', '--lockfile-only', '--offline', '--ignore-scripts'], { cwd: runtime, stdio: 'inherit' });
-  const archive = path.join(project, 'dist', name + '.zip');
+  const distDir = path.join(project, 'dist');
+  // 生成新压缩包前清理 dist 目录下历史 dev-atlas-codex-*.zip 旧包，避免版本堆积
+  await mkdir(distDir, { recursive: true });
+  for (const entry of await readdir(distDir)) {
+    if (entry.startsWith('dev-atlas-codex-') && entry.endsWith('.zip')) {
+      await rm(path.join(distDir, entry), { force: true });
+    }
+  }
+
+  const archive = path.join(distDir, name + '.zip');
   // 每次生成全新的归档，避免 zip 更新模式残留上个版本的文件。
   const stagedZip = path.join(stage, name + '.zip');
   execFileSync('zip', ['-q', '-r', stagedZip, name], { cwd: stage });

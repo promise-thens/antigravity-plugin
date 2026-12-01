@@ -18,29 +18,17 @@ import { xml } from '@codemirror/lang-xml';
 import { yaml } from '@codemirror/lang-yaml';
 import {
   HighlightStyle,
-  type LanguageSupport,
+  type Language,
   StreamLanguage,
   bracketMatching,
   indentOnInput,
   syntaxHighlighting,
 } from '@codemirror/language';
-import { csharp, dart, kotlin, objectiveC, scala } from '@codemirror/legacy-modes/mode/clike';
-import { cmake } from '@codemirror/legacy-modes/mode/cmake';
+// 仅保留高频运维与配置 legacy mode（Diff/Docker/Properties/Shell/TOML），剔除冷门语言包以压缩单文件产物体积
 import { diff } from '@codemirror/legacy-modes/mode/diff';
 import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile';
-import { groovy } from '@codemirror/legacy-modes/mode/groovy';
-import { http } from '@codemirror/legacy-modes/mode/http';
-import { lua } from '@codemirror/legacy-modes/mode/lua';
-import { nginx } from '@codemirror/legacy-modes/mode/nginx';
-import { perl } from '@codemirror/legacy-modes/mode/perl';
-import { powerShell } from '@codemirror/legacy-modes/mode/powershell';
 import { properties } from '@codemirror/legacy-modes/mode/properties';
-import { protobuf } from '@codemirror/legacy-modes/mode/protobuf';
-import { r } from '@codemirror/legacy-modes/mode/r';
-import { ruby } from '@codemirror/legacy-modes/mode/ruby';
 import { shell } from '@codemirror/legacy-modes/mode/shell';
-import { stylus } from '@codemirror/legacy-modes/mode/stylus';
-import { swift } from '@codemirror/legacy-modes/mode/swift';
 import { toml } from '@codemirror/legacy-modes/mode/toml';
 import { searchKeymap } from '@codemirror/search';
 import { Compartment, EditorState, type Extension } from '@codemirror/state';
@@ -238,73 +226,90 @@ const editorUiTheme = EditorView.theme({
 });
 
 /** 根据 Markdown 围栏代码块语言名同步解析对应的 CodeMirror 语言对象 */
-function resolveFenceLanguage(info: string): LanguageSupport | null {
+function resolveFenceLanguage(info: string): Language | null {
   const tag = info.trim().split(/\s+/)[0]?.toLowerCase() || '';
   switch (tag) {
     case 'js':
     case 'javascript':
     case 'mjs':
     case 'cjs':
-      return javascript();
+      return javascript().language;
     case 'jsx':
-      return javascript({ jsx: true });
+      return javascript({ jsx: true }).language;
     case 'ts':
     case 'typescript':
     case 'mts':
     case 'cts':
-      return javascript({ typescript: true });
+      return javascript({ typescript: true }).language;
     case 'tsx':
-      return javascript({ typescript: true, jsx: true });
+      return javascript({ typescript: true, jsx: true }).language;
     case 'vue':
-      return vue();
+      return vue().language;
     case 'html':
     case 'htm':
-      return html();
+      return html().language;
     case 'xml':
     case 'svg':
-      return xml();
+      return xml().language;
     case 'css':
-      return css();
+      return css().language;
     case 'scss':
-      return sass();
+      return sass().language;
     case 'sass':
-      return sass({ indented: true });
+      return sass({ indented: true }).language;
     case 'less':
-      return less();
+      return less().language;
     case 'json':
     case 'jsonc':
     case 'json5':
-      return json();
+      return json().language;
     case 'py':
     case 'python':
-      return python();
+      return python().language;
     case 'yml':
     case 'yaml':
-      return yaml();
+      return yaml().language;
     case 'sql':
-      return sql();
+      return sql().language;
     case 'go':
     case 'golang':
-      return go();
+      return go().language;
     case 'rs':
     case 'rust':
-      return rust();
+      return rust().language;
     case 'java':
-      return java();
+      return java().language;
     case 'c':
     case 'cpp':
     case 'c++':
     case 'h':
     case 'hpp':
-      return cpp();
+      return cpp().language;
     case 'php':
-      return php();
+      return php().language;
+    case 'sh':
+    case 'bash':
+    case 'zsh':
+    case 'shell':
+      return StreamLanguage.define(shell);
+    case 'dockerfile':
+    case 'docker':
+      return StreamLanguage.define(dockerFile);
+    case 'diff':
+    case 'patch':
+      return StreamLanguage.define(diff);
+    case 'toml':
+      return StreamLanguage.define(toml);
+    case 'ini':
+    case 'properties':
+    case 'env':
+      return StreamLanguage.define(properties);
     default:
       return null;
   }
 }
 
-/** 扩展名与常见配置文件名映射表，覆盖前端、后端、配置、脚本与运维文件 */
+/** 扩展名与常见配置文件名映射表，覆盖主流前后端语言与核心运维配置文件 */
 function languageForPath(filePath: string): { ext: Extension; label: string; wrap: boolean } {
   const lower = filePath.toLowerCase();
   const base = lower.split('/').pop() || '';
@@ -317,15 +322,6 @@ function languageForPath(filePath: string): { ext: Extension; label: string; wra
   }
   if (base === 'makefile' || base === 'gnumakefile') {
     return { ext: StreamLanguage.define(shell), label: 'Makefile', wrap: false };
-  }
-  if (base === 'cmakelists.txt' || extName === '.cmake') {
-    return { ext: StreamLanguage.define(cmake), label: 'CMake', wrap: false };
-  }
-  if (base === 'gemfile' || base === 'rakefile' || extName === '.rb') {
-    return { ext: StreamLanguage.define(ruby), label: 'Ruby', wrap: false };
-  }
-  if (base === 'nginx.conf' || extName === '.nginx') {
-    return { ext: StreamLanguage.define(nginx), label: 'Nginx', wrap: false };
   }
   if (
     base === '.babelrc' ||
@@ -360,7 +356,7 @@ function languageForPath(filePath: string): { ext: Extension; label: string; wra
     case '.mdx':
       return {
         ext: markdown({
-          codeLanguages: (info) => resolveFenceLanguage(info)?.language ?? null,
+          codeLanguages: (info) => resolveFenceLanguage(info),
         }),
         label: 'Markdown',
         wrap: true,
@@ -404,9 +400,6 @@ function languageForPath(filePath: string): { ext: Extension; label: string; wra
       return { ext: sass({ indented: true }), label: 'Sass', wrap: false };
     case '.less':
       return { ext: less(), label: 'Less', wrap: false };
-    case '.styl':
-    case '.stylus':
-      return { ext: StreamLanguage.define(stylus), label: 'Stylus', wrap: false };
     case '.py':
     case '.pyw':
       return { ext: python(), label: 'Python', wrap: false };
@@ -438,40 +431,9 @@ function languageForPath(filePath: string): { ext: Extension; label: string; wra
     case '.zsh':
     case '.fish':
       return { ext: StreamLanguage.define(shell), label: 'Shell', wrap: false };
-    case '.ps1':
-      return { ext: StreamLanguage.define(powerShell), label: 'PowerShell', wrap: false };
-    case '.swift':
-      return { ext: StreamLanguage.define(swift), label: 'Swift', wrap: false };
-    case '.kt':
-    case '.kts':
-      return { ext: StreamLanguage.define(kotlin), label: 'Kotlin', wrap: false };
-    case '.cs':
-      return { ext: StreamLanguage.define(csharp), label: 'C#', wrap: false };
-    case '.dart':
-      return { ext: StreamLanguage.define(dart), label: 'Dart', wrap: false };
-    case '.scala':
-      return { ext: StreamLanguage.define(scala), label: 'Scala', wrap: false };
-    case '.m':
-    case '.mm':
-      return { ext: StreamLanguage.define(objectiveC), label: 'Obj-C', wrap: false };
-    case '.lua':
-      return { ext: StreamLanguage.define(lua), label: 'Lua', wrap: false };
     case '.diff':
     case '.patch':
       return { ext: StreamLanguage.define(diff), label: 'Diff', wrap: false };
-    case '.proto':
-      return { ext: StreamLanguage.define(protobuf), label: 'Protobuf', wrap: false };
-    case '.http':
-    case '.rest':
-      return { ext: StreamLanguage.define(http), label: 'HTTP', wrap: false };
-    case '.pl':
-    case '.pm':
-      return { ext: StreamLanguage.define(perl), label: 'Perl', wrap: false };
-    case '.r':
-      return { ext: StreamLanguage.define(r), label: 'R', wrap: false };
-    case '.groovy':
-    case '.gradle':
-      return { ext: StreamLanguage.define(groovy), label: 'Groovy', wrap: false };
     default:
       return { ext: [], label: '纯文本', wrap: true };
   }
@@ -479,7 +441,7 @@ function languageForPath(filePath: string): { ext: Extension; label: string; wra
 
 /**
  * CodeMirror 6 编辑器封装：
- * 负责行号、中文 IME 友好编辑、40+ 语言语法高亮、Cmd+S 保存和精确选区提取。
+ * 负责行号、中文 IME 友好编辑、主流研发语言语法高亮、Cmd+S 保存和精确选区提取。
  */
 export class CodeEditor {
   private readonly view: EditorView;

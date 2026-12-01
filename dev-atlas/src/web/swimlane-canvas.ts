@@ -114,6 +114,7 @@ export class SwimlaneCanvas {
   private dragStartTx = 0;
   private dragStartTy = 0;
   private userAdjusted = false;
+  private focusAnimFrame = 0;
   private resizeObserver?: ResizeObserver;
 
   private readonly onSelectNode: (node: BusinessJourneyNode | null) => void;
@@ -203,9 +204,18 @@ export class SwimlaneCanvas {
     }
   }
 
-  /** 释放容器观察器资源 */
+  /** 释放容器观察器与动画帧资源 */
   dispose(): void {
+    this.cancelFocusAnimation();
     this.resizeObserver?.disconnect();
+  }
+
+  /** 中断正在进行的视口居中补间动画，避免与用户拖拽/缩放冲突 */
+  private cancelFocusAnimation(): void {
+    if (this.focusAnimFrame) {
+      cancelAnimationFrame(this.focusAnimFrame);
+      this.focusAnimFrame = 0;
+    }
   }
 
   private createArrowMarker(id: string, fill: string): SVGMarkerElement {
@@ -227,6 +237,7 @@ export class SwimlaneCanvas {
       if (ev.button !== 0) return;
       const target = ev.target as Element | null;
       if (target?.closest('.swim-node')) return;
+      this.cancelFocusAnimation();
       this.dragging = true;
       this.dragMoved = false;
       this.dragStartX = ev.clientX;
@@ -269,6 +280,7 @@ export class SwimlaneCanvas {
       'wheel',
       (ev) => {
         ev.preventDefault();
+        this.cancelFocusAnimation();
         this.userAdjusted = true;
         const rect = this.svg.getBoundingClientRect();
         const pointerX = ev.clientX - rect.left;
@@ -305,6 +317,7 @@ export class SwimlaneCanvas {
     preserveSelectionId?: string | null,
     preserveViewport = false,
   ): void {
+    this.cancelFocusAnimation();
     this.journey = journey;
     if (flowMap) this.flowMap = flowMap;
     this.laneLayer.replaceChildren();
@@ -1189,6 +1202,7 @@ export class SwimlaneCanvas {
 
   /** 按步进缩放泳道画布 */
   zoomBy(factor: number): void {
+    this.cancelFocusAnimation();
     this.userAdjusted = true;
     const rect = this.svg.getBoundingClientRect();
     const cx = rect.width / 2;
@@ -1203,6 +1217,7 @@ export class SwimlaneCanvas {
 
   /** 将整张泳道图自适应居中和缩放进可视区域 */
   fitView(): void {
+    this.cancelFocusAnimation();
     const rect = this.svg.getBoundingClientRect();
     const viewW = Math.max(300, rect.width || this.host.clientWidth || 760);
     const viewH = Math.max(240, rect.height || this.host.clientHeight || 480);
@@ -1225,18 +1240,70 @@ export class SwimlaneCanvas {
     this.applyTransform();
   }
 
-  /** 将指定泳道节点聚焦并平移到视野中央 */
+  /** 选中并高亮指定泳道节点，同时将其平滑居中到当前视口（支持减弱动态偏好即时定位） */
   focusNode(nodeId: string): void {
     const pos = this.posMap.get(nodeId);
     if (!pos) return;
+
+    // 同步选中状态与上下游高亮，保证外部直调 focusNode 时状态一致
+    if (this.selectedNodeId !== nodeId) {
+      this.selectNode(nodeId, false);
+    }
+
     const rect = this.svg.getBoundingClientRect();
     const viewW = Math.max(300, rect.width || this.host.clientWidth || 760);
     const viewH = Math.max(240, rect.height || this.host.clientHeight || 480);
+
+    this.cancelFocusAnimation();
     this.userAdjusted = true;
-    if (this.scale < 0.72) this.scale = 0.85;
-    this.tx = viewW / 2 - (pos.x + CARD_W / 2) * this.scale;
-    this.ty = viewH / 2 - (pos.y + CARD_H / 2) * this.scale;
-    this.applyTransform();
+
+    const targetScale = this.scale < 0.72 ? 0.88 : Math.min(1.5, this.scale);
+    const targetCx = pos.x + CARD_W / 2;
+    const targetCy = pos.y + CARD_H / 2;
+    const targetTx = viewW / 2 - targetCx * targetScale;
+    const targetTy = viewH / 2 - targetCy * targetScale;
+
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const distance = Math.hypot(targetTx - this.tx, targetTy - this.ty);
+    const scaleDelta = Math.abs(targetScale - this.scale);
+
+    // 视图未完成排版测量、减弱动效或距离极近时直接落位重绘
+    if (reducedMotion || rect.width === 0 || (distance < 2 && scaleDelta < 0.01)) {
+      this.scale = targetScale;
+      this.tx = targetTx;
+      this.ty = targetTy;
+      this.applyTransform();
+      return;
+    }
+
+    const startScale = this.scale;
+    const startCx = (viewW / 2 - this.tx) / startScale;
+    const startCy = (viewH / 2 - this.ty) / startScale;
+    const startTime = performance.now();
+    const duration = 220;
+
+    const step = (now: number) => {
+      const t = Math.min(1, (now - startTime) / duration);
+      // 沿世界坐标直线插值视口中心并应用 ease-out cubic，缩放平移同步不漂移
+      const eased = 1 - Math.pow(1 - t, 3);
+      const curScale = startScale + (targetScale - startScale) * eased;
+      const curCx = startCx + (targetCx - startCx) * eased;
+      const curCy = startCy + (targetCy - startCy) * eased;
+      this.scale = curScale;
+      this.tx = viewW / 2 - curCx * curScale;
+      this.ty = viewH / 2 - curCy * curScale;
+      this.applyTransform();
+      if (t < 1) {
+        this.focusAnimFrame = requestAnimationFrame(step);
+      } else {
+        this.focusAnimFrame = 0;
+      }
+    };
+
+    this.focusAnimFrame = requestAnimationFrame(step);
   }
 
   private applyTransform(): void {
