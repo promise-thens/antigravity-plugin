@@ -4,6 +4,12 @@ import type {
   GraphNodeData,
   GraphPayload,
 } from '../shared/protocol.js';
+import {
+  CanvasViewport,
+  type CanvasExportMeta,
+  type ViewportSnapshot,
+} from './canvas-viewport.js';
+import { sanitizeExportFileName } from './svg-export.js';
 
 export type GraphLayoutDirection = 'vertical' | 'horizontal';
 
@@ -79,20 +85,8 @@ export class GraphCanvas {
   private graph: GraphPayload | null = null;
   private selectedNodeId: string | null = null;
   private layout: GraphLayoutDirection = 'vertical';
-  private scale = 1;
-  private tx = 24;
-  private ty = 24;
-  private worldW = 800;
-  private worldH = 500;
-
-  private dragging = false;
-  private dragMoved = false;
-  private dragStartX = 0;
-  private dragStartY = 0;
-  private dragStartTx = 0;
-  private dragStartTy = 0;
-  private userAdjusted = false;
-  private resizeObserver?: ResizeObserver;
+  private posMap = new Map<string, { x: number; y: number }>();
+  private readonly viewportCtrl: CanvasViewport;
 
   private readonly onSelectNode: (node: GraphNodeData | null) => void;
   private readonly onDoubleClickNode?: (node: GraphNodeData) => void;
@@ -169,16 +163,30 @@ export class GraphCanvas {
     this.svg.appendChild(this.viewport);
     this.host.appendChild(this.svg);
 
-    this.bindInteractions();
-
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
-        if (this.graph && this.graph.nodes.length > 0 && !this.userAdjusted) {
-          this.fitView();
-        }
-      });
-      this.resizeObserver.observe(this.host);
-    }
+    // 交由公共 CanvasViewport 接管拖拽平移、滚轮/触控板缩放与自适应居中
+    this.viewportCtrl = new CanvasViewport(this.host, this.svg, this.viewport, {
+      initialScale: 1,
+      initialTx: 24,
+      initialTy: 24,
+      minScale: 0.28,
+      maxScale: 2.2,
+      fallbackSize: { width: 720, height: 460 },
+      minViewSize: { width: 280, height: 220 },
+      ignoreDragSelector: '.atlas-node',
+      fitOptions: () => ({
+        paddingTop: 66,
+        paddingRight: 20,
+        paddingBottom: 24,
+        paddingLeft: 20,
+        minScale: this.layout === 'vertical' ? 0.68 : 0.62,
+        maxScale: 1.04,
+        verticalAlignCapRatio: this.layout === 'vertical' ? undefined : 0.32,
+      }),
+      canAutoFit: () => Boolean(this.graph && this.graph.nodes.length > 0),
+      onBlankClick: () => {
+        this.selectNode(null);
+      },
+    });
   }
 
   private createArrowMarker(id: string, fill: string): SVGMarkerElement {
@@ -195,69 +203,6 @@ export class GraphCanvas {
     return marker;
   }
 
-  private bindInteractions(): void {
-    this.svg.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0) return;
-      const target = ev.target as Element | null;
-      if (target?.closest('.atlas-node')) return;
-      this.dragging = true;
-      this.dragMoved = false;
-      this.dragStartX = ev.clientX;
-      this.dragStartY = ev.clientY;
-      this.dragStartTx = this.tx;
-      this.dragStartTy = this.ty;
-      this.svg.setPointerCapture(ev.pointerId);
-      this.svg.classList.add('is-dragging');
-    });
-
-    this.svg.addEventListener('pointermove', (ev) => {
-      if (!this.dragging) return;
-      const dx = ev.clientX - this.dragStartX;
-      const dy = ev.clientY - this.dragStartY;
-      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-        this.dragMoved = true;
-        this.userAdjusted = true;
-      }
-      this.tx = this.dragStartTx + dx;
-      this.ty = this.dragStartTy + dy;
-      this.applyTransform();
-    });
-
-    const endDrag = (ev: PointerEvent) => {
-      if (!this.dragging) return;
-      this.dragging = false;
-      this.svg.classList.remove('is-dragging');
-      if (this.svg.hasPointerCapture(ev.pointerId)) {
-        this.svg.releasePointerCapture(ev.pointerId);
-      }
-      if (!this.dragMoved && !(ev.target as Element | null)?.closest('.atlas-node')) {
-        this.selectNode(null);
-      }
-    };
-
-    this.svg.addEventListener('pointerup', endDrag);
-    this.svg.addEventListener('pointercancel', endDrag);
-
-    this.svg.addEventListener(
-      'wheel',
-      (ev) => {
-        ev.preventDefault();
-        this.userAdjusted = true;
-        const rect = this.svg.getBoundingClientRect();
-        const pointerX = ev.clientX - rect.left;
-        const pointerY = ev.clientY - rect.top;
-        const factor = ev.deltaY < 0 ? 1.12 : 0.89;
-        const nextScale = Math.max(0.28, Math.min(2.2, this.scale * factor));
-        const ratio = nextScale / this.scale;
-        this.tx = pointerX - (pointerX - this.tx) * ratio;
-        this.ty = pointerY - (pointerY - this.ty) * ratio;
-        this.scale = nextScale;
-        this.applyTransform();
-      },
-      { passive: false },
-    );
-  }
-
   /** 切换纵向 / 横向布局方向并立即重排 */
   setLayout(layout: GraphLayoutDirection): void {
     if (this.layout === layout) return;
@@ -272,11 +217,17 @@ export class GraphCanvas {
   }
 
   /** 渲染路线拓扑图并自适应居中 */
-  render(graph: GraphPayload | null, preserveSelectionId?: string | null): void {
+  render(
+    graph: GraphPayload | null,
+    preserveSelectionId?: string | null,
+    preserveViewport = false,
+  ): void {
+    this.viewportCtrl.cancelAnimation();
     this.graph = graph;
     this.edgeLayer.textContent = '';
     this.edgeLabelLayer.textContent = '';
     this.nodeLayer.textContent = '';
+    this.posMap.clear();
 
     if (!graph || graph.nodes.length === 0) {
       this.selectedNodeId = null;
@@ -296,7 +247,8 @@ export class GraphCanvas {
       1,
       ...sortedLayers.map((layer) => layerMap.get(layer)?.length ?? 1),
     );
-    const posMap = new Map<string, { x: number; y: number }>();
+    let worldW = 800;
+    let worldH = 500;
 
     if (this.layout === 'vertical') {
       const maxRowWidth = maxInLayer * NODE_W + (maxInLayer - 1) * V_COL_GAP;
@@ -306,11 +258,11 @@ export class GraphCanvas {
         const offsetX = PAD_X + (maxRowWidth - rowWidth) / 2;
         const y = PAD_Y + rowIdx * (NODE_H + V_ROW_GAP);
         rowNodes.forEach((node, colIdx) => {
-          posMap.set(node.id, { x: offsetX + colIdx * (NODE_W + V_COL_GAP), y });
+          this.posMap.set(node.id, { x: offsetX + colIdx * (NODE_W + V_COL_GAP), y });
         });
       });
-      this.worldW = PAD_X * 2 + maxRowWidth;
-      this.worldH =
+      worldW = PAD_X * 2 + maxRowWidth;
+      worldH =
         PAD_Y * 2 + sortedLayers.length * NODE_H + Math.max(0, sortedLayers.length - 1) * V_ROW_GAP;
     } else {
       const maxColHeight = maxInLayer * NODE_H + (maxInLayer - 1) * H_ROW_GAP;
@@ -320,19 +272,19 @@ export class GraphCanvas {
         const offsetY = PAD_Y + (maxColHeight - colHeight) / 2;
         const x = PAD_X + colIdx * (NODE_W + H_COL_GAP);
         colNodes.forEach((node, rowIdx) => {
-          posMap.set(node.id, { x, y: offsetY + rowIdx * (NODE_H + H_ROW_GAP) });
+          this.posMap.set(node.id, { x, y: offsetY + rowIdx * (NODE_H + H_ROW_GAP) });
         });
       });
-      this.worldW =
+      worldW =
         PAD_X * 2 + sortedLayers.length * NODE_W + Math.max(0, sortedLayers.length - 1) * H_COL_GAP;
-      this.worldH = PAD_Y * 2 + maxColHeight;
+      worldH = PAD_Y * 2 + maxColHeight;
     }
 
     // 计算节点入度与出度，用于决定是否绘制顶部/左侧输入端口和底部/右侧输出端口
     const hasIncoming = new Set<string>();
     const hasOutgoing = new Set<string>();
     for (const edge of graph.edges) {
-      if (posMap.has(edge.from) && posMap.has(edge.to)) {
+      if (this.posMap.has(edge.from) && this.posMap.has(edge.to)) {
         hasOutgoing.add(edge.from);
         hasIncoming.add(edge.to);
       }
@@ -341,11 +293,11 @@ export class GraphCanvas {
     // 执行流的主链居中；跨步调用沿卡片外侧绕行，区间不相交时可复用同一条走线空间。
     const lanes: Array<Array<[number, number]>> = [];
     const vertical = this.layout === 'vertical';
-    const outerEdge = vertical ? this.worldW - PAD_X : this.worldH - PAD_Y;
+    const outerEdge = vertical ? worldW - PAD_X : worldH - PAD_Y;
     const laneGap = vertical ? 64 : 32;
     for (const edge of graph.edges) {
-      const fromPos = posMap.get(edge.from);
-      const toPos = posMap.get(edge.to);
+      const fromPos = this.posMap.get(edge.from);
+      const toPos = this.posMap.get(edge.to);
       if (!fromPos || !toPos) continue;
       let sideLane: number | undefined;
       if (graph.sourceKind === 'process' && edge.kind === 'call') {
@@ -353,7 +305,7 @@ export class GraphCanvas {
         const b = vertical ? toPos.y : toPos.x;
         const start = Math.min(a, b);
         const end = Math.max(a, b);
-        let lane = lanes.findIndex(ranges => ranges.every(([lo, hi]) => end < lo || start > hi));
+        let lane = lanes.findIndex((ranges) => ranges.every(([lo, hi]) => end < lo || start > hi));
         if (lane < 0) lane = lanes.push([]) - 1;
         lanes[lane].push([start, end]);
         sideLane = outerEdge + (lane + 1) * laneGap;
@@ -362,13 +314,14 @@ export class GraphCanvas {
     }
     // 将侧边连线计入画布范围，使“居中”也能容纳跨步调用。
     if (vertical) {
-      this.worldW += lanes.length * laneGap;
+      worldW += lanes.length * laneGap;
     } else {
-      this.worldH += lanes.length * laneGap;
+      worldH += lanes.length * laneGap;
     }
+    this.viewportCtrl.setWorldSize(worldW, worldH);
 
     graph.nodes.forEach((node, idx) => {
-      const pos = posMap.get(node.id);
+      const pos = this.posMap.get(node.id);
       if (!pos) return;
       this.drawNode(
         node,
@@ -384,12 +337,17 @@ export class GraphCanvas {
         ? preserveSelectionId
         : (graph.nodes.find((n) => n.role === 'center')?.id ?? graph.nodes[0].id);
 
-    this.userAdjusted = false;
     this.selectNode(validSelection, false);
-    this.fitView();
-    requestAnimationFrame(() => {
-      if (!this.userAdjusted) this.fitView();
-    });
+
+    if (!preserveViewport) {
+      this.viewportCtrl.resetUserAdjusted();
+      this.fitView();
+      requestAnimationFrame(() => {
+        if (!this.viewportCtrl.isUserAdjusted()) this.fitView();
+      });
+    } else {
+      this.viewportCtrl.applyTransform();
+    }
   }
 
   private drawEdge(
@@ -676,53 +634,58 @@ export class GraphCanvas {
 
   /** 按步进缩放画布 */
   zoomBy(factor: number): void {
-    this.userAdjusted = true;
-    const rect = this.svg.getBoundingClientRect();
-    const cx = rect.width / 2;
-    const cy = rect.height / 2;
-    const nextScale = Math.max(0.28, Math.min(2.2, this.scale * factor));
-    const ratio = nextScale / this.scale;
-    this.tx = cx - (cx - this.tx) * ratio;
-    this.ty = cy - (cy - this.ty) * ratio;
-    this.scale = nextScale;
-    this.applyTransform();
+    this.viewportCtrl.zoomBy(factor);
   }
 
   /** 按布局方向自适应居中和定位入口，确保常见路线 100% 完整落进可视区 */
   fitView(): void {
-    const rect = this.svg.getBoundingClientRect();
-    const viewW = Math.max(280, rect.width || this.host.clientWidth || 720);
-    const viewH = Math.max(220, rect.height || this.host.clientHeight || 460);
-
-    // 预留悬浮毛玻璃工具栏的顶部安全空间
-    const topSafe = 66;
-    const availW = Math.max(220, viewW - 40);
-    const availH = Math.max(160, viewH - topSafe - 24);
-
-    const scaleX = availW / Math.max(1, this.worldW);
-    const scaleY = availH / Math.max(1, this.worldH);
-    const fitScale = Math.min(scaleX, scaleY);
-    const minReadable = this.layout === 'vertical' ? 0.68 : 0.62;
-    this.scale = Math.max(minReadable, Math.min(1.04, fitScale));
-
-    const contentW = this.worldW * this.scale;
-    const contentH = this.worldH * this.scale;
-
-    if (this.layout === 'vertical') {
-      this.tx = contentW > availW ? 20 : (viewW - contentW) / 2;
-      this.ty = contentH > availH ? topSafe : topSafe + Math.max(0, (availH - contentH) / 2);
-    } else {
-      this.tx = contentW > availW ? 20 : (viewW - contentW) / 2;
-      this.ty =
-        contentH > availH
-          ? topSafe
-          : topSafe + Math.max(0, Math.min((availH - contentH) / 2, availH * 0.32));
-    }
-
-    this.applyTransform();
+    this.viewportCtrl.fit();
   }
 
-  private applyTransform(): void {
-    this.viewport.setAttribute('transform', `translate(${this.tx}, ${this.ty}) scale(${this.scale})`);
+  /** 将指定代码节点平滑聚焦到当前视口中心并同步高亮选中 */
+  focusNode(nodeId: string): void {
+    const pos = this.posMap.get(nodeId);
+    if (!pos) return;
+    if (this.selectedNodeId !== nodeId) {
+      this.selectNode(nodeId, false);
+    }
+    this.viewportCtrl.focusRect(
+      { x: pos.x, y: pos.y, w: NODE_W, h: NODE_H },
+      { minScale: 0.72, bumpToScale: 0.88, maxScale: 1.5 },
+    );
+  }
+
+  /** 获取底层 SVG 根节点供导出引擎序列化 */
+  getSvgElement(): SVGSVGElement {
+    return this.svg;
+  }
+
+  /** 返回当前图谱导出元信息（标题、内容尺寸与建议文件名） */
+  getExportMeta(): CanvasExportMeta {
+    const { width, height } = this.viewportCtrl.getWorldSize();
+    const title = this.graph?.title?.trim() || '代码路线图谱';
+    return {
+      title,
+      kind: 'code-graph',
+      worldW: width,
+      worldH: height,
+      hasContent: Boolean(this.graph && this.graph.nodes.length > 0),
+      suggestedFileName: sanitizeExportFileName(title, 'code-graph'),
+    };
+  }
+
+  /** 获取视口快照（用于热刷新保持用户当前位置） */
+  getViewportSnapshot(): ViewportSnapshot {
+    return this.viewportCtrl.getSnapshot();
+  }
+
+  /** 恢复视口快照 */
+  restoreViewportSnapshot(snap: ViewportSnapshot | null | undefined): void {
+    this.viewportCtrl.restoreSnapshot(snap);
+  }
+
+  /** 释放视口监听与动画资源 */
+  dispose(): void {
+    this.viewportCtrl.dispose();
   }
 }
