@@ -14,6 +14,7 @@ import type {
 import { AtlasController } from './atlas-controller.js';
 import { AppBridge } from './bridge.js';
 import { renderConflict } from './conflict.js';
+import { EditorTabsManager, type EditorTabState } from './editor-tabs.js';
 import { CodeEditor } from './editor.js';
 import { JourneyController } from './journey-controller.js';
 import {
@@ -24,21 +25,25 @@ import {
 import { type Reference, ReferenceList } from './references.js';
 import { SidebarTree } from './sidebar.js';
 
-/** 当前编辑器中打开的文档状态 */
-interface OpenFileState {
-  relPath: string;
-  absPath: string;
-  savedContent: string;
-  hash: string;
-  mtimeMs: number;
-  size: number;
-  dirty: boolean;
-}
-
 interface HistoryEntry {
   relPath: string;
   cursor?: number;
   top?: number;
+}
+
+/** 提取相对路径末级文件名 */
+function fileNameOfPath(relPath: string): string {
+  const clean = relPath.replace(/[\\/]+$/, '');
+  const idx = clean.lastIndexOf('/');
+  return idx >= 0 ? clean.slice(idx + 1) || clean : clean;
+}
+
+/** 提取相对路径所在父目录（用于区分重名文件与 group:<id> 成员路径） */
+function parentDirOfPath(relPath: string): string {
+  const idx = relPath.lastIndexOf('/');
+  if (idx <= 0) return '';
+  const dir = relPath.slice(0, idx);
+  return dir.length > 22 ? `…${dir.slice(-21)}` : dir;
 }
 
 /** 根据文件后缀判断是否为 Markdown 文档 */
@@ -95,8 +100,8 @@ async function bootstrap(): Promise<void> {
   let mdViewMode: MdViewMode = 'split';
   let showIgnored = false;
   let searchMode: 'path' | 'content' = 'path';
-  let currentFile: OpenFileState | null = null;
-  let externalConflictHash = '';
+  const editorTabs = new EditorTabsManager();
+  const getCurrentTab = (): EditorTabState | null => editorTabs.getActiveTab();
   let mdRenderTimer: number | undefined;
 
   // 编辑器前进/后退历史栈
@@ -136,6 +141,64 @@ async function bootstrap(): Promise<void> {
   const searchModeBtnEl = document.getElementById('btn-search-mode') as HTMLButtonElement;
   const clearSearchBtnEl = document.getElementById('btn-clear-search') as HTMLButtonElement;
   const contextMenuEl = document.getElementById('file-context-menu')!;
+  const editorPaneEl = document.querySelector<HTMLElement>('.editor-pane');
+  const editorToolbarEl = document.querySelector<HTMLElement>('.editor-toolbar');
+
+  // 兼容 Wave 2B：优先挂载到 app.html 静态声明的 #editor-tabs；尚未声明时在 .editor-toolbar 前自动创建占位宿主
+  const existingTabsHostEl = document.getElementById('editor-tabs');
+  const hasStaticTabsHost = Boolean(existingTabsHostEl);
+  const editorTabsEl = (() => {
+    if (existingTabsHostEl) return existingTabsHostEl;
+    const host = document.createElement('div');
+    host.id = 'editor-tabs';
+    host.className = 'editor-tabs';
+    host.setAttribute('role', 'tablist');
+    host.setAttribute('aria-label', '已打开文件标签页');
+    host.hidden = true;
+    // 无外部 CSS 时提供紧凑兜底横排布局，待 2B 在 app.html/styles.css 正式接管后不会触发此分支
+    host.style.display = 'flex';
+    host.style.alignItems = 'center';
+    host.style.gap = '4px';
+    host.style.padding = '4px 8px 0';
+    host.style.overflowX = 'auto';
+    host.style.background = 'var(--bg-chrome)';
+    host.style.borderBottom = '1px solid var(--border-subtle)';
+    host.style.flexShrink = '0';
+    if (editorPaneEl && editorToolbarEl) {
+      editorPaneEl.insertBefore(host, editorToolbarEl);
+    } else {
+      editorPaneEl?.prepend(host);
+    }
+    return host;
+  })();
+
+  // 标签页右键菜单（复用现有 .context-menu 浅/深色卡片样式，支持由 2B 在 app.html 预置或动态补齐）
+  const tabContextMenuEl = (() => {
+    const existing = document.getElementById('editor-tab-context-menu');
+    if (existing) return existing;
+    const menu = document.createElement('div');
+    menu.id = 'editor-tab-context-menu';
+    menu.className = 'context-menu editor-tab-context-menu';
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', '标签页右键菜单');
+    menu.hidden = true;
+
+    const actions: Array<{ action: string; label: string }> = [
+      { action: 'close-current', label: '关闭当前' },
+      { action: 'close-others', label: '关闭其他' },
+      { action: 'close-saved', label: '关闭已保存' },
+    ];
+    for (const item of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('role', 'menuitem');
+      btn.dataset.tabAction = item.action;
+      btn.textContent = item.label;
+      menu.appendChild(btn);
+    }
+    (editorPaneEl ?? document.body).appendChild(menu);
+    return menu;
+  })();
 
   // 上下文引用清单管理器
   const references = new ReferenceList(bridge, (msg) => showToast(msg, true));
@@ -238,15 +301,18 @@ async function bootstrap(): Promise<void> {
     });
   }
 
-  function confirmLeaveDirty(): Promise<'save' | 'discard' | 'cancel'> {
-    if (!currentFile?.dirty) return Promise.resolve('discard');
+  function confirmLeaveDirtyForTab(
+    tab: EditorTabState | null,
+    customDesc?: string,
+  ): Promise<'save' | 'discard' | 'cancel'> {
+    if (!tab?.dirty) return Promise.resolve('discard');
     const dialog = document.getElementById('modal-unsaved') as HTMLDialogElement;
     const descEl = document.getElementById('modal-unsaved-desc')!;
     const cancelBtn = document.getElementById('modal-unsaved-cancel')!;
     const discardBtn = document.getElementById('modal-unsaved-discard')!;
     const saveBtn = document.getElementById('modal-unsaved-save')!;
 
-    descEl.textContent = `文件「${currentFile.relPath}」还有尚未保存的修改，切换前如何处理？`;
+    descEl.textContent = customDesc ?? `文件「${tab.relPath}」还有尚未保存的修改，关闭前如何处理？`;
 
     return new Promise((resolve) => {
       let settled = false;
@@ -288,6 +354,12 @@ async function bootstrap(): Promise<void> {
     tab: DevAtlasTab,
     atlasOptions?: { mode?: CodeBrowseMode; target?: string; journeyId?: string; nodeId?: string },
   ): Promise<void> {
+    if (activeTab === 'editor' && tab !== 'editor') {
+      const current = getCurrentTab();
+      if (current) {
+        editorTabs.updateViewport(current.relPath, editor.getCursorPos(), editor.getScrollTop());
+      }
+    }
     activeTab = tab;
     document.querySelectorAll<HTMLButtonElement>('#workspace-mode-group .mode-tab').forEach((btn) => {
       const isSelected = btn.dataset.tab === tab;
@@ -305,7 +377,8 @@ async function bootstrap(): Promise<void> {
 
     syncSidebarCollapseUi();
     hideSelectionPill();
-    // 切换工作台标签时顺手收起画布或大纲的右键菜单，避免浮层残留
+    // 切换工作台标签时顺手收起画布、大纲及标签页右键菜单，避免浮层残留
+    tabContextMenuEl.hidden = true;
     atlas.hideContextMenu();
 
     if (tab === 'code' || tab === 'feature') {
@@ -321,8 +394,9 @@ async function bootstrap(): Promise<void> {
           nodeId: atlasOptions?.nodeId,
         }),
       ]);
-    } else if (currentFile) {
+    } else if (getCurrentTab()) {
       editor.focus();
+      void checkExternalModification();
     }
   }
 
@@ -375,7 +449,7 @@ async function bootstrap(): Promise<void> {
   }
 
   function updateSelectionPill(): void {
-    if (!currentFile || activeTab !== 'editor' || mdViewMode === 'preview') {
+    if (!getCurrentTab() || activeTab !== 'editor' || mdViewMode === 'preview') {
       hideSelectionPill();
       return;
     }
@@ -427,24 +501,26 @@ async function bootstrap(): Promise<void> {
   }
 
   function quoteCurrentSelection(): void {
-    if (!currentFile) return;
+    const active = getCurrentTab();
+    if (!active) return;
     const sel = editor.getSelectionInfo();
     if (!sel.hasSelection || !sel.text.trim()) return;
     const lineLabel = sel.startLine === sel.endLine ? `L${sel.startLine}` : `L${sel.startLine}-L${sel.endLine}`;
-    const label = `${currentFile.relPath}:${lineLabel}`;
-    const context = `文件 \`${currentFile.absPath}\`（${lineLabel}）：\n\`\`\`\n${sel.text}\n\`\`\``;
+    const label = `${active.relPath}:${lineLabel}`;
+    const context = `文件 \`${active.absPath}\`（${lineLabel}）：\n\`\`\`\n${sel.text}\n\`\`\``;
     attachReferenceItem({ label, text: sel.text, context });
     hideSelectionPill();
   }
 
   function attachCurrentFile(): void {
-    if (!currentFile) return;
+    const active = getCurrentTab();
+    if (!active) return;
     const content = editor.getValue();
     const preview = content.length > 4000 ? `${content.slice(0, 4000)}\n...(已截断)` : content;
     attachReferenceItem({
-      label: currentFile.relPath,
+      label: active.relPath,
       text: preview,
-      context: `完整文件 \`${currentFile.absPath}\`：\n\`\`\`\n${content}\n\`\`\``,
+      context: `完整文件 \`${active.absPath}\`：\n\`\`\`\n${content}\n\`\`\``,
     });
   }
 
@@ -452,10 +528,15 @@ async function bootstrap(): Promise<void> {
 
   const editor = new CodeEditor(cmHostEl, {
     onChange: (nextValue) => {
-      if (!currentFile) return;
-      currentFile.dirty = nextValue !== currentFile.savedContent;
-      dirtyDotEl.hidden = !currentFile.dirty;
-      if (isMarkdownFile(currentFile.relPath) && mdViewMode !== 'edit') {
+      const active = getCurrentTab();
+      if (!active) return;
+      const wasDirty = active.dirty;
+      editorTabs.updateDraft(active.relPath, nextValue);
+      dirtyDotEl.hidden = !active.dirty;
+      if (wasDirty !== active.dirty) {
+        syncActiveTabDirtyBadge();
+      }
+      if (isMarkdownFile(active.relPath) && mdViewMode !== 'edit') {
         scheduleMarkdownPreview();
       }
     },
@@ -463,6 +544,10 @@ async function bootstrap(): Promise<void> {
       void saveCurrentFile(false);
     },
     onSelectionChange: () => {
+      const active = getCurrentTab();
+      if (active) {
+        editorTabs.updateViewport(active.relPath, editor.getCursorPos(), editor.getScrollTop());
+      }
       const summary = editor.getCursorSummary();
       statusCursorEl.textContent = `行 ${summary.line}, 列 ${summary.col}`;
       statusLinesEl.textContent = `${summary.lines} 行`;
@@ -470,7 +555,13 @@ async function bootstrap(): Promise<void> {
     },
     onQuoteSelection: quoteCurrentSelection,
     onAttachFile: attachCurrentFile,
-    onScroll: () => updateSelectionPill(),
+    onScroll: () => {
+      const active = getCurrentTab();
+      if (active) {
+        editorTabs.updateViewport(active.relPath, editor.getCursorPos(), editor.getScrollTop());
+      }
+      updateSelectionPill();
+    },
   });
 
   function renderBreadcrumb(relPath: string): void {
@@ -498,7 +589,8 @@ async function bootstrap(): Promise<void> {
   }
 
   function renderMarkdownNow(): void {
-    if (!currentFile || !isMarkdownFile(currentFile.relPath) || mdViewMode === 'edit') return;
+    const active = getCurrentTab();
+    if (!active || !isMarkdownFile(active.relPath) || mdViewMode === 'edit') return;
     const source = editor.getValue();
     renderMarkdownPreview(mdPreviewEl, source, {
       onToggleTask: (taskIdx, checked) => {
@@ -514,9 +606,10 @@ async function bootstrap(): Promise<void> {
         });
       },
       onProjectLink: (href) => {
-        if (!currentFile) return;
+        const current = getCurrentTab();
+        if (!current) return;
         try {
-          const target = resolveDocumentLink(currentFile.relPath, href);
+          const target = resolveDocumentLink(current.relPath, href);
           void openFile(target.path).then((opened) => {
             if (opened && target.anchor) {
               const heading = mdPreviewEl.querySelector<HTMLElement>(
@@ -538,7 +631,8 @@ async function bootstrap(): Promise<void> {
   }
 
   function applyMdLayout(): void {
-    const isMd = Boolean(currentFile && isMarkdownFile(currentFile.relPath));
+    const active = getCurrentTab();
+    const isMd = Boolean(active && isMarkdownFile(active.relPath));
     mdModeGroupEl.hidden = !isMd;
     document.querySelectorAll<HTMLButtonElement>('#md-mode-group .seg-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.mdMode === mdViewMode);
@@ -574,8 +668,210 @@ async function bootstrap(): Promise<void> {
   });
 
   // ============================================================================
-  // 文件读写、导航历史与外部修改冲突处理
+  // 编辑器多标签页、文件读写、导航历史与外部修改冲突处理
   // ============================================================================
+
+  let tabContextTargetPath = '';
+
+  function hideTabContextMenu(): void {
+    tabContextMenuEl.hidden = true;
+    tabContextTargetPath = '';
+  }
+
+  /** 将当前激活标签的编辑器光标与滚动位置回写进 LRU 状态 */
+  function snapshotActiveTabViewport(): void {
+    const active = getCurrentTab();
+    if (!active) return;
+    editorTabs.updateViewport(active.relPath, editor.getCursorPos(), editor.getScrollTop());
+  }
+
+  /** 仅同步当前激活标签的脏状态圆点与样式，避免每次按键重建整条标签栏 */
+  function syncActiveTabDirtyBadge(): void {
+    const active = getCurrentTab();
+    if (!active) return;
+    for (const item of editorTabsEl.querySelectorAll<HTMLElement>('.editor-tab')) {
+      if (item.dataset.relPath !== active.relPath) continue;
+      item.classList.toggle('is-dirty', active.dirty);
+      const dot = item.querySelector<HTMLElement>('.editor-tab-dirty');
+      if (dot) dot.hidden = !active.dirty;
+      break;
+    }
+  }
+
+  /** 渲染多标签页横栏到 #editor-tabs（兼容 Wave 2B 静态样式及无 CSS 时的占位兜底） */
+  function renderEditorTabs(): void {
+    const tabs = editorTabs.getTabs();
+    const activePath = editorTabs.getActiveRelPath();
+    if (tabs.length === 0) {
+      editorTabsEl.hidden = true;
+      editorTabsEl.replaceChildren();
+      hideTabContextMenu();
+      return;
+    }
+    editorTabsEl.hidden = false;
+
+    // 统计重名文件数量，对同文件名（如组合项目各子目录同名文件）追加父目录区分提示
+    const nameCounts = new Map<string, number>();
+    for (const tab of tabs) {
+      const name = fileNameOfPath(tab.relPath);
+      nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+
+    const frag = document.createDocumentFragment();
+    let activeWrapper: HTMLElement | null = null;
+
+    for (const tab of tabs) {
+      const isActive = tab.relPath === activePath;
+      const fileName = fileNameOfPath(tab.relPath);
+      const hasDupName = (nameCounts.get(fileName) ?? 0) > 1;
+      const parentDir = hasDupName ? parentDirOfPath(tab.relPath) : '';
+
+      const item = document.createElement('div');
+      item.className = `editor-tab${isActive ? ' is-active' : ''}${tab.dirty ? ' is-dirty' : ''}`;
+      item.setAttribute('role', 'presentation');
+      item.dataset.relPath = tab.relPath;
+      item.title = tab.absPath && tab.absPath !== tab.relPath ? `${tab.relPath}\n${tab.absPath}` : tab.relPath;
+
+      const mainBtn = document.createElement('button');
+      mainBtn.type = 'button';
+      mainBtn.className = 'editor-tab-main';
+      mainBtn.setAttribute('role', 'tab');
+      mainBtn.setAttribute('aria-selected', String(isActive));
+      mainBtn.tabIndex = isActive ? 0 : -1;
+      mainBtn.title = tab.relPath;
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'editor-tab-name';
+      nameSpan.textContent = fileName;
+      mainBtn.appendChild(nameSpan);
+
+      if (parentDir) {
+        const dirSpan = document.createElement('span');
+        dirSpan.className = 'editor-tab-dir';
+        dirSpan.textContent = parentDir;
+        mainBtn.appendChild(dirSpan);
+      }
+
+      const dirtySpan = document.createElement('span');
+      dirtySpan.className = 'editor-tab-dirty';
+      dirtySpan.setAttribute('aria-hidden', 'true');
+      dirtySpan.hidden = !tab.dirty;
+      mainBtn.appendChild(dirtySpan);
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'editor-tab-close';
+      closeBtn.setAttribute('aria-label', `关闭 ${fileName}`);
+      closeBtn.title = '关闭标签页 (中键)';
+      closeBtn.textContent = '×';
+
+      if (!hasStaticTabsHost) {
+        item.style.display = 'inline-flex';
+        item.style.alignItems = 'center';
+        item.style.flexShrink = '0';
+        item.style.maxWidth = '210px';
+        item.style.borderRadius = '6px 6px 0 0';
+        item.style.border = '1px solid var(--border-subtle)';
+        item.style.borderBottom = isActive ? '2px solid var(--fg-accent)' : '1px solid transparent';
+        item.style.background = isActive ? 'var(--bg-editor)' : 'var(--bg-subtle)';
+        mainBtn.style.display = 'inline-flex';
+        mainBtn.style.alignItems = 'center';
+        mainBtn.style.gap = '6px';
+        mainBtn.style.border = 'none';
+        mainBtn.style.background = 'transparent';
+        mainBtn.style.color = isActive ? 'var(--fg-primary)' : 'var(--fg-secondary)';
+        mainBtn.style.fontSize = '12px';
+        mainBtn.style.fontWeight = isActive ? '600' : '400';
+        mainBtn.style.padding = '4px 4px 4px 10px';
+        mainBtn.style.cursor = 'pointer';
+        mainBtn.style.minWidth = '0';
+        nameSpan.style.overflow = 'hidden';
+        nameSpan.style.textOverflow = 'ellipsis';
+        nameSpan.style.whiteSpace = 'nowrap';
+        dirtySpan.style.width = '7px';
+        dirtySpan.style.height = '7px';
+        dirtySpan.style.borderRadius = '50%';
+        dirtySpan.style.background = 'var(--fg-warning)';
+        dirtySpan.style.flexShrink = '0';
+        closeBtn.style.border = 'none';
+        closeBtn.style.background = 'transparent';
+        closeBtn.style.color = 'var(--fg-muted)';
+        closeBtn.style.cursor = 'pointer';
+        closeBtn.style.padding = '2px 7px 2px 3px';
+        closeBtn.style.fontSize = '13px';
+        closeBtn.style.lineHeight = '1';
+      }
+
+      item.append(mainBtn, closeBtn);
+      frag.appendChild(item);
+      if (isActive) activeWrapper = item;
+    }
+
+    editorTabsEl.replaceChildren(frag);
+    activeWrapper?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  /** 所有标签页均关闭时恢复空工作台状态 */
+  function showEmptyEditorState(): void {
+    emptyStateEl.hidden = false;
+    editorStageEl.hidden = true;
+    btnInspectRouteEl.hidden = true;
+    btnAttachFileEl.hidden = true;
+    btnSaveFileEl.hidden = true;
+    mdModeGroupEl.hidden = true;
+    externalBannerEl.hidden = true;
+    dirtyDotEl.hidden = true;
+    hideSelectionPill();
+    editor.clearDocument();
+    statusLangEl.textContent = '纯文本';
+    statusCursorEl.textContent = '行 1, 列 1';
+    statusLinesEl.textContent = '0 行';
+    renderBreadcrumb('');
+    sidebar.setActiveRelPath('');
+    renderEditorTabs();
+  }
+
+  /** 将指定标签页内容、光标、滚动位置与 Markdown 预览同步挂载到编辑器区 */
+  async function activateTabInEditor(
+    tab: EditorTabState,
+    opts?: { jumpLine?: number; restorePos?: { cursor: number; top: number } },
+  ): Promise<void> {
+    emptyStateEl.hidden = true;
+    editorStageEl.hidden = false;
+    btnInspectRouteEl.hidden = false;
+    btnAttachFileEl.hidden = false;
+    btnSaveFileEl.hidden = false;
+    dirtyDotEl.hidden = !tab.dirty;
+
+    if (tab.externalConflictHash && !tab.externalBannerDismissed && tab.dirty) {
+      externalBannerTextEl.textContent = `「${tab.relPath}」在磁盘上已被外部修改，且当前编辑器有未保存改动。`;
+      externalBannerEl.hidden = false;
+    } else {
+      externalBannerEl.hidden = true;
+    }
+
+    const langLabel = editor.setDocument(tab.draftContent, tab.relPath);
+    statusLangEl.textContent = langLabel;
+
+    renderBreadcrumb(tab.relPath);
+    applyMdLayout();
+
+    if (opts?.jumpLine) {
+      editor.jumpToLine(opts.jumpLine);
+    } else if (opts?.restorePos) {
+      editor.restoreViewport(opts.restorePos.cursor, opts.restorePos.top);
+    } else {
+      editor.restoreViewport(tab.cursorPos, tab.scrollTop);
+    }
+
+    editorTabs.updateViewport(tab.relPath, editor.getCursorPos(), editor.getScrollTop());
+    const summary = editor.getCursorSummary();
+    statusCursorEl.textContent = `行 ${summary.line}, 列 ${summary.col}`;
+    statusLinesEl.textContent = `${summary.lines} 行`;
+
+    renderEditorTabs();
+    await sidebar.highlightFile(tab.relPath);
+  }
 
   function updateNavButtons(): void {
     btnNavBackEl.disabled = historyIndex <= 0;
@@ -601,16 +897,41 @@ async function bootstrap(): Promise<void> {
 
   async function openFile(
     relPath: string,
-    opts?: { skipHistory?: boolean; restorePos?: { cursor: number; top: number }; jumpLine?: number },
+    opts?: {
+      skipHistory?: boolean;
+      restorePos?: { cursor: number; top: number };
+      jumpLine?: number;
+      forceReload?: boolean;
+    },
   ): Promise<boolean> {
     if (!rootPath || !relPath) return false;
-    if (currentFile && currentFile.relPath !== relPath && currentFile.dirty) {
-      const action = await confirmLeaveDirty();
-      if (action === 'cancel') return false;
-      if (action === 'save') {
-        const saved = await saveCurrentFile(false);
-        if (!saved) return false;
+    hideTabContextMenu();
+
+    // 已打开的标签页之间秒切草稿与光标滚动位置，不再因存在未保存修改而弹窗拦截
+    const existingTab = !opts?.forceReload ? editorTabs.getTab(relPath) : undefined;
+    if (existingTab) {
+      const current = getCurrentTab();
+      if (!opts?.skipHistory) {
+        pushHistory(existingTab.relPath);
       }
+      if (current?.relPath !== existingTab.relPath) {
+        snapshotActiveTabViewport();
+        editorTabs.activate(existingTab.relPath);
+        await activateTabInEditor(existingTab, {
+          jumpLine: opts?.jumpLine,
+          restorePos: opts?.restorePos,
+        });
+        setStatusMessage(`已切换至 ${existingTab.relPath}`);
+        void checkExternalModification();
+      } else {
+        if (opts?.jumpLine) {
+          editor.jumpToLine(opts.jumpLine);
+        } else if (opts?.restorePos) {
+          editor.restoreViewport(opts.restorePos.cursor, opts.restorePos.top);
+        }
+        editor.focus();
+      }
+      return true;
     }
 
     try {
@@ -627,45 +948,30 @@ async function bootstrap(): Promise<void> {
         return false;
       }
 
+      snapshotActiveTabViewport();
       if (!opts?.skipHistory) {
         pushHistory(res.relPath);
       }
 
-      currentFile = {
+      const { tab, evicted } = editorTabs.openOrUpdate({
         relPath: res.relPath,
         absPath: res.absPath,
-        savedContent: res.content,
+        content: res.content,
         hash: res.hash,
         mtimeMs: res.mtimeMs,
         size: res.size,
-        dirty: false,
-      };
-      externalConflictHash = '';
-      externalBannerEl.hidden = true;
+      });
 
-      emptyStateEl.hidden = true;
-      editorStageEl.hidden = false;
-      btnInspectRouteEl.hidden = false;
-      btnAttachFileEl.hidden = false;
-      btnSaveFileEl.hidden = false;
-      dirtyDotEl.hidden = true;
+      await activateTabInEditor(tab, {
+        jumpLine: opts?.jumpLine,
+        restorePos: opts?.restorePos,
+      });
 
-      const langLabel = editor.setDocument(res.content, res.relPath);
-      statusLangEl.textContent = langLabel;
-      const summary = editor.getCursorSummary();
-      statusCursorEl.textContent = `行 ${summary.line}, 列 ${summary.col}`;
-      statusLinesEl.textContent = `${summary.lines} 行`;
-
-      renderBreadcrumb(res.relPath);
-      applyMdLayout();
-      await sidebar.highlightFile(res.relPath);
-
-      if (opts?.jumpLine) {
-        editor.jumpToLine(opts.jumpLine);
-      } else if (opts?.restorePos) {
-        editor.restoreReadingPosition(opts.restorePos);
+      if (evicted.length > 0) {
+        setStatusMessage(`已加载 ${res.relPath}（已自动回收 ${evicted.length} 个较久未用标签）`);
+      } else {
+        setStatusMessage(`已加载 ${res.relPath}`);
       }
-      setStatusMessage(`已加载 ${res.relPath}`);
       return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
@@ -673,33 +979,43 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  async function saveCurrentFile(force: boolean): Promise<boolean> {
-    if (!currentFile || !rootPath) return false;
-    const content = editor.getValue();
+  /** 保存指定标签页内容到磁盘（支持当前激活标签与非激活脏标签） */
+  async function saveTab(tab: EditorTabState | null, force: boolean): Promise<boolean> {
+    if (!tab || !rootPath) return false;
+    const isActive = getCurrentTab()?.relPath === tab.relPath;
+    const content = isActive ? editor.getValue() : tab.draftContent;
     try {
       const res = await bridge.callTool<FileWriteResult>('app_write_file', {
         rootPath,
-        relPath: currentFile.relPath,
+        relPath: tab.relPath,
         content,
-        expectedHash: force ? undefined : currentFile.hash,
+        expectedHash: force ? undefined : tab.hash,
         force,
       });
 
       if (res.conflict) {
-        showConflictModal(res.diskContent);
+        if (!isActive) {
+          snapshotActiveTabViewport();
+          editorTabs.activate(tab.relPath);
+          await activateTabInEditor(tab);
+        }
+        showConflictModal(res.diskContent, tab);
         return false;
       }
 
       if (res.saved && res.hash) {
-        currentFile.savedContent = content;
-        currentFile.hash = res.hash;
-        currentFile.mtimeMs = res.mtimeMs ?? Date.now();
-        currentFile.size = res.size ?? content.length;
-        currentFile.dirty = false;
-        externalConflictHash = '';
-        externalBannerEl.hidden = true;
-        dirtyDotEl.hidden = true;
-        setStatusMessage(`已保存 ${currentFile.relPath}`);
+        editorTabs.markSaved(tab.relPath, {
+          content,
+          hash: res.hash,
+          mtimeMs: res.mtimeMs ?? Date.now(),
+          size: res.size ?? content.length,
+        });
+        if (getCurrentTab()?.relPath === tab.relPath) {
+          externalBannerEl.hidden = true;
+          dirtyDotEl.hidden = true;
+        }
+        renderEditorTabs();
+        setStatusMessage(`已保存 ${tab.relPath}`);
         return true;
       }
       return false;
@@ -709,14 +1025,203 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  function showConflictModal(diskContent?: string): void {
-    if (!currentFile) return;
+  async function saveCurrentFile(force: boolean): Promise<boolean> {
+    return saveTab(getCurrentTab(), force);
+  }
+
+  /** 关闭单个标签页（仅当该标签存在未保存改动时才弹窗确认） */
+  async function closeTab(relPath: string): Promise<boolean> {
+    const tab = editorTabs.getTab(relPath);
+    if (!tab) return false;
+    if (tab.dirty) {
+      const action = await confirmLeaveDirtyForTab(tab);
+      if (action === 'cancel') return false;
+      if (action === 'save') {
+        const saved = await saveTab(tab, false);
+        if (!saved) return false;
+      }
+    }
+
+    snapshotActiveTabViewport();
+    const prevActivePath = getCurrentTab()?.relPath;
+    const { closed, nextActive } = editorTabs.close(relPath);
+    if (!closed) return false;
+
+    if (prevActivePath === relPath) {
+      if (nextActive) {
+        await activateTabInEditor(nextActive);
+        void checkExternalModification();
+      } else {
+        showEmptyEditorState();
+      }
+    } else {
+      renderEditorTabs();
+    }
+    return true;
+  }
+
+  /** 关闭除指定路径外的其他标签页（先关干净页，脏页逐个弹窗确认避免误丢改动） */
+  async function closeOtherTabs(keepRelPath: string): Promise<void> {
+    if (!editorTabs.hasTab(keepRelPath)) return;
+    snapshotActiveTabViewport();
+    const { skippedDirty } = editorTabs.closeOthers(keepRelPath, { keepDirty: true });
+
+    for (const dirtyTab of skippedDirty) {
+      const action = await confirmLeaveDirtyForTab(dirtyTab);
+      if (action === 'cancel') {
+        break;
+      }
+      if (action === 'save') {
+        const saved = await saveTab(dirtyTab, false);
+        if (!saved) break;
+      }
+      editorTabs.close(dirtyTab.relPath);
+    }
+
+    const target = editorTabs.activate(keepRelPath) ?? getCurrentTab();
+    if (target) {
+      await activateTabInEditor(target);
+      void checkExternalModification();
+    } else {
+      showEmptyEditorState();
+    }
+  }
+
+  /** 关闭所有未修改（dirty === false）的标签页 */
+  async function closeSavedTabs(): Promise<void> {
+    snapshotActiveTabViewport();
+    const prevActivePath = getCurrentTab()?.relPath;
+    const { closed, nextActive } = editorTabs.closeSaved();
+    if (closed.length === 0) {
+      showToast('没有可关闭的已保存标签页');
+      return;
+    }
+    if (prevActivePath && !editorTabs.hasTab(prevActivePath)) {
+      if (nextActive) {
+        await activateTabInEditor(nextActive);
+        void checkExternalModification();
+      } else {
+        showEmptyEditorState();
+      }
+    } else {
+      renderEditorTabs();
+    }
+    setStatusMessage(`已关闭 ${closed.length} 个已保存标签页`);
+  }
+
+  // 标签栏点击、中键关闭、方向键切换与右键菜单绑定
+  editorTabsEl.addEventListener('click', (e) => {
+    const closeBtn = (e.target as HTMLElement).closest<HTMLElement>('.editor-tab-close');
+    const tabItem = (e.target as HTMLElement).closest<HTMLElement>('.editor-tab[data-rel-path]');
+    if (!tabItem) return;
+    const relPath = tabItem.dataset.relPath || '';
+    if (!relPath) return;
+    if (closeBtn) {
+      e.stopPropagation();
+      void closeTab(relPath);
+      return;
+    }
+    void openFile(relPath);
+  });
+
+  editorTabsEl.addEventListener('mousedown', (e) => {
+    if (e.button === 1 && (e.target as HTMLElement).closest('.editor-tab[data-rel-path]')) {
+      e.preventDefault();
+    }
+  });
+
+  editorTabsEl.addEventListener('auxclick', (e) => {
+    if (e.button !== 1) return;
+    const tabItem = (e.target as HTMLElement).closest<HTMLElement>('.editor-tab[data-rel-path]');
+    const relPath = tabItem?.dataset.relPath;
+    if (!relPath) return;
+    e.preventDefault();
+    void closeTab(relPath);
+  });
+
+  editorTabsEl.addEventListener('keydown', (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const mainBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('.editor-tab-main');
+    if (!mainBtn) return;
+    const allBtns = Array.from(editorTabsEl.querySelectorAll<HTMLButtonElement>('.editor-tab-main'));
+    const idx = allBtns.indexOf(mainBtn);
+    if (idx < 0 || allBtns.length === 0) return;
+    e.preventDefault();
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % allBtns.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + allBtns.length) % allBtns.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = allBtns.length - 1;
+    const nextBtn = allBtns[nextIdx];
+    const nextPath = nextBtn.closest<HTMLElement>('.editor-tab[data-rel-path]')?.dataset.relPath;
+    if (nextPath) {
+      void openFile(nextPath).then(() => {
+        const focusedBtn = editorTabsEl.querySelector<HTMLButtonElement>(
+          `.editor-tab[data-rel-path="${CSS.escape(nextPath)}"] .editor-tab-main`,
+        );
+        focusedBtn?.focus();
+      });
+    }
+  });
+
+  editorTabsEl.addEventListener('contextmenu', (e) => {
+    const tabItem = (e.target as HTMLElement).closest<HTMLElement>('.editor-tab[data-rel-path]');
+    if (!tabItem) return;
+    const relPath = tabItem.dataset.relPath || '';
+    if (!relPath) return;
+    e.preventDefault();
+    tabContextTargetPath = relPath;
+
+    const tabs = editorTabs.getTabs();
+    const closeOthersBtn = tabContextMenuEl.querySelector<HTMLButtonElement>('[data-tab-action="close-others"]');
+    const closeSavedBtn = tabContextMenuEl.querySelector<HTMLButtonElement>('[data-tab-action="close-saved"]');
+    if (closeOthersBtn) closeOthersBtn.disabled = tabs.length <= 1;
+    if (closeSavedBtn) closeSavedBtn.disabled = !tabs.some((t) => !t.dirty);
+
+    tabContextMenuEl.hidden = false;
+    const menuW = tabContextMenuEl.offsetWidth || 168;
+    const menuH = tabContextMenuEl.offsetHeight || 116;
+    tabContextMenuEl.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX))}px`;
+    tabContextMenuEl.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY))}px`;
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!tabContextMenuEl.hidden && !(e.target as HTMLElement).closest('#editor-tab-context-menu')) {
+      hideTabContextMenu();
+    }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !tabContextMenuEl.hidden) {
+      hideTabContextMenu();
+    }
+  });
+
+  tabContextMenuEl.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-tab-action]');
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.tabAction;
+    const targetPath = tabContextTargetPath;
+    hideTabContextMenu();
+    if (action === 'close-current' && targetPath) {
+      void closeTab(targetPath);
+    } else if (action === 'close-others' && targetPath) {
+      void closeOtherTabs(targetPath);
+    } else if (action === 'close-saved') {
+      void closeSavedTabs();
+    }
+  });
+
+  function showConflictModal(diskContent?: string, targetTab?: EditorTabState | null): void {
+    const active = targetTab ?? getCurrentTab();
+    if (!active) return;
     const dialog = document.getElementById('modal-conflict') as HTMLDialogElement;
     const descEl = document.getElementById('modal-conflict-desc')!;
     const diffHost = document.getElementById('modal-conflict-diff')!;
+    const currentDraft = getCurrentTab()?.relPath === active.relPath ? editor.getValue() : active.draftContent;
 
-    descEl.textContent = `「${currentFile.relPath}」在打开后被外部修改，请对比你的修改与磁盘最新版本。`;
-    renderConflict(diffHost, currentFile.savedContent, editor.getValue(), diskContent);
+    descEl.textContent = `「${active.relPath}」在打开后被外部修改，请对比你的修改与磁盘最新版本。`;
+    renderConflict(diffHost, active.savedContent, currentDraft, diskContent);
 
     const closeBtn = document.getElementById('modal-conflict-close')!;
     const keepBtn = document.getElementById('modal-conflict-keep')!;
@@ -727,40 +1232,46 @@ async function bootstrap(): Promise<void> {
     keepBtn.onclick = () => dialog.close();
     overwriteBtn.onclick = () => {
       dialog.close();
-      void saveCurrentFile(true);
+      void saveTab(active, true);
     };
     reloadBtn.onclick = () => {
       dialog.close();
-      if (currentFile) {
-        currentFile.dirty = false;
-        void openFile(currentFile.relPath, { skipHistory: true });
-      }
+      void openFile(active.relPath, { skipHistory: true, forceReload: true });
     };
     dialog.showModal();
   }
 
+  /** 仅对当前激活标签页执行轻量 app_stat_file 外部冲突检查（切回标签或窗口获焦时触发） */
   async function checkExternalModification(): Promise<void> {
-    if (!currentFile || !rootPath || activeTab !== 'editor') return;
+    const active = getCurrentTab();
+    if (!active || !rootPath || activeTab !== 'editor') return;
+    const checkedPath = active.relPath;
     try {
       const stat = await bridge.callTool<FileStatResult>('app_stat_file', {
         rootPath,
-        relPath: currentFile.relPath,
+        relPath: checkedPath,
       });
+      // 若异步请求返回时用户已切走标签，放弃本次过期结果
+      const latestActive = getCurrentTab();
+      if (!latestActive || latestActive.relPath !== checkedPath) return;
+
       if (!stat.exists) {
-        externalBannerTextEl.textContent = `文件「${currentFile.relPath}」在磁盘上已被外部删除或移动。`;
+        externalBannerTextEl.textContent = `文件「${latestActive.relPath}」在磁盘上已被外部删除或移动。`;
         externalBannerEl.hidden = false;
         return;
       }
-      if (stat.hash && stat.hash !== currentFile.hash && stat.hash !== externalConflictHash) {
-        externalConflictHash = stat.hash;
-        if (!currentFile.dirty) {
-          await openFile(currentFile.relPath, {
+      if (stat.hash && stat.hash !== latestActive.hash) {
+        if (!latestActive.dirty) {
+          await openFile(latestActive.relPath, {
             skipHistory: true,
-            restorePos: editor.getReadingPosition(),
+            forceReload: true,
+            restorePos: { cursor: editor.getCursorPos(), top: editor.getScrollTop() },
           });
           setStatusMessage('检测到外部改动，已自动热重载');
-        } else {
-          externalBannerTextEl.textContent = `「${currentFile.relPath}」在磁盘上已被外部修改，且当前编辑器有未保存改动。`;
+        } else if (stat.hash !== latestActive.externalConflictHash || !latestActive.externalBannerDismissed) {
+          latestActive.externalConflictHash = stat.hash;
+          latestActive.externalBannerDismissed = false;
+          externalBannerTextEl.textContent = `「${latestActive.relPath}」在磁盘上已被外部修改，且当前编辑器有未保存改动。`;
           externalBannerEl.hidden = false;
         }
       }
@@ -770,23 +1281,26 @@ async function bootstrap(): Promise<void> {
   }
 
   document.getElementById('btn-external-reload')?.addEventListener('click', () => {
-    if (!currentFile) return;
-    currentFile.dirty = false;
-    void openFile(currentFile.relPath, { skipHistory: true });
+    const active = getCurrentTab();
+    if (!active) return;
+    void openFile(active.relPath, { skipHistory: true, forceReload: true });
   });
   document.getElementById('btn-external-diff')?.addEventListener('click', async () => {
-    if (!currentFile) return;
+    const active = getCurrentTab();
+    if (!active) return;
     try {
       const disk = await bridge.callTool<FileReadResult>('app_read_file', {
         rootPath,
-        relPath: currentFile.relPath,
+        relPath: active.relPath,
       });
-      showConflictModal(disk.isBinary || disk.tooLarge ? undefined : disk.content);
+      showConflictModal(disk.isBinary || disk.tooLarge ? undefined : disk.content, active);
     } catch {
-      showConflictModal(undefined);
+      showConflictModal(undefined, active);
     }
   });
   document.getElementById('btn-external-dismiss')?.addEventListener('click', () => {
+    const active = getCurrentTab();
+    if (active) active.externalBannerDismissed = true;
     externalBannerEl.hidden = true;
   });
 
@@ -841,7 +1355,7 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  async function renameEntry(relPath: string): Promise<void> {
+  async function renameEntry(relPath: string, isDir = false): Promise<void> {
     const newRelPath = await openPromptModal({
       title: '重命名 / 移动',
       desc: `当前路径：${relPath}`,
@@ -855,9 +1369,21 @@ async function bootstrap(): Promise<void> {
         targetRelPath: relPath,
         newRelPath,
       });
-      if (currentFile?.relPath === relPath) {
-        currentFile.relPath = newRelPath;
-        renderBreadcrumb(newRelPath);
+      if (editorTabs.renamePath(relPath, newRelPath, isDir)) {
+        for (const entry of history) {
+          if (entry.relPath === relPath) {
+            entry.relPath = newRelPath;
+          } else if (isDir && entry.relPath.startsWith(`${relPath}/`)) {
+            entry.relPath = `${newRelPath}${entry.relPath.slice(relPath.length)}`;
+          }
+        }
+        const active = getCurrentTab();
+        if (active) {
+          snapshotActiveTabViewport();
+          await activateTabInEditor(active);
+        } else {
+          renderEditorTabs();
+        }
       }
       await sidebar.refresh();
     } catch (err) {
@@ -874,14 +1400,19 @@ async function bootstrap(): Promise<void> {
         action: 'delete',
         targetRelPath: relPath,
       });
-      if (currentFile && (currentFile.relPath === relPath || currentFile.relPath.startsWith(`${relPath}/`))) {
-        currentFile = null;
-        emptyStateEl.hidden = false;
-        editorStageEl.hidden = true;
-        btnInspectRouteEl.hidden = true;
-        btnAttachFileEl.hidden = true;
-        btnSaveFileEl.hidden = true;
-        renderBreadcrumb('');
+      const prevActive = getCurrentTab()?.relPath;
+      const { closed, nextActive } = editorTabs.closeByPrefix(relPath, isDir);
+      if (closed.length > 0) {
+        if (prevActive && !editorTabs.hasTab(prevActive)) {
+          if (nextActive) {
+            await activateTabInEditor(nextActive);
+            void checkExternalModification();
+          } else {
+            showEmptyEditorState();
+          }
+        } else {
+          renderEditorTabs();
+        }
       }
       await sidebar.refresh();
     } catch (err) {
@@ -915,8 +1446,8 @@ async function bootstrap(): Promise<void> {
     onCreateItem: (kind, parentRelPath) => {
       void createEntry(kind, parentRelPath);
     },
-    onRenameItem: (relPath) => {
-      void renameEntry(relPath);
+    onRenameItem: (relPath, isDir) => {
+      void renameEntry(relPath, isDir);
     },
     onDeleteItem: (relPath, isDir) => {
       void deleteEntry(relPath, isDir);
@@ -994,7 +1525,7 @@ async function bootstrap(): Promise<void> {
       const parent = isDir ? relPath : relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '';
       await createEntry('dir', parent);
     } else if (action === 'rename') {
-      await renameEntry(relPath);
+      await renameEntry(relPath, isDir);
     } else if (action === 'copy-path') {
       // 优先走服务端 app_copy_path，在受限 webview 剪贴板不可用时也能稳定复制
       const copied = await bridge
@@ -1057,8 +1588,9 @@ async function bootstrap(): Promise<void> {
   btnSaveFileEl.addEventListener('click', () => void saveCurrentFile(false));
   btnAttachFileEl.addEventListener('click', attachCurrentFile);
   btnInspectRouteEl.addEventListener('click', () => {
-    if (!currentFile) return;
-    void atlas.inspectFileInCodeTab(currentFile.relPath);
+    const active = getCurrentTab();
+    if (!active) return;
+    void atlas.inspectFileInCodeTab(active.relPath);
   });
 
   // ============================================================================
@@ -1431,18 +1963,12 @@ async function bootstrap(): Promise<void> {
       workspaceGroupBadgeEl.textContent = '';
     }
 
-    // 切项目时重置当前文件、编辑历史，并同步通知图谱控制器与目录树
-    currentFile = null;
+    // 切项目时清空全部已打开标签页与导航历史，并同步通知图谱控制器与目录树
+    editorTabs.clear();
     history.length = 0;
     historyIndex = -1;
     updateNavButtons();
-    emptyStateEl.hidden = false;
-    editorStageEl.hidden = true;
-    btnInspectRouteEl.hidden = true;
-    btnAttachFileEl.hidden = true;
-    btnSaveFileEl.hidden = true;
-    externalBannerEl.hidden = true;
-    renderBreadcrumb('');
+    showEmptyEditorState();
 
     atlas.setWorkspaceMeta({ workspaceGroups, recentRoots, activeWorkspaces });
     atlas.setActiveRoot(rootPath, activeGroup);
@@ -1473,11 +1999,15 @@ async function bootstrap(): Promise<void> {
 
   async function switchRoot(nextRoot: string, forceReload = false): Promise<void> {
     if (!nextRoot || (nextRoot === rootPath && !forceReload)) return;
-    if (currentFile?.dirty) {
-      const choice = await confirmLeaveDirty();
+    // 切换工作区根目录前检查全部未保存标签页（切换已打开文件不再弹窗打断）
+    for (const dirtyTab of editorTabs.getDirtyTabs()) {
+      const choice = await confirmLeaveDirtyForTab(
+        dirtyTab,
+        `文件「${dirtyTab.relPath}」还有尚未保存的修改，切换工作区前如何处理？`,
+      );
       if (choice === 'cancel') return;
       if (choice === 'save') {
-        const saved = await saveCurrentFile(false);
+        const saved = await saveTab(dirtyTab, false);
         if (!saved) return;
       }
     }

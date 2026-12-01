@@ -1,6 +1,8 @@
 import DOMPurify from 'dompurify';
 import GithubSlugger from 'github-slugger';
 import { marked } from 'marked';
+import { highlightCodeElement } from './highlight.js';
+import { renderMermaidLite } from './mermaid-lite.js';
 
 /** 允许的 GFM Markdown 安全标签与属性白名单（原生 Sanitizer API 与 DOMPurify 共用） */
 const ALLOWED_ELEMENTS = [
@@ -100,6 +102,82 @@ export function renderMarkdownPreview(
   }) as string;
 
   safeSetHTML(container, rawHtml);
+
+  // 安全清洗完成后，遍历全部 pre > code 执行纯 DOM 代码上色与轻量 Mermaid 图表渲染（100% 零 XSS）
+  for (const codeEl of Array.from(container.querySelectorAll<HTMLElement>('pre > code'))) {
+    const preEl = codeEl.parentElement;
+    if (!preEl) continue;
+    const rawCode = codeEl.textContent ?? '';
+    const langClass = Array.from(codeEl.classList).find((c) => /^language-/i.test(c));
+    const langName = langClass ? langClass.slice('language-'.length) : '';
+
+    if (/^mermaid$/i.test(langName)) {
+      const mermaidRes = renderMermaidLite(rawCode);
+      if (mermaidRes.supported) {
+        const card = document.createElement('div');
+        card.className = 'md-mermaid-card';
+
+        const header = document.createElement('div');
+        header.className = 'md-mermaid-header';
+
+        const badge = document.createElement('span');
+        badge.className = 'md-mermaid-badge';
+        badge.textContent = `Mermaid · ${mermaidRes.diagramType}`;
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'md-mermaid-toggle btn-xs';
+        toggleBtn.setAttribute('aria-pressed', 'false');
+        toggleBtn.textContent = '查看源码';
+
+        header.append(badge, toggleBtn);
+
+        const viewport = document.createElement('div');
+        viewport.className = 'md-mermaid-viewport';
+        viewport.appendChild(mermaidRes.svg);
+
+        preEl.classList.add('md-code-block', 'md-mermaid-source');
+        preEl.hidden = true;
+        highlightCodeElement(codeEl, rawCode);
+
+        let showSource = false;
+        toggleBtn.addEventListener('click', () => {
+          showSource = !showSource;
+          viewport.hidden = showSource;
+          preEl.hidden = !showSource;
+          toggleBtn.setAttribute('aria-pressed', String(showSource));
+          toggleBtn.textContent = showSource ? '查看图表' : '查看源码';
+        });
+
+        preEl.replaceWith(card);
+        card.append(header, viewport, preEl);
+      } else {
+        // 不支持或解析失败的 Mermaid 语法回退为带标识的高亮源码块
+        const fallback = document.createElement('div');
+        fallback.className = 'md-mermaid-fallback';
+
+        const header = document.createElement('div');
+        header.className = 'md-mermaid-header';
+
+        const badge = document.createElement('span');
+        badge.className = 'md-mermaid-badge';
+        badge.textContent = `Mermaid · ${mermaidRes.diagramType || 'diagram'}（源码回退）`;
+        header.appendChild(badge);
+
+        preEl.classList.add('md-code-block');
+        if (langName) preEl.dataset.lang = langName;
+        highlightCodeElement(codeEl, rawCode);
+
+        preEl.replaceWith(fallback);
+        fallback.append(header, preEl);
+      }
+      continue;
+    }
+
+    preEl.classList.add('md-code-block');
+    if (langName) preEl.dataset.lang = langName;
+    highlightCodeElement(codeEl, rawCode);
+  }
 
   // 为所有任务列表复选框开启交互并按顺序索引回写源码（不依赖 data-* 属性）
   const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
