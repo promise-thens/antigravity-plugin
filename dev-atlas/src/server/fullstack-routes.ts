@@ -161,6 +161,30 @@ async function hasAnySubdir(baseDir: string, relDirs: string[]): Promise<boolean
   return checks.some(Boolean);
 }
 
+/** 探测 Next.js 项目是否包含 API 路由目录（兼容 `app/api`、`src/app/api`、`pages/api` 及 `(group)/api`） */
+async function hasNextApiDir(dirPath: string): Promise<boolean> {
+  if (await hasAnySubdir(dirPath, ['app/api', 'src/app/api', 'pages/api'])) {
+    return true;
+  }
+  const appRoots = [path.join(dirPath, 'app'), path.join(dirPath, 'src', 'app')];
+  for (const appRoot of appRoots) {
+    const queue: Array<{ dir: string; depth: number }> = [{ dir: appRoot, depth: 0 }];
+    while (queue.length > 0) {
+      const { dir, depth } = queue.shift()!;
+      const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (entry.name.toLowerCase() === 'api') return true;
+        // 仅向 `(route-group)` 目录内部浅查最多 2 层，兼容 `src/app/(dashboard)/api/...`
+        if (depth < 2 && /^\([^)]+\)$/.test(entry.name)) {
+          queue.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /** 安全读取用于识别技术栈的小型配置文件（超过大小上限或不存在返回空串） */
 async function readSmallText(filePath: string, maxBytes = MAX_CONFIG_FILE_BYTES): Promise<string> {
   const st = await fs.stat(filePath).catch(() => null);
@@ -245,8 +269,8 @@ async function inspectNodePackage(dirPath: string): Promise<{
       frameworks.push('NestJS');
     }
 
-    // Next.js / Nuxt 项目若包含 App Router API 或 Server Routes 目录，识别为 fullstack 全栈后端
-    if ('next' in deps && (await hasAnySubdir(dirPath, ['app/api', 'src/app/api', 'pages/api']))) {
+    // Next.js / Nuxt 项目若包含 App Router API（含 Route Group）或 Server Routes 目录，识别为 fullstack 全栈后端
+    if ('next' in deps && (await hasNextApiDir(dirPath))) {
       isBackend = true;
     }
     if (

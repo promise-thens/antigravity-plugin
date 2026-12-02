@@ -715,13 +715,13 @@ interface PyMountEdge {
   prefix: string;
 }
 
-/** 从函数实参字符串中提取指定关键字参数或首个位置参数的字符串值 */
+/** 从函数实参字符串中提取指定关键字参数或首个位置参数的字符串值；未匹配到字符串字面量时返回 undefined（保留显式 "" 空串） */
 function parsePyKeywordOrFirstString(
   rawArgs: string | undefined,
   keywordNames: string[],
   allowPositional = true,
-): string {
-  if (!rawArgs) return '';
+): string | undefined {
+  if (!rawArgs) return undefined;
   const args = splitTopLevelArgs(rawArgs);
   for (const arg of args) {
     for (const kw of keywordNames) {
@@ -736,7 +736,7 @@ function parsePyKeywordOrFirstString(
     const lits = extractStringLiterals(args[0]);
     if (lits[0] !== undefined) return lits[0];
   }
-  return '';
+  return undefined;
 }
 
 /** 从 `@bp.route(..., methods=[...])` 或 `@router.api_route(...)` 解析 HTTP 方法列表 */
@@ -860,9 +860,9 @@ async function extractPythonEntries(
         ctor === 'Blueprint' || ctor === 'Flask' ? 'flask' : 'fastapi';
       const prefix =
         ctor === 'APIRouter'
-          ? parsePyKeywordOrFirstString(parsed?.args, ['prefix'], true)
+          ? (parsePyKeywordOrFirstString(parsed?.args, ['prefix'], true) ?? '')
           : ctor === 'Blueprint'
-            ? parsePyKeywordOrFirstString(parsed?.args, ['url_prefix'], false)
+            ? (parsePyKeywordOrFirstString(parsed?.args, ['url_prefix'], false) ?? '')
             : '';
       localMap.set(varName, { kind, prefix });
     }
@@ -923,8 +923,8 @@ async function extractPythonEntries(
 
       const prefix =
         method === 'include_router'
-          ? parsePyKeywordOrFirstString(parsed.args, ['prefix'], false)
-          : parsePyKeywordOrFirstString(parsed.args, ['url_prefix'], false);
+          ? (parsePyKeywordOrFirstString(parsed.args, ['prefix'], false) ?? '')
+          : (parsePyKeywordOrFirstString(parsed.args, ['url_prefix'], false) ?? '');
 
       // 解析目标表达式如 `orders.router` 或 `orders_bp`
       let targetFile: string | undefined;
@@ -1028,7 +1028,7 @@ async function extractPythonEntries(
       if (!parsed) continue;
 
       const subPath = parsePyKeywordOrFirstString(parsed.args, ['path', 'rule'], true);
-      if (!subPath) continue;
+      if (subPath === undefined) continue;
 
       const methods = parsePyRouteMethods(attr, parsed.args);
       const fnName = findNextPyDefName(clean, parsed.endIdx);
