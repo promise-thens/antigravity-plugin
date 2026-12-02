@@ -50,9 +50,11 @@ Dev Atlas 将业务理解拆分为两个互补层级（存储互通、变更自�
 ### 阶段 1（总）：全局测绘 + 100% 骨架入树 + 全局共识卡
 1. **全仓账本侦察**：
    - 若是多文件夹组合项目（如前端与后端分开存放），先调用 `atlas_list_workspaces` 确认组合标识 `group:<id>`，后续全部 `atlas_*` 工具均传入该 `group:<id>`，且 `filePath` 保留 `<成员别名>/<内部路径>` 前缀。
-   - 调用 `atlas_project_overview(repoPath, includeRouteDetails=false)`，拿到全量未截断的 `inventoryStats`、`moduleBuckets` 与 `frontendPages`。
-2. **交叉补盲与概览落盘**：
-   - 结合阅读项目 README、前端路由/菜单配置、公共约定/鉴权入口文件，对照 `frontendPages` 补齐没有独立后端接口的纯前端可视化/测算/静态配置页面；
+   - 调用 `atlas_project_overview(repoPath, includeRouteDetails=false)`，拿到全量未截断的 `inventoryStats`、`moduleBuckets`、`frontendPages` 与高密度元数据清单 `metadataFiles`（自动嗅探前端路由/菜单、`OpenAPI/Swagger/Proto`、`Prisma/GraphQL Schema`、`MyBatis Mapper.xml` 与 `SQL DDL`）。
+2. **高密度元数据直达与概览落盘（省 Token 铁律）**：
+   - **优先精读 `metadataFiles` 清单定位全仓骨架，严禁盲目翻找大量目录/实体文件**：
+     - 先看 `kind="router"`（如 `src/router/**`、`routes.{ts,js}`、`menu*.{ts,js,json}`）快速摸清系统菜单树、前端页面结构与权限入口，对照 `frontendPages` 补齐纯前端可视化/测算/静态配置页面；
+     - 同步结合 `kind="openapi"`（`openapi/swagger/*.{yaml,json}`、`*.proto`）与 `kind="schema"` / `kind="sql"`（`prisma/schema.prisma`、`*.graphql`、`*schema*.sql`）与项目 README，快速锁定核心业务实体与接口契约；
    - 调用 `atlas_save_project_overview` 写清 `summary`、`problemSolved`、`actors` 与 `modules`。
 3. **100% 功能骨架入树**：
    - 按「业务域 / 业务对象」规划稳定统一的 `domainPath`（如 `["运行监测", "智能中枢"]`），避免同模块出现多个近义目录名；
@@ -76,7 +78,9 @@ Dev Atlas 将业务理解拆分为两个互补层级（存储互通、变更自�
      - 启用**无状态单模块循环**：每次调用 `atlas_get_module_workpack(repoPath)` 自动领取 1 个待挖模块，读源码并立即调用 `atlas_save_business_flows` 落盘，随后再调 `atlas_get_module_workpack(repoPath)` 领下一个，直到 `stats.outline === 0`（单轮始终只在上下文里保留当前 1 个模块的源码，哪怕中途发生上下文压缩也不会丢进度或降精度）。
 3. **单模块深挖执行铁律（子代理 / 单模块回合遵守）**：
    - 调用 `atlas_get_module_workpack(repoPath, domain="<目标模块>")`，拿到该模块待深挖 `flows`（含原 `id`）及按引用频次排序的 `clusteredFiles`；
-   - **按文件聚类读源码（绝不靠抽象摘要，也绝不按接口反复重读同一文件）**：优先通读 `clusteredFiles` 中的共享 Controller / Service / Mapper / Vue 核心源码（1 次读透多条共享逻辑），再对复杂或跨端接口按需调用 `atlas_inspect_route` 补齐精确调用链；
+   - **按文件聚类读源码 + 元数据直达表结构（绝不靠抽象摘要，也绝不盲目全仓翻找无关 DTO/Entity）**：
+     - 优先通读 `clusteredFiles` 中的共享 Controller / Service / Mapper / 前端页面源码（1 次读透多条共享逻辑），再对复杂或跨端接口按需调用 `atlas_inspect_route` 补齐精确调用链；
+     - 核对 `dataSources`、`formula` 与字段口径时，优先直奔 `atlas_project_overview` 返回 `metadataFiles` 中对应的 `*Mapper.xml`/`*Dao.xml`（`mapper`）、`prisma/schema.prisma`（`schema`）、`*.sql` DDL（`sql`）或 `openapi` 契约，一次精准确认表名、字段、过滤与聚合逻辑，大幅压缩翻文件消耗的 Token；
    - 逐条按「模式二」规格整理步骤与字段口径（`dataSources`、`inputs`、`outputs`、`formula`、`rules`、`uiEffect`、`codeRefs`、`confidence`、`evidenceNote`），**务必保留 `flows[i].id` 与原 `domainPath`**；
    - 调用 **`atlas_save_business_flows`** 一次性批量保存本批已深挖路线（服务端内置跨进程文件锁，返回极简回执，不回显 steps）；若 `hasMoreInDomain` 为 `true`，子代理自行再领本模块下一批直到本域挖完；
    - **极简 3 行战报**：子代理返回给主控时**禁止贴大段源码或整份 JSON**，只回报：① 本模块完成升级条数与核心业务总结；② 发现的跨模块调用 / MQ / 事件边（生产方 → 消费方）；③ 遗留的 `unconfirmed` 源码缺口。
