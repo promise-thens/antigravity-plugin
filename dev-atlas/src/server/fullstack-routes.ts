@@ -153,7 +153,81 @@ function splitRouteLabel(route: string, fallbackMethod?: string): { method: stri
   };
 }
 
-/** 轻量读取目录的 package.json 依赖并识别前后端框架 */
+/** 判断指定目录列表下是否存在任意一个子目录 */
+async function hasAnySubdir(baseDir: string, relDirs: string[]): Promise<boolean> {
+  const checks = await Promise.all(
+    relDirs.map((rel) => isDir(path.join(baseDir, ...rel.split('/')))),
+  );
+  return checks.some(Boolean);
+}
+
+/** 探测 Next.js 项目是否包含 API 路由目录（兼容 `app/api`、`src/app/api`、`pages/api` 及 `(group)/api`） */
+async function hasNextApiDir(dirPath: string): Promise<boolean> {
+  if (await hasAnySubdir(dirPath, ['app/api', 'src/app/api', 'pages/api'])) {
+    return true;
+  }
+  const appRoots = [path.join(dirPath, 'app'), path.join(dirPath, 'src', 'app')];
+  for (const appRoot of appRoots) {
+    const queue: Array<{ dir: string; depth: number }> = [{ dir: appRoot, depth: 0 }];
+    while (queue.length > 0) {
+      const { dir, depth } = queue.shift()!;
+      const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (entry.name.toLowerCase() === 'api') return true;
+        // 仅向 `(route-group)` 目录内部浅查最多 2 层，兼容 `src/app/(dashboard)/api/...`
+        if (depth < 2 && /^\([^)]+\)$/.test(entry.name)) {
+          queue.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** 安全读取用于识别技术栈的小型配置文件（超过大小上限或不存在返回空串） */
+async function readSmallText(filePath: string, maxBytes = MAX_CONFIG_FILE_BYTES): Promise<string> {
+  const st = await fs.stat(filePath).catch(() => null);
+  if (!st || !st.isFile() || st.size > maxBytes) return '';
+  return fs.readFile(filePath, 'utf8').catch(() => '');
+}
+
+/** 轻量探测目录中的 Python（FastAPI/Flask）与 Go（Gin/Echo）后端框架 */
+async function inspectPythonAndGo(dirPath: string): Promise<{
+  isBackend: boolean;
+  frameworks: string[];
+}> {
+  const [pyproject, requirements, goMod] = await Promise.all([
+    readSmallText(path.join(dirPath, 'pyproject.toml')),
+    readSmallText(path.join(dirPath, 'requirements.txt')),
+    readSmallText(path.join(dirPath, 'go.mod')),
+  ]);
+
+  const frameworks: string[] = [];
+  let isBackend = false;
+  const pyText = `${pyproject}\n${requirements}`;
+
+  if (/\bfastapi\b/i.test(pyText)) {
+    isBackend = true;
+    frameworks.push('Python FastAPI');
+  }
+  if (/\bflask\b/i.test(pyText)) {
+    isBackend = true;
+    frameworks.push('Python Flask');
+  }
+  if (/github\.com\/gin-gonic\/gin\b/i.test(goMod)) {
+    isBackend = true;
+    frameworks.push('Go Gin');
+  }
+  if (/github\.com\/labstack\/echo\b/i.test(goMod)) {
+    isBackend = true;
+    frameworks.push('Go Echo');
+  }
+
+  return { isBackend, frameworks };
+}
+
+/** 轻量读取目录的 package.json 依赖并识别前后端与 Next.js/Nuxt 全栈框架 */
 async function inspectNodePackage(dirPath: string): Promise<{
   isFrontend: boolean;
   isBackend: boolean;
@@ -190,6 +264,22 @@ async function inspectNodePackage(dirPath: string): Promise<{
         frameworks.push(label);
       }
     }
+    if (!('@nestjs/core' in deps) && '@nestjs/common' in deps) {
+      isBackend = true;
+      frameworks.push('NestJS');
+    }
+
+    // Next.js / Nuxt 项目若包含 App Router API（含 Route Group）或 Server Routes 目录，识别为 fullstack 全栈后端
+    if ('next' in deps && (await hasNextApiDir(dirPath))) {
+      isBackend = true;
+    }
+    if (
+      'nuxt' in deps &&
+      (await hasAnySubdir(dirPath, ['server/api', 'server/routes', 'src/server/api', 'src/server/routes']))
+    ) {
+      isBackend = true;
+    }
+
     return { isFrontend, isBackend, frameworks };
   } catch {
     return { isFrontend: false, isBackend: false, frameworks: [] };
@@ -281,18 +371,19 @@ export async function detectSubprojects(repoPath: string): Promise<DetectedSubpr
 
   for (const dir of candidateDirs) {
     const rel = toPosix(path.relative(realRoot, dir)) || '.';
-    const [hasPom, hasGradle, hasGradleKts, hasMainJava, nodePkg] = await Promise.all([
+    const [hasPom, hasGradle, hasGradleKts, hasMainJava, nodePkg, pyGo] = await Promise.all([
       isFile(path.join(dir, 'pom.xml')),
       isFile(path.join(dir, 'build.gradle')),
       isFile(path.join(dir, 'build.gradle.kts')),
       isDir(path.join(dir, 'src', 'main', 'java')),
       inspectNodePackage(dir),
+      inspectPythonAndGo(dir),
     ]);
 
     const hasJava = hasPom || hasGradle || hasGradleKts || hasMainJava;
-    const frameworks = [...nodePkg.frameworks];
+    const frameworks = [...nodePkg.frameworks, ...pyGo.frameworks];
     let isFrontend = nodePkg.isFrontend;
-    let isBackend = nodePkg.isBackend;
+    let isBackend = nodePkg.isBackend || pyGo.isBackend;
 
     if (hasJava) {
       isBackend = true;
@@ -300,8 +391,8 @@ export async function detectSubprojects(repoPath: string): Promise<DetectedSubpr
       frameworks.push(spring ? 'Java Spring' : 'Java');
     }
 
-    // 兼容无 package.json 但存在 src/views 或 src/api 的前端目录
-    if (!isFrontend && !hasJava && (await isDir(path.join(dir, 'src')))) {
+    // 兼容无 package.json 但存在 src/views 或 src/api 的纯前端目录（排除 Java/Python/Go 后端源码结构如 FastAPI src/api）
+    if (!isFrontend && !hasJava && !pyGo.isBackend && (await isDir(path.join(dir, 'src')))) {
       const hasApiOrViews =
         (await isDir(path.join(dir, 'src', 'api'))) ||
         (await isDir(path.join(dir, 'src', 'views')));

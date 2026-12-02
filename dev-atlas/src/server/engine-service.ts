@@ -48,6 +48,11 @@ import {
   type GitNexusBackend,
   type LoadedGitNexus,
 } from './gitnexus-loader.js';
+import {
+  discoverProjectMetadataFiles,
+  extractMultiStackEntries,
+  type MetadataFileEntry,
+} from './route-adapters.js';
 import { inspectGitWorkingTree, ScanManager } from './scan-manager.js';
 import type { StateStore } from './state-store.js';
 import {
@@ -281,6 +286,38 @@ function mergeRouteMetadata(target: RouteSummary, incoming: RouteSummary): void 
       target.consumers.push(consumer);
     }
   }
+}
+
+/** 在不修改 protocol.ts 的前提下为项目侦察快照平滑附加高密度元数据索引 */
+export type ProjectOverviewWithMetadata = ProjectOverviewSnapshot & {
+  metadataFiles?: MetadataFileEntry[];
+};
+
+/** 多技术栈后端框架的友好展示名称映射表 */
+const FRAMEWORK_DISPLAY_LABELS: Record<string, string> = {
+  spring: 'Java Spring',
+  express: 'Node Express',
+  nestjs: 'NestJS',
+  nextjs: 'Next.js App Router',
+  nuxt: 'Nuxt Server',
+  fastapi: 'Python FastAPI',
+  flask: 'Python Flask',
+  gin: 'Go Gin',
+  echo: 'Go Echo',
+};
+
+/** 对后台定时任务与消息监听入口去重，防止多适配器交叉命中产生重复条目 */
+function dedupeBackgroundEntries(entries: BackgroundEntry[]): BackgroundEntry[] {
+  const seen = new Set<string>();
+  const result: BackgroundEntry[] = [];
+  for (const item of entries) {
+    const normFile = item.filePath.replace(/\\/g, '/');
+    const key = `${item.kind}|${normFile}|${item.line}|${item.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(item);
+  }
+  return result;
 }
 
 // 完整目录与左栏共用相同的路由顺序和去重规则，优先展示后端定义。
@@ -839,7 +876,7 @@ export class EngineService {
 
     // 同一请求的接口提取和配置探测共用前端根目录，避免重复遍历大仓库。
     const frontendRoots = discoverFrontendRoots(canonical);
-    const [routeRes, feRoutesRaw, proxyPrefixes, backendPrefixes, springRes, expressRes] =
+    const [routeRes, feRoutesRaw, proxyPrefixes, backendPrefixes, springRes, expressRes, multiStackRes] =
       await Promise.all([
         backend
           ? backend.callTool('route_map', { repo: canonical }).catch(() => ({ routes: [] }))
@@ -849,6 +886,7 @@ export class EngineService {
         detectBackendContextPrefixes(canonical).catch(() => []),
         extractJavaSpringEntries(canonical).catch(() => ({ routes: [], backgroundEntries: [] })),
         extractExpressEntries(canonical).catch(() => ({ routes: [], backgroundEntries: [] })),
+        extractMultiStackEntries(canonical).catch(() => ({ routes: [], backgroundEntries: [] })),
       ]);
 
     const scopeRoute = (r: RouteSummary): RouteSummary => ({
@@ -943,16 +981,20 @@ export class EngineService {
     };
 
     for (const r of springRes.routes) pushBackend(scopeRoute(r));
+    for (const r of multiStackRes.routes) pushBackend(scopeRoute(r));
     for (const r of expressRes.routes) pushBackend(scopeRoute(r));
     for (const r of gitnexusBackendRoutes) pushBackend(r);
 
-    const backgroundEntries: BackgroundEntry[] = [
-      ...springRes.backgroundEntries,
-      ...expressRes.backgroundEntries,
-    ].map((b) => ({
-      ...b,
-      filePath: prefixRel(b.filePath),
-    }));
+    const backgroundEntries: BackgroundEntry[] = dedupeBackgroundEntries(
+      [
+        ...springRes.backgroundEntries,
+        ...multiStackRes.backgroundEntries,
+        ...expressRes.backgroundEntries,
+      ].map((b) => ({
+        ...b,
+        filePath: prefixRel(b.filePath),
+      })),
+    );
 
     return {
       feRoutes,
@@ -1024,7 +1066,7 @@ export class EngineService {
     );
     return {
       ...pairedResult,
-      backgroundEntries,
+      backgroundEntries: dedupeBackgroundEntries(backgroundEntries),
       proxyPrefixes: proxyList,
     };
   }
@@ -1599,7 +1641,7 @@ export class EngineService {
       return this.buildFullstackRouteGraph(canonical, backend, pairedFe, beTarget);
     }
 
-    if (beTarget && (beTarget.framework === 'spring' || beTarget.framework === 'express')) {
+    if (beTarget && beTarget.framework !== 'gitnexus') {
       return this.buildFullstackRouteGraph(canonical, backend, undefined, beTarget);
     }
 
@@ -1896,11 +1938,9 @@ export class EngineService {
 
     const isPaired = Boolean(feTarget && beTarget);
     const frameworkTag =
-      beTarget?.framework === 'spring'
-        ? 'Java Spring'
-        : beTarget?.framework === 'express'
-          ? 'Node Express'
-          : beTarget?.framework || 'API Route';
+      (beTarget?.framework && FRAMEWORK_DISPLAY_LABELS[beTarget.framework]) ||
+      beTarget?.framework ||
+      'API Route';
     const routeSublabel = isPaired
       ? `前后端已配对 · ${frameworkTag}`
       : beTarget?.middleware?.length
@@ -3186,7 +3226,7 @@ export class EngineService {
   async getProjectOverviewSnapshot(
     repoPath: string,
     options?: { moduleFilter?: string; includeRouteDetails?: boolean },
-  ): Promise<ProjectOverviewSnapshot> {
+  ): Promise<ProjectOverviewWithMetadata> {
     const groupCtx = await this.resolveGroupContext(repoPath);
     if (groupCtx) {
       return this.getGroupProjectOverviewSnapshot(
@@ -3213,13 +3253,15 @@ export class EngineService {
     }
 
     const currentCommit = hasIndex ? await this.getIndexedCommit(canonical) : undefined;
-    const [savedOverview, existingFlows, subprojects, pairedData, frontendPages] = await Promise.all([
-      this.flowStore.getOverview(canonical),
-      this.flowStore.listFlows(canonical, currentCommit),
-      detectSubprojects(canonical).catch(() => []),
-      this.collectPairedRoutes(canonical, backend),
-      discoverFrontendPages(canonical).catch(() => []),
-    ]);
+    const [savedOverview, existingFlows, subprojects, pairedData, frontendPages, metadataFiles] =
+      await Promise.all([
+        this.flowStore.getOverview(canonical),
+        this.flowStore.listFlows(canonical, currentCommit),
+        detectSubprojects(canonical).catch(() => []),
+        this.collectPairedRoutes(canonical, backend),
+        discoverFrontendPages(canonical).catch(() => []),
+        discoverProjectMetadataFiles(canonical).catch(() => [] as MetadataFileEntry[]),
+      ]);
 
     const enrichCallers = async (items: CrossEndRoutePair[]) => {
       await Promise.all(
@@ -3243,6 +3285,7 @@ export class EngineService {
       existingFlows,
       subprojects,
       frontendPages,
+      metadataFiles,
       pairedData,
       options,
       enrichCallers,
@@ -3255,7 +3298,7 @@ export class EngineService {
     group: WorkspaceGroup,
     members: ResolvedGroupMember[],
     options?: { moduleFilter?: string; includeRouteDetails?: boolean },
-  ): Promise<ProjectOverviewSnapshot> {
+  ): Promise<ProjectOverviewWithMetadata> {
     const existing = members.filter((m) => m.exists);
     const memberIndexFlags = await Promise.all(
       existing.map((m) =>
@@ -3277,7 +3320,7 @@ export class EngineService {
     }
 
     const currentCommit = anyIndexed ? await this.getIndexedCommit(groupRef) : undefined;
-    const [savedOverview, existingFlows, subprojectLists, frontendPageLists, pairedData] =
+    const [savedOverview, existingFlows, subprojectLists, frontendPageLists, pairedData, metadataFiles] =
       await Promise.all([
         this.flowStore.getOverview(groupRef),
         this.flowStore.listFlows(groupRef, currentCommit),
@@ -3300,6 +3343,7 @@ export class EngineService {
           }),
         ),
         this.collectPairedRoutesForGroup(members, backend),
+        discoverProjectMetadataFiles(groupRef, existing).catch(() => [] as MetadataFileEntry[]),
       ]);
 
     const enrichCallers = async (items: CrossEndRoutePair[]) => {
@@ -3334,6 +3378,7 @@ export class EngineService {
       existingFlows,
       subprojects: subprojectLists.flat(),
       frontendPages: frontendPageLists.flat().slice(0, 120),
+      metadataFiles,
       pairedData,
       options,
       enrichCallers,
@@ -3350,6 +3395,7 @@ export class EngineService {
     existingFlows: BusinessFlow[];
     subprojects: ProjectOverviewSnapshot['subprojects'];
     frontendPages: FrontendPageGroup[];
+    metadataFiles: MetadataFileEntry[];
     pairedData: {
       paired: CrossEndRoutePair[];
       frontendOnly: CrossEndRoutePair[];
@@ -3358,7 +3404,7 @@ export class EngineService {
     };
     options?: { moduleFilter?: string; includeRouteDetails?: boolean };
     enrichCallers: (items: CrossEndRoutePair[]) => Promise<void>;
-  }): Promise<ProjectOverviewSnapshot> {
+  }): Promise<ProjectOverviewWithMetadata> {
     const { pairedData, existingFlows, options } = params;
     const { moduleBuckets, coveredEntries } = aggregateOverviewModules(pairedData, existingFlows);
 
@@ -3434,6 +3480,7 @@ export class EngineService {
       inventoryStats,
       moduleBuckets,
       ...(params.frontendPages.length > 0 ? { frontendPages: params.frontendPages } : {}),
+      metadataFiles: params.metadataFiles,
       ...(moduleFilter ? { appliedModuleFilter: moduleFilter } : {}),
       pairedRoutes,
       frontendOnlyRoutes,

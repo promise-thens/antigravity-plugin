@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {
+  buildCodeRefWindow,
+  collectRepoDiffHunks,
+  evaluateCodeRefWindowAgainstHunks,
+  type ParsedGitFileDiff,
+} from './git-impact.js';
 import { withFileLock, writeJsonAtomic } from './shared-storage.js';
 import type {
   AcknowledgeJourneyItemResult,
@@ -41,6 +47,7 @@ import {
   isGroupRef,
   type ResolvedGroupMember,
   resolveMemberAbsFile,
+  splitGroupRelPath,
 } from './workspace-resolver.js';
 
 /** 工作区信息解析回调（供组合项目读取可读名称与成员目录映射） */
@@ -353,8 +360,26 @@ function isSameSourceFile(a: string, b: string): boolean {
   return a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
 }
 
-/** 校验路径位于仓库根目录下并计算 16 位 SHA-256 指纹；越界或不可读返回 null */
-async function hashFileIfInsideRepo(repoPath: string, relFile: string): Promise<string | null> {
+/** 进程内文件 SHA-256 短路缓存条目（依据 mtimeMs 与 size 双重校验跳过重读磁盘） */
+interface FileHashCacheEntry {
+  mtimeMs: number;
+  size: number;
+  hash: string;
+}
+
+/** 单次查询期间共享的 Git diff 缓存类型 */
+type RepoDiffCacheValue = {
+  headDiffs: Map<string, ParsedGitFileDiff>;
+  baseDiffs: Map<string, ParsedGitFileDiff> | null;
+} | null;
+
+const MAX_FILE_HASH_CACHE_ENTRIES = 4000;
+
+/** 校验源码路径在根目录内且为不超过 4 MiB 的普通文件，返回真实路径与 stat；越界或不可读返回 null */
+async function resolveSafeSourceTarget(
+  repoPath: string,
+  relFile: string,
+): Promise<{ realTarget: string; mtimeMs: number; size: number } | null> {
   const norm = normalizeRelFile(relFile);
   if (!norm) return null;
   try {
@@ -373,11 +398,143 @@ async function hashFileIfInsideRepo(repoPath: string, relFile: string): Promise<
     }
     const st = await fs.stat(realTarget);
     if (!st.isFile() || st.size > 4 * 1024 * 1024) return null;
-    const buf = await fs.readFile(realTarget);
-    return createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    return { realTarget, mtimeMs: st.mtimeMs, size: st.size };
   } catch {
     return null;
   }
+}
+
+/** 校验路径位于仓库根目录下并计算 16 位 SHA-256 指纹（支持进程内 mtimeMs+size 短路缓存） */
+async function hashFileIfInsideRepo(
+  repoPath: string,
+  relFile: string,
+  fileHashCache?: Map<string, FileHashCacheEntry>,
+): Promise<string | null> {
+  const target = await resolveSafeSourceTarget(repoPath, relFile);
+  if (!target) return null;
+
+  const cached = fileHashCache?.get(target.realTarget);
+  if (cached && cached.mtimeMs === target.mtimeMs && cached.size === target.size) {
+    return cached.hash;
+  }
+
+  try {
+    const buf = await fs.readFile(target.realTarget);
+    const hash = createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    if (fileHashCache) {
+      if (fileHashCache.size >= MAX_FILE_HASH_CACHE_ENTRIES && !fileHashCache.has(target.realTarget)) {
+        const oldest = fileHashCache.keys().next().value;
+        if (oldest !== undefined) fileHashCache.delete(oldest);
+      }
+      fileHashCache.set(target.realTarget, {
+        mtimeMs: target.mtimeMs,
+        size: target.size,
+        hash,
+      });
+    }
+    return hash;
+  } catch {
+    fileHashCache?.delete(target.realTarget);
+    return null;
+  }
+}
+
+/** 判断源码行是否为可忽略的纯空白或单行/块注释行（用于局部代码块指纹去噪） */
+function isIgnorableCommentOrBlankLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('//') || trimmed.startsWith('#')) return true;
+  if (trimmed === '*' || trimmed.startsWith('* ') || trimmed.startsWith('*/')) return true;
+  if (trimmed.startsWith('/*') && (trimmed.endsWith('*/') || !trimmed.includes('*/'))) return true;
+  return false;
+}
+
+/** 构建带行号 codeRef 的局部指纹存储键 `<normRelPath>:<line>` */
+function buildRefHashKey(normRelPath: string, line: number): string {
+  return `${normRelPath}:${Math.floor(line)}`;
+}
+
+/** 按锚定行周围窗口（默认 [line-10, line+40]）剔除空白与注释行后计算 16 位局部 SHA-256 指纹 */
+function computeWindowRefHashFromLines(
+  lines: string[],
+  startLine: number,
+  endLine: number,
+  anchorLine?: number,
+): string | null {
+  if (lines.length === 0) return null;
+  const safeStart = Math.max(1, Math.floor(startLine));
+  if (safeStart > lines.length) return null;
+  if (anchorLine !== undefined && Math.floor(anchorLine) > lines.length) return null;
+  const safeEnd = Math.min(lines.length, Math.max(safeStart, Math.floor(endLine)));
+
+  const normalizedLines: string[] = [];
+  for (let lineNo = safeStart; lineNo <= safeEnd; lineNo += 1) {
+    const raw = lines[lineNo - 1];
+    if (isIgnorableCommentOrBlankLine(raw)) continue;
+    normalizedLines.push(raw.trim());
+  }
+  return createHash('sha256').update(normalizedLines.join('\n')).digest('hex').slice(0, 16);
+}
+
+/** 安全读取工作区内单个文件的全部文本行（兼容单仓与组合项目成员） */
+async function readWorkspaceFileLines(
+  repoPath: string,
+  relFile: string,
+  members?: ResolvedGroupMember[],
+): Promise<string[] | null> {
+  const norm = normalizeRelFile(relFile);
+  if (!norm) return null;
+  let target: { realTarget: string; mtimeMs: number; size: number } | null = null;
+  if (members) {
+    const matched = await resolveMemberAbsFile(members, norm);
+    if (matched) {
+      target = await resolveSafeSourceTarget(matched.member.realPath, matched.absPath);
+    }
+  } else {
+    target = await resolveSafeSourceTarget(repoPath, norm);
+  }
+  if (!target) return null;
+  try {
+    const content = await fs.readFile(target.realTarget, 'utf8');
+    return content.split(/\r?\n/);
+  } catch {
+    return null;
+  }
+}
+
+/** 收集流程步骤与入口锚点中的所有代码引用，标注所属 stepId 以便局部去噪与精准定位变更步骤 */
+function collectAnnotatedFlowCodeRefs(
+  steps: BusinessFlowStep[],
+  entryRefs?: BusinessCodeRef[],
+): Array<{ stepId: string | null; normPath: string; ref: BusinessCodeRef }> {
+  const result: Array<{ stepId: string | null; normPath: string; ref: BusinessCodeRef }> = [];
+  for (const step of steps) {
+    for (const ref of step.codeRefs || []) {
+      const normPath = normalizeRelFile(ref.filePath);
+      if (normPath) result.push({ stepId: step.id, normPath, ref });
+    }
+  }
+  for (const ref of entryRefs || []) {
+    const normPath = normalizeRelFile(ref.filePath);
+    if (normPath) result.push({ stepId: null, normPath, ref });
+  }
+  return result;
+}
+
+/** 从流程锚定提交串中解析指定目录或组合项目成员对应的 commit SHA */
+function resolveMemberAnchoredCommit(anchoredCommit: string | undefined, alias?: string): string | undefined {
+  const raw = anchoredCommit?.trim();
+  if (!raw) return undefined;
+  if (alias) {
+    for (const part of raw.split(',')) {
+      const idx = part.indexOf(':');
+      if (idx > 0 && part.slice(0, idx).trim() === alias) {
+        return part.slice(idx + 1).trim() || undefined;
+      }
+    }
+    if (raw.includes(':')) return undefined;
+  }
+  return raw;
 }
 
 /** 收集业务路线所有步骤与骨架入口锚定文件的规范化相对路径（去重并排序） */
@@ -466,6 +623,7 @@ async function computeFileHashesForPaths(
   paths: string[],
   members?: ResolvedGroupMember[],
   hashCache?: Map<string, string | null>,
+  fileHashCache?: Map<string, FileHashCacheEntry>,
 ): Promise<Record<string, string> | undefined> {
   if (paths.length === 0) return undefined;
 
@@ -478,10 +636,14 @@ async function computeFileHashesForPaths(
       if (members) {
         const matched = await resolveMemberAbsFile(members, normPath);
         if (matched) {
-          digest = await hashFileIfInsideRepo(matched.member.realPath, matched.absPath);
+          digest = await hashFileIfInsideRepo(
+            matched.member.realPath,
+            matched.absPath,
+            fileHashCache,
+          );
         }
       } else {
-        digest = await hashFileIfInsideRepo(repoPath, normPath);
+        digest = await hashFileIfInsideRepo(repoPath, normPath, fileHashCache);
       }
       if (hashCache) hashCache.set(normPath, digest);
     }
@@ -497,13 +659,56 @@ async function computeFlowFileHashes(
   members?: ResolvedGroupMember[],
   entryRefs?: BusinessCodeRef[],
   hashCache?: Map<string, string | null>,
+  fileHashCache?: Map<string, FileHashCacheEntry>,
 ): Promise<Record<string, string> | undefined> {
   return computeFileHashesForPaths(
     repoPath,
     collectFlowFilePaths(steps, entryRefs),
     members,
     hashCache,
+    fileHashCache,
   );
+}
+
+/** 批量计算功能路线带行号 codeRef 的局部代码块窗口指纹（写入 refHashes 供标脏去噪使用） */
+async function computeFlowRefHashes(
+  repoPath: string,
+  steps: BusinessFlowStep[],
+  members?: ResolvedGroupMember[],
+  entryRefs?: BusinessCodeRef[],
+  linesCache?: Map<string, string[] | null>,
+): Promise<Record<string, string> | undefined> {
+  const annotated = collectAnnotatedFlowCodeRefs(steps, entryRefs);
+  const targets = annotated.filter(
+    (item): item is { stepId: string | null; normPath: string; ref: BusinessCodeRef & { line: number } } =>
+      typeof item.ref.line === 'number' && Number.isFinite(item.ref.line) && item.ref.line > 0,
+  );
+  if (targets.length === 0) return undefined;
+
+  const localLinesCache = linesCache ?? new Map<string, string[] | null>();
+  const refHashes: Record<string, string> = {};
+  for (const item of targets) {
+    const line = Math.floor(item.ref.line);
+    const key = buildRefHashKey(item.normPath, line);
+    if (refHashes[key]) continue;
+
+    let lines: string[] | null;
+    if (localLinesCache.has(item.normPath)) {
+      lines = localLinesCache.get(item.normPath) ?? null;
+    } else {
+      lines = await readWorkspaceFileLines(repoPath, item.normPath, members);
+      localLinesCache.set(item.normPath, lines);
+    }
+    if (!lines) continue;
+
+    const win = buildCodeRefWindow(line);
+    const digest = computeWindowRefHashFromLines(lines, win.startLine, win.endLine, line);
+    if (digest) {
+      refHashes[key] = digest;
+    }
+  }
+
+  return Object.keys(refHashes).length > 0 ? refHashes : undefined;
 }
 
 /** 清洗非空字符串列表，空数组统一折叠为 undefined 避免脏数据落盘 */
@@ -699,6 +904,8 @@ export class FlowStore {
     string,
     { mtimeMs: number; size: number; result: AtlasRevisionResult }
   >();
+  /** 进程内源码文件 SHA-256 短路缓存（mtimeMs 与 size 均未变时直接命中跳过重读磁盘） */
+  private readonly fileHashCache = new Map<string, FileHashCacheEntry>();
 
   constructor(sharedDir: string, resolveWorkspace?: WorkspaceLookup) {
     this.flowsDir = path.join(sharedDir, 'flows');
@@ -716,7 +923,7 @@ export class FlowStore {
     return { name: path.basename(repoPath) || repoPath };
   }
 
-  /** 按工作区类型计算单个锚定文件的 16 位 SHA-256 指纹 */
+  /** 按工作区类型计算单个锚定文件的 16 位 SHA-256 指纹（接入进程内 mtimeMs+size 短路缓存） */
   private async hashFileInWorkspace(
     repoPath: string,
     relFile: string,
@@ -725,9 +932,9 @@ export class FlowStore {
     if (members) {
       const matched = await resolveMemberAbsFile(members, relFile);
       if (!matched) return null;
-      return hashFileIfInsideRepo(matched.member.realPath, matched.absPath);
+      return hashFileIfInsideRepo(matched.member.realPath, matched.absPath, this.fileHashCache);
     }
-    return hashFileIfInsideRepo(repoPath, relFile);
+    return hashFileIfInsideRepo(repoPath, relFile, this.fileHashCache);
   }
 
   /** 创建带单次查询缓存的工作区文件指纹读取器，避免同一批路线重复计算同一文件哈希 */
@@ -743,6 +950,138 @@ export class FlowStore {
         cache.set(norm, await this.hashFileInWorkspace(repoPath, norm, members));
       }
       return cache.get(norm) ?? null;
+    };
+  }
+
+  /**
+   * 创建单次查询复用的标脏去噪检查器：
+   * 仅当某流程锚定文件整文件 SHA-256 发生变化且存在 `refHashes` 时，才按需缓存执行一次 `git diff -U0` 与局部指纹校验。
+   */
+  private createFlowChangeDenoiser(
+    repoPath: string,
+    members?: ResolvedGroupMember[],
+  ): (
+    flow: BusinessFlow,
+    normPath: string,
+  ) => Promise<{ impacted: boolean; impactedStepIds?: Set<string> }> {
+    const diffCache = new Map<string, Promise<RepoDiffCacheValue>>();
+    const linesCache = new Map<string, string[] | null>();
+
+    const getRepoDiff = (dirPath: string, baseCommit?: string): Promise<RepoDiffCacheValue> => {
+      const key = `${dirPath}::${baseCommit || ''}`;
+      let pending = diffCache.get(key);
+      if (!pending) {
+        pending = collectRepoDiffHunks(dirPath, baseCommit).catch(() => null);
+        diffCache.set(key, pending);
+      }
+      return pending;
+    };
+
+    const getFileLines = async (normPath: string): Promise<string[] | null> => {
+      if (!linesCache.has(normPath)) {
+        linesCache.set(normPath, await readWorkspaceFileLines(repoPath, normPath, members));
+      }
+      return linesCache.get(normPath) ?? null;
+    };
+
+    return async (flow, normPath) => {
+      const recordedRefHashes = flow.refHashes;
+      if (!recordedRefHashes || Object.keys(recordedRefHashes).length === 0) {
+        return { impacted: true };
+      }
+
+      const refsForFile = collectAnnotatedFlowCodeRefs(flow.steps, flow.entryRefs).filter(
+        (item) => item.normPath === normPath,
+      );
+      if (refsForFile.length === 0) {
+        return { impacted: true };
+      }
+
+      let gitDir = repoPath;
+      let innerRelPath = normPath;
+      let baseCommit = resolveMemberAnchoredCommit(flow.anchoredCommit);
+
+      if (members) {
+        try {
+          const split = splitGroupRelPath(members, normPath);
+          if (!split.innerRelPath) return { impacted: true };
+          gitDir = split.member.realPath;
+          innerRelPath = normalizeRelFile(split.innerRelPath);
+          baseCommit = resolveMemberAnchoredCommit(flow.anchoredCommit, split.member.alias);
+        } catch {
+          return { impacted: true };
+        }
+      }
+
+      const diffBundle = await getRepoDiff(gitDir, baseCommit);
+      if (!diffBundle) {
+        return { impacted: true };
+      }
+
+      // 若存在有效且不同于 HEAD 的 anchoredCommit 跨提交 diff，优先使用全程 baseDiffs 以完整累加提交间的行号偏移
+      const fileDiff =
+        diffBundle.baseDiffs !== null
+          ? diffBundle.baseDiffs.get(innerRelPath)
+          : diffBundle.headDiffs.get(innerRelPath);
+      if (!fileDiff || fileDiff.status !== 'modified' || fileDiff.hunks.length === 0) {
+        return { impacted: true };
+      }
+
+      const lines = await getFileLines(normPath);
+      if (!lines) {
+        return { impacted: true };
+      }
+
+      let anyImpacted = false;
+      let allStepsVerifiable = true;
+      const impactedStepIds = new Set<string>();
+
+      for (const item of refsForFile) {
+        if (typeof item.ref.line !== 'number' || item.ref.line <= 0) {
+          anyImpacted = true;
+          allStepsVerifiable = false;
+          if (item.stepId) impactedStepIds.add(item.stepId);
+          continue;
+        }
+        const key = buildRefHashKey(normPath, item.ref.line);
+        const expectedLocalHash = recordedRefHashes[key];
+        if (!expectedLocalHash) {
+          anyImpacted = true;
+          allStepsVerifiable = false;
+          if (item.stepId) impactedStepIds.add(item.stepId);
+          continue;
+        }
+
+        const { impacted: rangeImpacted, lineShift } = evaluateCodeRefWindowAgainstHunks(
+          item.ref.line,
+          fileDiff.hunks,
+        );
+        if (rangeImpacted) {
+          anyImpacted = true;
+          if (item.stepId) impactedStepIds.add(item.stepId);
+          continue;
+        }
+
+        const win = buildCodeRefWindow(item.ref.line);
+        const actualLocalHash = computeWindowRefHashFromLines(
+          lines,
+          win.startLine + lineShift,
+          win.endLine + lineShift,
+          item.ref.line + lineShift,
+        );
+        if (!actualLocalHash || actualLocalHash !== expectedLocalHash) {
+          anyImpacted = true;
+          if (item.stepId) impactedStepIds.add(item.stepId);
+        }
+      }
+
+      if (!anyImpacted) {
+        return { impacted: false };
+      }
+      return {
+        impacted: true,
+        ...(allStepsVerifiable ? { impactedStepIds } : {}),
+      };
     };
   }
 
@@ -906,9 +1245,10 @@ export class FlowStore {
   }
 
   /**
-   * 为单条功能路线实时计算文件级精准标脏状态：
-   * - 新版记录 `fileHashes` 时，只对比锚定文件的实时 SHA-256 指纹与磁盘存在性，绝不误伤无关业务；
-   * - 历史无 `fileHashes` 的路线，保留基于 `anchoredCommit` 与文件存在性的兼容回退检测；
+   * 为单条功能路线实时计算文件级与局部窗口精准标脏状态：
+   * - 文件缺失时严格标黄；
+   * - 记录 `fileHashes` 且文件内容变化时，若同时记录了 `refHashes` 并可确认所有锚定行区间外改动且局部指纹一致，则去噪不标黄；
+   * - 无法判定（非 Git 仓、无行号、区间重合或局部指纹变化）时保守标黄兜底，绝不错漏；
    * - 同步输出 `changedFiles` 与 `changedStepIds`，供导图标黄与局部增量同步使用。
    */
   private async enrichFlow(
@@ -916,9 +1256,15 @@ export class FlowStore {
     repoExists: boolean,
     currentIndexedCommit: string | undefined,
     getDiskHash: (relPath: string) => Promise<string | null>,
+    denoiseModifiedFile?: (
+      flow: BusinessFlow,
+      normPath: string,
+    ) => Promise<{ impacted: boolean; impactedStepIds?: Set<string> }>,
   ): Promise<BusinessFlow> {
     const reasons: string[] = [];
     const changedFileSet = new Set<string>();
+    const fullFileFallbackSet = new Set<string>();
+    const verifiedImpactedStepIds = new Set<string>();
     const modifiedFiles: string[] = [];
     const missingFiles: string[] = [];
     const recordedHashes = flow.fileHashes;
@@ -937,7 +1283,24 @@ export class FlowStore {
           if (diskHash === null) {
             missingFiles.push(normPath);
             changedFileSet.add(normPath);
+            fullFileFallbackSet.add(normPath);
           } else if (recordedHashes[normPath] !== undefined && diskHash !== recordedHashes[normPath]) {
+            if (denoiseModifiedFile) {
+              const verdict = await denoiseModifiedFile(flow, normPath);
+              if (!verdict.impacted) {
+                // 改动未波及本路线任何锚定行窗口且局部指纹一致：静默去噪，不计入标脏
+                continue;
+              }
+              if (verdict.impactedStepIds) {
+                for (const sid of verdict.impactedStepIds) {
+                  verifiedImpactedStepIds.add(sid);
+                }
+              } else {
+                fullFileFallbackSet.add(normPath);
+              }
+            } else {
+              fullFileFallbackSet.add(normPath);
+            }
             modifiedFiles.push(normPath);
             changedFileSet.add(normPath);
           }
@@ -960,6 +1323,7 @@ export class FlowStore {
           if (diskHash === null) {
             missingFiles.push(normPath);
             changedFileSet.add(normPath);
+            fullFileFallbackSet.add(normPath);
           }
         }
       }
@@ -980,8 +1344,10 @@ export class FlowStore {
 
     const changedFiles = Array.from(changedFileSet);
     const changedStepIds = flow.steps
-      .filter((s) =>
-        (s.codeRefs || []).some((r) => changedFileSet.has(normalizeRelFile(r.filePath))),
+      .filter(
+        (s) =>
+          verifiedImpactedStepIds.has(s.id) ||
+          (s.codeRefs || []).some((r) => fullFileFallbackSet.has(normalizeRelFile(r.filePath))),
       )
       .map((s) => s.id);
     const detailLevel: BusinessFlowDetailLevel = isOutlineFlow(flow) ? 'outline' : 'detailed';
@@ -997,7 +1363,7 @@ export class FlowStore {
   }
 
   /**
-   * 列出指定仓库的所有业务路线，并实时执行文件级精准标脏
+   * 列出指定仓库的所有业务路线，并实时执行文件级精准标脏（接入缓存与局部指纹去噪）
    */
   async listFlows(
     repoPath: string,
@@ -1011,9 +1377,18 @@ export class FlowStore {
 
     const repoExists = await this.checkWorkspaceExists(repoPath, ctx.members);
     const getDiskHash = this.createDiskHashReader(repoPath, ctx.members);
+    const denoiseModifiedFile = this.createFlowChangeDenoiser(repoPath, ctx.members);
 
     for (const flow of doc.flows) {
-      enriched.push(await this.enrichFlow(flow, repoExists, currentIndexedCommit, getDiskHash));
+      enriched.push(
+        await this.enrichFlow(
+          flow,
+          repoExists,
+          currentIndexedCommit,
+          getDiskHash,
+          denoiseModifiedFile,
+        ),
+      );
     }
 
     const sorted = enriched.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -1149,9 +1524,18 @@ export class FlowStore {
 
     const repoExists = await this.checkWorkspaceExists(repoPath, ctx.members);
     const getDiskHash = this.createDiskHashReader(repoPath, ctx.members);
+    const denoiseModifiedFile = this.createFlowChangeDenoiser(repoPath, ctx.members);
     const flows: BusinessFlow[] = [];
     for (const flow of matchedRaw) {
-      flows.push(await this.enrichFlow(flow, repoExists, currentIndexedCommit, getDiskHash));
+      flows.push(
+        await this.enrichFlow(
+          flow,
+          repoExists,
+          currentIndexedCommit,
+          getDiskHash,
+          denoiseModifiedFile,
+        ),
+      );
     }
 
     return { repoPath, flows, missingIds };
@@ -1244,6 +1628,7 @@ export class FlowStore {
     ctx: { name: string; members?: ResolvedGroupMember[] },
     now: string,
     hashCache?: Map<string, string | null>,
+    linesCache?: Map<string, string[] | null>,
   ): Promise<BusinessFlow> {
     const normalizedSteps: BusinessFlowStep[] = input.steps.map((step, index) => {
       const confidence =
@@ -1294,13 +1679,23 @@ export class FlowStore {
     const detailLevel: BusinessFlowDetailLevel =
       input.detailLevel ?? (normalizedSteps.length === 0 ? 'outline' : 'detailed');
 
-    const fileHashes = await computeFlowFileHashes(
-      input.repoPath,
-      normalizedSteps,
-      ctx.members,
-      entryRefs,
-      hashCache,
-    );
+    const [fileHashes, refHashes] = await Promise.all([
+      computeFlowFileHashes(
+        input.repoPath,
+        normalizedSteps,
+        ctx.members,
+        entryRefs,
+        hashCache,
+        this.fileHashCache,
+      ),
+      computeFlowRefHashes(
+        input.repoPath,
+        normalizedSteps,
+        ctx.members,
+        entryRefs,
+        linesCache,
+      ),
+    ]);
 
     return {
       id: existing?.id ?? (input.id?.trim() || randomUUID()),
@@ -1320,6 +1715,7 @@ export class FlowStore {
       ...(entryRefs && entryRefs.length > 0 ? { entryRefs } : {}),
       ...(input.anchoredCommit ? { anchoredCommit: input.anchoredCommit } : {}),
       ...(fileHashes ? { fileHashes } : {}),
+      ...(refHashes ? { refHashes } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       steps: normalizedSteps,
@@ -1383,6 +1779,7 @@ export class FlowStore {
       const doc = await this.readDoc(repoPath);
       const ctx = await this.getWorkspaceContext(repoPath);
       const hashCache = new Map<string, string | null>();
+      const linesCache = new Map<string, string[] | null>();
       const workingFlows = [...doc.flows];
       const savedSummary: SaveBusinessFlowsBatchResult['saved'] = [];
 
@@ -1408,6 +1805,7 @@ export class FlowStore {
           ctx,
           now,
           hashCache,
+          linesCache,
         );
 
         if (matchIdx >= 0) {
@@ -1629,6 +2027,7 @@ export class FlowStore {
       const doc = await this.readDoc(repoPath);
       const ctx = await this.getWorkspaceContext(repoPath);
       const hashCache = new Map<string, string | null>();
+      const linesCache = new Map<string, string[] | null>();
       const workingFlows = [...doc.flows];
 
       const created: SaveBusinessOutlinesResult['created'] = [];
@@ -1682,13 +2081,17 @@ export class FlowStore {
 
           const entryRefs =
             item.entryRefs !== undefined ? normalizeCodeRefs(item.entryRefs) : existing.entryRefs;
-          const fileHashes = await computeFlowFileHashes(
-            repoPath,
-            [],
-            ctx.members,
-            entryRefs,
-            hashCache,
-          );
+          const [fileHashes, refHashes] = await Promise.all([
+            computeFlowFileHashes(
+              repoPath,
+              [],
+              ctx.members,
+              entryRefs,
+              hashCache,
+              this.fileHashCache,
+            ),
+            computeFlowRefHashes(repoPath, [], ctx.members, entryRefs, linesCache),
+          ]);
           const tags =
             item.tags !== undefined
               ? item.tags.map((t) => t.trim()).filter(Boolean)
@@ -1725,12 +2128,14 @@ export class FlowStore {
                 ? { anchoredCommit: existing.anchoredCommit }
                 : {}),
             ...(fileHashes ? { fileHashes } : {}),
+            ...(refHashes ? { refHashes } : {}),
             updatedAt: now,
             steps: [],
             edges: [],
           };
           if (!entryRefs || entryRefs.length === 0) delete nextFlow.entryRefs;
           if (!fileHashes) delete nextFlow.fileHashes;
+          if (!refHashes) delete nextFlow.refHashes;
 
           workingFlows[matchIdx] = nextFlow;
           updatedMap.set(nextFlow.id, {
@@ -1742,13 +2147,17 @@ export class FlowStore {
         }
 
         const entryRefs = normalizeCodeRefs(item.entryRefs);
-        const fileHashes = await computeFlowFileHashes(
-          repoPath,
-          [],
-          ctx.members,
-          entryRefs,
-          hashCache,
-        );
+        const [fileHashes, refHashes] = await Promise.all([
+          computeFlowFileHashes(
+            repoPath,
+            [],
+            ctx.members,
+            entryRefs,
+            hashCache,
+            this.fileHashCache,
+          ),
+          computeFlowRefHashes(repoPath, [], ctx.members, entryRefs, linesCache),
+        ]);
         const newFlow: BusinessFlow = {
           id: item.id?.trim() || randomUUID(),
           repoPath,
@@ -1765,6 +2174,7 @@ export class FlowStore {
           ...(entryRefs && entryRefs.length > 0 ? { entryRefs } : {}),
           ...(anchoredCommit ? { anchoredCommit } : {}),
           ...(fileHashes ? { fileHashes } : {}),
+          ...(refHashes ? { refHashes } : {}),
           createdAt: now,
           updatedAt: now,
           steps: [],
@@ -1833,8 +2243,9 @@ export class FlowStore {
     return this.runLockedWrite(repoPath, async () => {
       const doc = await this.readDoc(repoPath);
       const ctx = await this.getWorkspaceContext(repoPath);
-      // 单次批量刷新共享磁盘指纹缓存，避免多条路线引用同一文件时重复读盘
+      // 单次批量刷新共享磁盘指纹与行读取缓存，避免多条路线引用同一文件时重复读盘
       const hashCache = new Map<string, string | null>();
+      const linesCache = new Map<string, string[] | null>();
       const getDiskHash = async (normPath: string): Promise<string | null> => {
         if (!hashCache.has(normPath)) {
           hashCache.set(normPath, await this.hashFileInWorkspace(repoPath, normPath, ctx.members));
@@ -1862,13 +2273,21 @@ export class FlowStore {
             nextHashes[normPath] = digest;
           }
         }
+        const nextRefHashes = await computeFlowRefHashes(
+          repoPath,
+          flow.steps,
+          ctx.members,
+          flow.entryRefs,
+          linesCache,
+        );
 
-        // 剥离旧指纹并仅重写锚点与 fileHashes，保持其余字段和路线 updatedAt 原封不动
-        const { fileHashes: _oldHashes, ...rest } = flow;
+        // 剥离旧指纹并仅重写锚点、fileHashes 与 refHashes，保持其余字段和路线 updatedAt 原封不动
+        const { fileHashes: _oldHashes, refHashes: _oldRefHashes, ...rest } = flow;
         const updatedFlow: BusinessFlow = {
           ...rest,
           ...(currentIndexedCommit ? { anchoredCommit: currentIndexedCommit } : {}),
           ...(Object.keys(nextHashes).length > 0 ? { fileHashes: nextHashes } : {}),
+          ...(nextRefHashes ? { refHashes: nextRefHashes } : {}),
         };
         nextFlows.push(updatedFlow);
 
@@ -2393,6 +2812,7 @@ export class FlowStore {
       collectJourneyFilePaths(normalizedNodes),
       ctx.members,
       hashCache,
+      this.fileHashCache,
     );
 
     return {

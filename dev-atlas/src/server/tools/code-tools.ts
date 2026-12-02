@@ -2,6 +2,7 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { GraphPayload } from '../../shared/protocol.js';
 import type { EngineService } from '../engine-service.js';
+import { analyzeGitImpact } from '../git-impact.js';
 import { readCodeSnippet, readCodeSnippetInGroup } from '../snippet-service.js';
 import type { StateStore } from '../state-store.js';
 import {
@@ -70,6 +71,12 @@ const InspectRouteSchema = z.object({
   sourceKind: z.enum(['process', 'route', 'symbol']),
   target: z.string().min(1),
   includeSnippets: z.boolean().optional().default(true),
+});
+/** Git 改动影响面雷达工具入参校验 */
+const GitImpactSchema = z.object({
+  repoPath: z.string().optional(),
+  mode: z.enum(['working', 'last_commit', 'base_branch']).optional().default('working'),
+  baseBranch: z.string().optional(),
 });
 
 // 对话与工作台共用符号搜索参数，模型侧支持省略 repoPath 自动识别当前工作区或组合项目。
@@ -244,6 +251,32 @@ const CODE_TOOLS: Tool[] = [
     },
     _meta: APP_ONLY_META,
   },
+  {
+    name: 'app_get_git_impact',
+    title: '分析 Git 改动影响面',
+    description:
+      '提取未提交改动、最近一次提交或对比主干分支的精确行级 Diff，联动代码图谱、功能路线与业务主线反查影响面（仅 UI 内部调用）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: {
+          type: 'string',
+          description: '可选：单仓路径或组合标识 group:<id>，省略则自动解析当前工作区',
+        },
+        mode: {
+          type: 'string',
+          enum: ['working', 'last_commit', 'base_branch'],
+          description: '对比模式：working（未提交改动，默认）、last_commit（最近一次提交）、base_branch（对比主干分支）',
+        },
+        baseBranch: {
+          type: 'string',
+          description: '可选：mode 为 base_branch 时指定的基准分支名，省略自动探测 main/master',
+        },
+      },
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
 ];
 
 /** 构造用于模型阅读的精简路线骨架与关键源码片段 */
@@ -318,7 +351,7 @@ async function buildInspectPayload(
 
 /** 处理执行流/路由/符号图谱查询、影响面分析与代码片段读取类 MCP 工具调用 */
 async function handleCodeTool(name: string, rawArgs: unknown, ctx: ToolContext) {
-  const { server, store, engine, convId } = ctx;
+  const { server, store, flowStore, engine, convId } = ctx;
 
   switch (name) {
     case 'atlas_inspect_route': {
@@ -430,6 +463,24 @@ async function handleCodeTool(name: string, rawArgs: unknown, ctx: ToolContext) 
             endLine: args.endLine,
           });
       return appJsonResult(snippet as unknown as Record<string, unknown>);
+    }
+
+    // 提取 Git 改动区间并三层联动反查受波及符号、调用链、接口路由、功能卡片与业务主线
+    case 'app_get_git_impact': {
+      const args = GitImpactSchema.parse(rawArgs);
+      const targetRepo = args.repoPath?.trim()
+        ? await resolveRepoOrGroupRef(store, engine, args.repoPath)
+        : (await resolveOpenTarget(server, store, undefined, undefined, convId)).rootPath;
+      const members = (await resolveGroupMembersIfNeeded(store, targetRepo)) ?? undefined;
+      const impact = await analyzeGitImpact({
+        repoPath: targetRepo,
+        mode: args.mode,
+        baseBranch: args.baseBranch,
+        engine,
+        flowStore,
+        members,
+      });
+      return appJsonResult(impact as unknown as Record<string, unknown>);
     }
 
     default:
