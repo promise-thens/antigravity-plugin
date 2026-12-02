@@ -583,6 +583,16 @@ export interface CrossEndRoutePair {
   matchKind: 'exact' | 'suffix_prefix_stripped' | 'frontend_only' | 'backend_only';
 }
 
+/** 仓库高密度元数据文件条目（供 AI 梳理快速定位路由表、契约与数据模型，减少盲扫 Token） */
+export interface MetadataFileEntry {
+  /** 相对于工作区根路径的 POSIX 相对路径（组合项目带 `<alias>/` 前缀） */
+  path: string;
+  /** 元数据文件类型分类 */
+  kind: 'openapi' | 'schema' | 'sql' | 'mapper' | 'router';
+  /** 可选展示标签 */
+  label?: string;
+}
+
 /** 全仓业务与跨端接口侦察快照（供 AI 梳理项目业务树使用） */
 export interface ProjectOverviewSnapshot {
   repoPath: string;
@@ -598,6 +608,8 @@ export interface ProjectOverviewSnapshot {
   moduleBuckets: OverviewModuleBucket[];
   /** 扫描到的前端页面目录与文件清单，用于交叉核对纯前端功能 */
   frontendPages?: FrontendPageGroup[];
+  /** 嗅探到的仓库高密度元数据文件清单（接口契约、Schema、SQL DDL、Mapper、路由表等） */
+  metadataFiles?: MetadataFileEntry[];
   /** 若本次按模块过滤拉取了明细，记录生效的过滤词 */
   appliedModuleFilter?: string;
   pairedRoutes: CrossEndRoutePair[];
@@ -696,6 +708,8 @@ export interface BusinessFlow {
   edges: BusinessFlowEdge[];
   /** 保存或核对时各锚定源码文件的 16 位 SHA-256 指纹，用于文件级精准标脏 */
   fileHashes?: Record<string, string>;
+  /** 保存或核对时带行号 codeRef 周围代码块窗口的 16 位局部指纹，用于同文件无关改动去噪 */
+  refHashes?: Record<string, string>;
   /** 动态检测出内容已变更或缺失的源码文件路径列表 */
   changedFiles?: string[];
   /** 动态计算出的受变更源码影响的步骤 ID 列表 */
@@ -887,4 +901,147 @@ export interface AtlasRevisionResult {
   updatedAt: string;
   flowStats: BusinessFlowsStats;
   journeyStats: BusinessJourneysStats;
+}
+
+// ============================================================================
+// Git 改动影响面雷达协议类型
+// ============================================================================
+
+/** Git 改动对比模式：工作区未提交改动 / 最近一次提交 / 对比主干分支 */
+export type GitImpactMode = 'working' | 'last_commit' | 'base_branch';
+
+/** 单个文件的 Git 变更状态 */
+export type GitFileChangeStatus = 'modified' | 'added' | 'deleted' | 'untracked';
+
+/** Git diff 解析出的单个连续改动行区间（1-based 闭区间） */
+export interface GitChangedRange {
+  /** 新文件视角下的起始行号（>= 1） */
+  startLine: number;
+  /** 新文件视角下的结束行号（>= startLine） */
+  endLine: number;
+  /** 可选：变更前旧文件起始行号（用于删除 hunk 或行偏移回溯） */
+  oldStartLine?: number;
+  /** 可选：变更前旧文件结束行号 */
+  oldEndLine?: number;
+}
+
+/** 单个改动源码文件及其局部改动区间与波及对象索引 */
+export interface GitChangedFileImpact {
+  /** 相对于工作区的 POSIX 路径（组合项目带 `<alias>/` 前缀） */
+  filePath: string;
+  /** Git 变更状态 */
+  status: GitFileChangeStatus;
+  /** 精确改动行区间列表 */
+  ranges: GitChangedRange[];
+  /** 组合项目所属成员别名（单仓省略） */
+  memberAlias?: string;
+  /** 该文件内直接受改动区间命中的符号 UID 列表 */
+  affectedSymbolUids?: string[];
+  /** 该文件关联到的受影响功能路线 ID 列表 */
+  affectedFlowIds?: string[];
+}
+
+/** Git 改动直接命中的符号及其 1~2 跳上游调用方 */
+export interface GitAffectedSymbolImpact {
+  uid: string;
+  name: string;
+  kind: string;
+  filePath: string;
+  startLine?: number;
+  endLine?: number;
+  /** 命中原因说明 */
+  reason: string;
+  /** 1~2 跳上游调用方清单 */
+  callers: Array<{
+    uid?: string;
+    name: string;
+    kind?: string;
+    filePath?: string;
+    startLine?: number;
+    hop: 1 | 2;
+  }>;
+  /** 关联受波及的路由标识列表 */
+  impactedRoutes?: string[];
+}
+
+/** 受 Git 改动直接或间接波及的前后端接口路由 */
+export interface GitAffectedRouteImpact {
+  route: string;
+  handler: string;
+  method?: string;
+  fnName?: string;
+  line?: number;
+  routeKind?: 'backend_route' | 'frontend_api';
+  framework?: string;
+  pairedBackendRoute?: string;
+  pairedFrontendApis?: Array<{
+    route: string;
+    handler: string;
+    fnName?: string;
+    line?: number;
+  }>;
+  /** 波及该路由的原因说明 */
+  reasons: string[];
+  /** 关联命中的改动或上游符号名称 */
+  matchedSymbols?: string[];
+}
+
+/** 受 Git 改动波及的功能路线卡片及其具体命中步骤 */
+export interface GitAffectedFlowImpact {
+  flowId: string;
+  title: string;
+  domainPath: string[];
+  detailLevel: BusinessFlowDetailLevel;
+  triggerKind?: BusinessTriggerKind;
+  matchedStepIds: string[];
+  matchedStepTitles?: string[];
+  matchedFiles: string[];
+  reasons: string[];
+}
+
+/** 受 Git 改动波及的业务主线节点详情 */
+export interface GitAffectedJourneyNode {
+  nodeId: string;
+  title: string;
+  laneId: string;
+  linkedFlowIds?: string[];
+  matchedFiles?: string[];
+}
+
+/** 受 Git 改动波及的整体业务路线 */
+export interface GitAffectedJourneyImpact {
+  journeyId: string;
+  title: string;
+  category: BusinessJourneyCategory;
+  entityName?: string;
+  matchedNodeIds: string[];
+  matchedNodes: GitAffectedJourneyNode[];
+  linkedFlowIds: string[];
+  reasons: string[];
+}
+
+/** Git 改动影响面雷达完整分析结果 */
+export interface GitImpactResult {
+  repoPath: string;
+  isGitRepo: boolean;
+  mode: GitImpactMode;
+  /** 实际使用的对比基准分支（mode 为 base_branch 时返回） */
+  baseRef?: string;
+  /** 各维度影响面数量汇总 */
+  summary: {
+    changedFiles: number;
+    affectedSymbols: number;
+    affectedRoutes: number;
+    affectedFlows: number;
+    affectedJourneys: number;
+  };
+  changedFiles: GitChangedFileImpact[];
+  affectedSymbols: GitAffectedSymbolImpact[];
+  affectedRoutes: GitAffectedRouteImpact[];
+  affectedFlows: GitAffectedFlowImpact[];
+  affectedJourneys: GitAffectedJourneyImpact[];
+  /** 非阻塞告警或降级说明（如非 Git 目录、单提交仓库、未建索引或大 diff 截断） */
+  warnings?: string[];
+  /** 是否因文件或符号数量触达上限而截断 */
+  truncated?: boolean;
 }
