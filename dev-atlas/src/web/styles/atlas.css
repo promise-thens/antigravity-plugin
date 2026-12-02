@@ -35,24 +35,37 @@
   flex-direction: column;
   gap: 8px;
   border-bottom: 1px solid var(--border-subtle);
+  container-type: inline-size;
+  container-name: atlas-sidebar-top;
 }
 
 .atlas-seg {
   display: grid;
-  /* 三栏等分切换：项目文件 / 接口路由 / 符号搜索 */
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* 四栏自适应分段：项目文件 / 接口路由 / 符号搜索 / Git 改动（含计数角标） */
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 2px;
   padding: 2px;
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
 }
 
+/* 当 Git 改动角标显露时，动态为第 4 分段预留完整计数空间，防止窄侧边栏挤压文字 */
+.atlas-seg:has(.git-impact-badge:not([hidden])) {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(max-content, 1.32fr);
+}
+
 .atlas-seg-btn {
-  height: 26px;
-  padding: 0 2px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  height: 27px;
+  padding: 0 4px;
   border: none;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
   font-size: 11.5px;
   font-weight: 600;
@@ -61,12 +74,83 @@
   overflow: hidden;
   text-overflow: ellipsis;
   cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.atlas-seg-btn:hover:not(.active) {
+  color: var(--fg-primary);
+  background: color-mix(in oklab, var(--bg-chrome) 52%, transparent);
 }
 
 .atlas-seg-btn.active {
   background: var(--bg-chrome);
   color: var(--fg-accent);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  box-shadow: var(--card-shadow-sm);
+}
+
+.atlas-seg-btn.active::after {
+  content: "";
+  position: absolute;
+  inset: auto 8px 1px;
+  border-block-end: 2px solid var(--fg-accent);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+@media (forced-colors: active) {
+  .atlas-seg-btn.active::after {
+    border-block-end-color: Highlight;
+  }
+}
+
+.atlas-seg-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-impact-badge[hidden] {
+  display: none;
+}
+
+.git-impact-badge:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--bg-warning-soft);
+  border: 1px solid var(--bd-warning-soft);
+  color: var(--fg-warning);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.atlas-seg-btn.active .git-impact-badge:not([hidden]) {
+  background: var(--bg-accent-soft);
+  border-color: var(--bd-accent-soft);
+  color: var(--fg-accent);
+}
+
+/* 在 240px~265px 极窄侧边栏下优雅收紧字体与内边距，保证 4 分段与角标永不换行、不截断 */
+@container atlas-sidebar-top (max-width: 262px) {
+  .atlas-seg-btn {
+    font-size: 10.5px;
+    padding: 0 3px;
+    gap: 2px;
+  }
+  .git-impact-badge:not([hidden]) {
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3.5px;
+    font-size: 9px;
+  }
 }
 
 .atlas-search-wrap {
@@ -80,6 +164,16 @@
   gap: 8px;
   font-size: 11.5px;
   color: var(--fg-secondary);
+}
+
+/* Git 雷达分段下隐藏仅用于目录树/符号搜索的复选框，把垂直空间让给影响面内容 */
+.atlas-sidebar.is-git-mode .atlas-filter-row .chk-label {
+  display: none;
+}
+
+.atlas-sidebar.is-git-mode .atlas-filter-row {
+  justify-content: flex-start;
+  min-height: 18px;
 }
 
 .chk-label {
@@ -276,24 +370,24 @@
 }
 
 .http-pill.m-get {
-  background: rgba(16, 185, 129, 0.14);
-  color: #059669;
+  background: var(--bg-success-soft);
+  color: var(--fg-success);
 }
 
 .http-pill.m-post {
-  background: rgba(37, 99, 235, 0.14);
-  color: #2563eb;
+  background: var(--bg-accent-soft);
+  color: var(--fg-accent);
 }
 
 .http-pill.m-put,
 .http-pill.m-patch {
-  background: rgba(245, 158, 11, 0.16);
-  color: #d97706;
+  background: var(--bg-warning-soft);
+  color: var(--fg-warning);
 }
 
 .http-pill.m-delete {
-  background: rgba(239, 68, 68, 0.14);
-  color: #dc2626;
+  background: var(--bg-danger-soft);
+  color: var(--fg-danger);
 }
 
 /* ==================== 画布面板（n8n / FigJam 点阵工作台） ==================== */
@@ -316,7 +410,7 @@
   flex-wrap: wrap;
   row-gap: 8px;
   column-gap: 12px;
-  background: color-mix(in srgb, var(--bg-chrome) 88%, transparent);
+  background: color-mix(in oklab, var(--bg-chrome) 88%, transparent);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -374,7 +468,7 @@
   padding: 0 8px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--bg-subtle) 86%, transparent);
+  background: color-mix(in oklab, var(--bg-subtle) 86%, transparent);
   color: var(--fg-secondary);
   font-size: 11px;
   font-weight: 600;
@@ -405,8 +499,8 @@
 }
 
 .live-watch-pill.is-active-burst {
-  border-color: color-mix(in srgb, var(--fg-accent) 36%, transparent);
-  background: color-mix(in srgb, var(--fg-accent) 11%, transparent);
+  border-color: var(--bd-accent-soft);
+  background: var(--bg-accent-soft);
   color: var(--fg-accent);
 }
 
@@ -438,8 +532,8 @@
 }
 
 .live-watch-pill.is-synced {
-  border-color: color-mix(in srgb, var(--fg-success) 44%, transparent);
-  background: color-mix(in srgb, var(--fg-success) 14%, transparent);
+  border-color: var(--bd-success-soft);
+  background: var(--bg-success-soft);
   color: var(--fg-success);
 }
 
@@ -597,7 +691,7 @@
   padding: 0 9px 0 29px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--bg-chrome) 88%, transparent);
+  background: color-mix(in oklab, var(--bg-chrome) 88%, transparent);
   backdrop-filter: blur(12px) saturate(150%);
   color: var(--fg-primary);
   font-size: 12px;
@@ -612,7 +706,7 @@
 
 .node-finder input:hover,
 .biz-node-finder input:hover {
-  border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--border-strong));
+  border-color: color-mix(in oklab, var(--fg-accent) 42%, var(--border-strong));
 }
 
 .node-finder input:focus,
@@ -638,7 +732,7 @@
   overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--bg-chrome) 94%, transparent);
+  background: color-mix(in oklab, var(--bg-chrome) 94%, transparent);
   backdrop-filter: blur(16px) saturate(160%);
   box-shadow: var(--card-shadow-lg);
   transform-origin: top right;
@@ -674,7 +768,7 @@
   gap: 6px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--bg-elevated) 72%, transparent);
+  background: color-mix(in oklab, var(--bg-elevated) 72%, transparent);
   color: var(--fg-secondary);
   font-size: 11px;
   font-weight: 500;
@@ -776,8 +870,8 @@
 }
 
 .node-finder-option[aria-selected="true"] .node-finder-option-badge {
-  border-color: color-mix(in srgb, var(--fg-accent) 35%, transparent);
-  background: color-mix(in srgb, var(--fg-accent) 14%, transparent);
+  border-color: var(--bd-accent-soft);
+  background: var(--bg-accent-soft);
   color: var(--fg-accent);
 }
 
@@ -814,7 +908,7 @@
   display: grid;
   place-items: center;
   padding: 24px;
-  background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+  background: color-mix(in oklab, var(--bg-canvas) 82%, transparent);
 }
 
 .canvas-loading-card {
@@ -1070,9 +1164,9 @@
 }
 
 .stack-cross-pill {
-  color: #d97706;
-  border-color: rgba(217, 119, 6, 0.3);
-  background: rgba(245, 158, 11, 0.1);
+  color: var(--fg-warning);
+  border-color: var(--bd-warning-soft);
+  background: var(--bg-warning-soft);
 }
 
 .stack-card {
@@ -1133,6 +1227,7 @@
 .stack-card-title {
   font-size: 13.5px;
   font-weight: 700;
+  overflow-wrap: anywhere;
 }
 
 .stack-role-pill {
@@ -1245,7 +1340,7 @@
 }
 
 .code-line.is-method-line {
-  background: color-mix(in srgb, var(--fg-accent) 6%, transparent);
+  background: color-mix(in oklab, var(--fg-accent) 6%, transparent);
 }
 
 .code-line.is-highlight-line {
@@ -1354,7 +1449,8 @@
   border: 1px solid var(--border-subtle);
   background: var(--bg-editor);
   font-size: 12.5px;
-  outline: none;
+  outline: 2px solid transparent;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .field-label input:focus,
@@ -1566,8 +1662,9 @@
   border-radius: 4px;
   font-size: 10px;
   font-weight: 700;
-  background: rgba(139, 92, 246, 0.14);
-  color: #7c3aed;
+  background: var(--bg-purple-soft);
+  border: 1px solid var(--bd-purple-soft);
+  color: var(--fg-purple);
   flex-shrink: 0;
 }
 
@@ -1576,7 +1673,7 @@
   border-radius: 4px;
   font-size: 10px;
   font-weight: 700;
-  background: rgba(217, 119, 6, 0.16);
+  background: var(--bg-warning-soft);
   color: var(--fg-warning);
   flex-shrink: 0;
 }
@@ -1592,24 +1689,24 @@
 }
 
 .trigger-pill.t-ui {
-  background: rgba(16, 185, 129, 0.14);
+  background: var(--bg-success-soft);
   color: var(--fg-success);
 }
 
 .trigger-pill.t-api {
-  background: rgba(37, 99, 235, 0.14);
+  background: var(--bg-accent-soft);
   color: var(--fg-accent);
 }
 
 .trigger-pill.t-cron {
-  background: rgba(245, 158, 11, 0.16);
+  background: var(--bg-warning-soft);
   color: var(--fg-warning);
 }
 
 .trigger-pill.t-event,
 .trigger-pill.t-webhook {
-  background: rgba(139, 92, 246, 0.14);
-  color: #8b5cf6;
+  background: var(--bg-purple-soft);
+  color: var(--fg-purple);
 }
 
 .linked-biz-list {
@@ -1764,7 +1861,7 @@
 }
 
 .mm-kind-root .mm-node-sub {
-  fill: color-mix(in srgb, var(--fg-on-accent) 82%, transparent);
+  fill: color-mix(in oklab, var(--fg-on-accent) 82%, transparent);
   font-size: 11px;
 }
 
@@ -1867,12 +1964,12 @@
 }
 
 .mm-badge-formula .mm-badge-bg {
-  fill: rgba(124, 58, 237, 0.12);
-  stroke: rgba(124, 58, 237, 0.28);
+  fill: var(--bg-purple-soft);
+  stroke: var(--bd-purple-soft);
 }
 
 .mm-badge-formula .mm-badge-text {
-  fill: #7c3aed;
+  fill: var(--fg-purple);
 }
 
 .mm-badge-data .mm-badge-bg {
@@ -1922,7 +2019,7 @@
 
 .mm-node.is-outline .mm-card {
   stroke-dasharray: 5 3;
-  stroke: color-mix(in srgb, var(--fg-accent) 42%, var(--node-card-stroke));
+  stroke: color-mix(in oklab, var(--fg-accent) 42%, var(--node-card-stroke));
 }
 
 .mm-kind-flow.is-outline .mm-flow-stripe {
@@ -1956,14 +2053,14 @@
 /* 相邻步骤竖向顺序引导连线与箭头 */
 .mm-step-seq-line {
   fill: none;
-  stroke: color-mix(in srgb, var(--fg-accent) 45%, transparent);
+  stroke: color-mix(in oklab, var(--fg-accent) 45%, transparent);
   stroke-width: 1.4;
   stroke-dasharray: 3 2.5;
 }
 
 .mm-step-seq-arrow {
   fill: none;
-  stroke: color-mix(in srgb, var(--fg-accent) 70%, transparent);
+  stroke: color-mix(in oklab, var(--fg-accent) 70%, transparent);
   stroke-width: 1.4;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -2052,6 +2149,7 @@
   font-weight: 700;
   line-height: 1.35;
   color: var(--fg-primary);
+  overflow-wrap: anywhere;
 }
 
 .biz-read-actions {
@@ -2320,9 +2418,9 @@
 .biz-formula-box {
   padding: 8px 10px;
   border-radius: var(--radius-sm);
-  border: 1px solid rgba(124, 58, 237, 0.25);
-  border-left: 3px solid #7c3aed;
-  background: rgba(124, 58, 237, 0.06);
+  border: 1px solid var(--bd-purple-soft);
+  border-left: 3px solid var(--fg-purple);
+  background: var(--bg-purple-soft);
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.55;
@@ -2429,12 +2527,12 @@
 
 .toolbar-btn.is-accent-btn {
   color: var(--fg-accent);
-  border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--border-subtle));
-  background: color-mix(in srgb, var(--fg-accent) 10%, transparent);
+  border-color: color-mix(in oklab, var(--fg-accent) 42%, var(--border-subtle));
+  background: color-mix(in oklab, var(--fg-accent) 10%, transparent);
 }
 
 .toolbar-btn.is-accent-btn:hover {
-  background: color-mix(in srgb, var(--fg-accent) 18%, transparent);
+  background: color-mix(in oklab, var(--fg-accent) 18%, transparent);
 }
 
 /* 原生 <progress> 业务覆盖率进度条（独立声明 WebKit 与 Gecko 伪元素避免浏览器整条忽略） */
@@ -2498,12 +2596,12 @@
   font-size: 10px;
   font-weight: 600;
   color: var(--fg-accent);
-  background: color-mix(in srgb, var(--fg-accent) 11%, transparent);
+  background: color-mix(in oklab, var(--fg-accent) 11%, transparent);
 }
 
 .biz-tree-progress.is-complete {
   color: var(--fg-success);
-  background: color-mix(in srgb, var(--fg-success) 13%, transparent);
+  background: color-mix(in oklab, var(--fg-success) 13%, transparent);
 }
 
 .biz-tree-outline-tag {
@@ -2513,8 +2611,8 @@
   font-size: 10px;
   font-weight: 600;
   color: var(--fg-accent);
-  background: color-mix(in srgb, var(--fg-accent) 11%, transparent);
-  border: 1px dashed color-mix(in srgb, var(--fg-accent) 40%, transparent);
+  background: color-mix(in oklab, var(--fg-accent) 11%, transparent);
+  border: 1px dashed color-mix(in oklab, var(--fg-accent) 40%, transparent);
 }
 
 .atlas-tree-leaf.is-outline {
@@ -2524,9 +2622,9 @@
 .biz-outline-banner {
   padding: 9px 10px;
   border-radius: var(--radius-sm);
-  border: 1px dashed color-mix(in srgb, var(--fg-accent) 45%, transparent);
+  border: 1px dashed color-mix(in oklab, var(--fg-accent) 45%, transparent);
   border-left: 3px solid var(--fg-accent);
-  background: color-mix(in srgb, var(--fg-accent) 8%, transparent);
+  background: color-mix(in oklab, var(--fg-accent) 8%, transparent);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2725,10 +2823,10 @@
   fill: var(--fg-accent);
 }
 .swim-node-badge.is-code .swim-node-badge-bg {
-  fill: rgba(14, 165, 233, 0.14);
+  fill: color-mix(in oklab, var(--fg-cyan) 14%, transparent);
 }
 .swim-node-badge.is-code .swim-node-badge-text {
-  fill: #0284c7;
+  fill: var(--fg-cyan);
 }
 .swim-node-badge.is-manual .swim-node-badge-bg {
   fill: var(--bg-subtle);
@@ -2897,25 +2995,16 @@
 }
 
 .journey-cat-badge.cat-main_flow {
-  background: rgba(37, 99, 235, 0.12);
+  background: var(--bg-accent-soft);
   color: var(--fg-accent);
 }
 .journey-cat-badge.cat-entity_lifecycle {
-  background: rgba(16, 185, 129, 0.14);
+  background: var(--bg-success-soft);
   color: var(--fg-success);
 }
 .journey-cat-badge.cat-role_journey {
-  background: rgba(139, 92, 246, 0.14);
-  color: #7c3aed;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .journey-cat-badge.cat-role_journey {
-    color: #c4b5fd;
-  }
-}
-:root[data-theme="dark"] .journey-cat-badge.cat-role_journey {
-  color: #c4b5fd;
+  background: var(--bg-purple-soft);
+  color: var(--fg-purple);
 }
 
 .journey-meta-chip {
@@ -3139,4 +3228,947 @@
   font-size: 12.5px;
   color: var(--fg-primary);
   cursor: pointer;
+}
+
+/* ==================== P3-3 Git 改动影响面雷达面板 ==================== */
+.git-impact-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.git-radar-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.git-mode-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.git-mode-seg {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.git-mode-btn {
+  height: 24px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: background 0.13s ease, color 0.13s ease, box-shadow 0.13s ease;
+}
+
+.git-mode-btn:hover:not(.is-active) {
+  color: var(--fg-primary);
+}
+
+.git-mode-btn.is-active {
+  background: var(--bg-chrome);
+  color: var(--fg-accent);
+  box-shadow: var(--card-shadow-sm);
+}
+
+.git-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+  color: var(--fg-secondary);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.git-refresh-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--fg-accent);
+}
+
+.git-refresh-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .git-refresh-btn.is-spinning .ui-icon {
+    animation: atlas-loading 0.9s linear infinite;
+  }
+}
+
+.git-branch-bar[hidden],
+.git-baseref-chip[hidden],
+.git-ai-bar[hidden],
+.git-ai-send-btn[hidden] {
+  display: none;
+}
+
+.git-branch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.git-branch-input {
+  flex: 1;
+  min-width: 110px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-editor);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-primary);
+  outline: 2px solid transparent;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.git-branch-input:focus {
+  border-color: var(--fg-accent);
+  box-shadow: 0 0 0 2px var(--ring-focus);
+}
+
+.git-branch-apply {
+  height: 26px;
+  padding: 0 9px;
+}
+
+.git-baseref-chip {
+  flex-basis: 100%;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--bg-accent-soft);
+  color: var(--fg-accent);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-ai-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.git-ai-review-btn {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in oklab, var(--fg-accent) 45%, transparent);
+  border-radius: var(--radius-sm);
+  background: linear-gradient(
+    135deg,
+    var(--fg-accent),
+    color-mix(in oklab, var(--fg-accent) 82%, var(--fg-purple))
+  );
+  color: var(--fg-on-accent);
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  box-shadow: var(--card-shadow-sm);
+  transition: filter 0.14s ease, transform 0.1s ease, box-shadow 0.14s ease;
+}
+
+.git-ai-review-btn:hover:not(:disabled) {
+  filter: brightness(1.06);
+  box-shadow: var(--card-shadow);
+}
+
+.git-ai-review-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.git-ai-send-btn,
+.git-ai-copy-btn {
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.git-ai-send-btn:hover,
+.git-ai-copy-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--fg-primary);
+}
+
+.git-ai-send-btn {
+  color: var(--fg-accent);
+  border-color: var(--bd-accent-soft);
+  background: var(--bg-accent-soft);
+}
+
+.git-ai-send-btn:hover {
+  background: color-mix(in oklab, var(--fg-accent) 20%, transparent);
+  color: var(--fg-accent);
+}
+
+.git-radar-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+/* 5 维影响面数字概览条 */
+.git-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.git-stat-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 6px 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease;
+}
+
+.git-stat-cell:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-chrome);
+  transform: translateY(-1px);
+}
+
+.git-stat-num {
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+
+.git-stat-label {
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.git-stat-cell.is-nonzero {
+  color: var(--fg-primary);
+  background: var(--bg-chrome);
+}
+
+.git-stat-cell.is-nonzero.tone-accent {
+  border-color: var(--bd-accent-soft);
+  color: var(--fg-accent);
+}
+.git-stat-cell.is-nonzero.tone-purple {
+  border-color: var(--bd-purple-soft);
+  color: var(--fg-purple);
+}
+.git-stat-cell.is-nonzero.tone-teal {
+  border-color: var(--bd-teal-soft);
+  color: var(--fg-teal);
+}
+.git-stat-cell.is-nonzero.tone-amber {
+  border-color: var(--bd-warning-soft);
+  color: var(--fg-warning);
+}
+
+/* 警告与降级提示条 */
+.git-warnings-box {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--bd-warning-soft);
+  border-left: 3px solid var(--fg-warning);
+  background: var(--bg-warning-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.git-warnings-head {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--fg-warning);
+}
+
+.git-warnings-list {
+  margin: 0;
+  padding-left: 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* 三层折叠分组卡片 */
+.git-layers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.git-layer-card {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.git-layer-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+  user-select: none;
+  background: color-mix(in oklab, var(--bg-chrome) 70%, var(--bg-elevated));
+  transition: background 0.13s ease;
+}
+
+.git-layer-summary::-webkit-details-marker {
+  display: none;
+}
+
+.git-layer-summary:hover {
+  background: var(--bg-hover);
+}
+
+.git-layer-card[open] > .git-layer-summary {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.git-layer-card[open] > .git-layer-summary .atlas-tree-chevron {
+  transform: rotate(90deg);
+}
+
+.git-layer-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-layer-count {
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--fg-muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.git-layer-count.has-items {
+  background: var(--bg-accent-soft);
+  color: var(--fg-accent);
+}
+
+.git-layer-body {
+  padding: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.git-subsection-label {
+  padding: 2px 3px 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--fg-muted);
+  letter-spacing: 0.02em;
+}
+
+.git-sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.git-layer-empty {
+  padding: 10px 8px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+
+/* 第一层：改动文件行 */
+.git-file-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease, box-shadow 0.14s ease;
+}
+
+.git-file-row:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--card-shadow-sm);
+  transform: translateY(-1px);
+}
+
+.git-file-row.is-selected {
+  border-color: var(--fg-accent);
+  background: var(--bg-active-row);
+}
+
+.git-file-row.is-deleted .git-file-name {
+  text-decoration: line-through;
+  color: var(--fg-muted);
+}
+
+.git-status-pill {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+}
+
+.git-status-pill.st-modified {
+  background: var(--bg-accent-soft);
+  border: 1px solid var(--bd-accent-soft);
+  color: var(--fg-accent);
+}
+.git-status-pill.st-added {
+  background: var(--bg-success-soft);
+  border: 1px solid var(--bd-success-soft);
+  color: var(--fg-success);
+}
+.git-status-pill.st-deleted {
+  background: var(--bg-danger-soft);
+  border: 1px solid var(--bd-danger-soft);
+  color: var(--fg-danger);
+}
+.git-status-pill.st-untracked {
+  background: var(--bg-purple-soft);
+  border: 1px solid var(--bd-purple-soft);
+  color: var(--fg-purple);
+}
+
+.git-file-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.git-file-title-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.git-alias-pill {
+  flex-shrink: 0;
+  max-width: 72px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-teal-soft);
+  border: 1px solid var(--bd-teal-soft);
+  color: var(--fg-teal);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-file-name {
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-file-dir {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-ranges-wrap {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.git-range-pill {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+
+.git-range-more {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+
+/* 第一层：受波及符号 & Callers 卡片 */
+.git-symbol-card,
+.git-route-row,
+.git-flow-card,
+.git-journey-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+  text-align: left;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease, box-shadow 0.14s ease;
+}
+
+.git-route-row,
+.git-flow-card {
+  cursor: pointer;
+}
+
+.git-symbol-card:hover,
+.git-route-row:hover,
+.git-flow-card:hover,
+.git-journey-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--card-shadow-sm);
+}
+
+.git-route-row:hover,
+.git-flow-card:hover {
+  transform: translateY(-1px);
+}
+
+.git-symbol-card.is-selected,
+.git-route-row.is-selected,
+.git-flow-card.is-selected {
+  border-color: var(--fg-accent);
+  background: var(--bg-active-row);
+}
+
+.git-symbol-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--fg-primary);
+}
+
+.git-symbol-head:hover .git-symbol-name {
+  color: var(--fg-accent);
+}
+
+.git-symbol-name {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-card-subpath {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-callers-wrap,
+.git-inline-routes,
+.git-step-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.git-caller-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-size: 10.5px;
+  color: var(--fg-secondary);
+}
+
+.git-caller-chip.is-clickable {
+  cursor: pointer;
+}
+
+.git-caller-chip.is-clickable:hover {
+  border-color: var(--fg-accent);
+  background: var(--bg-active-row);
+  color: var(--fg-accent);
+}
+
+.git-hop-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+}
+
+.git-caller-chip.hop-1 .git-hop-tag {
+  background: var(--bg-accent-soft);
+  color: var(--fg-accent);
+}
+
+.git-caller-chip.hop-2 .git-hop-tag {
+  background: var(--bg-purple-soft);
+  color: var(--fg-purple);
+}
+
+.git-caller-name {
+  font-family: var(--font-mono);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-caller-more {
+  font-size: 10px;
+  color: var(--fg-muted);
+}
+
+.git-inline-route-chip {
+  max-width: 100%;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--bd-purple-soft);
+  background: var(--bg-purple-soft);
+  color: var(--fg-purple);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.git-inline-route-chip:hover {
+  filter: brightness(1.06);
+}
+
+/* 第一层：受波及接口路由 */
+.git-route-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  width: 100%;
+}
+
+.git-route-url {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-reason-text {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* 第二层与第三层共用元信息与标题 */
+.git-card-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  width: 100%;
+}
+
+.git-domain-crumb {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-level-pill {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.git-level-pill.is-detailed {
+  background: var(--bg-success-soft);
+  border: 1px solid var(--bd-success-soft);
+  color: var(--fg-success);
+}
+
+.git-level-pill.is-outline {
+  background: var(--bg-accent-soft);
+  border: 1px dashed var(--bd-accent-soft);
+  color: var(--fg-accent);
+}
+
+.git-card-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--fg-primary);
+  overflow-wrap: anywhere;
+}
+
+.git-step-chip {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  color: var(--fg-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 第三层：业务主线头部与独立可点击命中环节 */
+.git-journey-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.git-journey-head:hover .git-card-title {
+  color: var(--fg-accent);
+}
+
+.git-jump-hint {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--fg-accent);
+}
+
+.git-journey-nodes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.git-journey-node-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--fg-primary);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.13s ease, background 0.13s ease;
+}
+
+.git-journey-node-btn:hover {
+  border-color: var(--fg-accent);
+  background: var(--bg-active-row);
+}
+
+.git-journey-node-btn.is-selected {
+  border-color: var(--fg-accent);
+  background: var(--bg-active-row);
+  color: var(--fg-accent);
+}
+
+.git-journey-node-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.git-node-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-warning);
+  flex-shrink: 0;
+}
+
+.git-journey-node-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-journey-node-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+
+/* 空状态与降级提示卡片 */
+.git-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 7px;
+  padding: 18px 14px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-strong);
+  background: color-mix(in oklab, var(--bg-elevated) 76%, var(--bg-chrome));
+}
+
+.git-empty-card.is-loading {
+  flex-direction: row;
+  justify-content: center;
+  border-style: solid;
+  padding: 14px 12px;
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+
+.git-empty-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg-primary);
+}
+
+.git-empty-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg-secondary);
+}
+
+.git-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 2px;
 }

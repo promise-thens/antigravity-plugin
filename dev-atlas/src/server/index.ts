@@ -121,8 +121,8 @@ async function main() {
   const engine = new EngineService(flowStore, store);
 
   const server = new Server(
-    // 同步声明 Dev Atlas v1.5.6 服务版本号
-    { name: 'dev-atlas', version: '1.5.6' },
+    // 同步声明 Dev Atlas v1.7.0 服务版本号
+    { name: 'dev-atlas', version: '1.7.0' },
     { capabilities: { tools: {}, resources: {} } },
   );
 

@@ -132,8 +132,8 @@ export interface OpenWorkspaceResult {
 // 代码调用路线 & 业务路线协议类型
 // ============================================================================
 
-/** 代码视图左侧入口浏览模式（'processes' 仅保留用于历史工具调用参数兼容，UI 侧会映射至 'files'） */
-export type CodeBrowseMode = 'files' | 'processes' | 'routes' | 'symbols';
+/** 代码视图左侧入口浏览模式（'processes' 仅保留用于历史工具调用参数兼容，UI 侧会映射至 'files'，'git' 对应 Git 改动影响面雷达） */
+export type CodeBrowseMode = 'files' | 'processes' | 'routes' | 'symbols' | 'git';
 
 /** 符号调用图展示范围：实时多步执行流 / 1 跳上下游影响 */
 export type SymbolGraphViewMode = 'trace' | 'neighborhood';
@@ -228,7 +228,7 @@ export interface RouteSummary {
   line?: number;
   /** 归一化后的请求路径（参数统一占位为 {param}，用于跨端自动配对） */
   normalizedPath?: string;
-  /** 识别出的路由来源框架（spring / express / frontend_api / gitnexus 等） */
+  /** 识别出的路由来源框架（spring / express / nestjs / nextjs / nuxt / fastapi / flask / gin / echo / frontend_api / gitnexus 等） */
   framework?: 'spring' | 'express' | 'frontend_api' | 'gitnexus' | string;
   /** 前端 API 配对命中的后端路由标识 */
   pairedBackendRoute?: string;
@@ -550,7 +550,7 @@ export interface BackgroundEntry {
   trigger: string;
   filePath: string;
   line: number;
-  /** 识别出的后台任务或监听框架（如 spring / xxl-job / quartz / express_node） */
+  /** 识别出的后台任务或监听框架（如 spring / xxl-job / quartz / express_node / nestjs / celery / apscheduler / robfig/cron） */
   framework: 'spring' | 'xxl-job' | 'quartz' | 'express_node' | string;
 }
 
@@ -583,12 +583,15 @@ export interface CrossEndRoutePair {
   matchKind: 'exact' | 'suffix_prefix_stripped' | 'frontend_only' | 'backend_only';
 }
 
+/** 仓库高密度元数据文件类别 */
+export type MetadataFileKind = 'openapi' | 'schema' | 'sql' | 'mapper' | 'router';
+
 /** 仓库高密度元数据文件条目（供 AI 梳理快速定位路由表、契约与数据模型，减少盲扫 Token） */
 export interface MetadataFileEntry {
   /** 相对于工作区根路径的 POSIX 相对路径（组合项目带 `<alias>/` 前缀） */
   path: string;
   /** 元数据文件类型分类 */
-  kind: 'openapi' | 'schema' | 'sql' | 'mapper' | 'router';
+  kind: MetadataFileKind;
   /** 可选展示标签 */
   label?: string;
 }

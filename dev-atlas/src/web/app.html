@@ -262,13 +262,17 @@
       <!-- ==================== 视角二：代码路线 ==================== -->
       <section id="view-code" class="view-panel" data-tab-panel="code" hidden>
         <div id="code-workspace" class="atlas-workspace">
-          <!-- 左栏：目录树形式的项目文件 / 接口路由 / 符号搜索 -->
+          <!-- 左栏：目录树形式的项目文件 / 接口路由 / 符号搜索 / Git 改动影响面雷达 -->
           <aside id="code-sidebar" class="atlas-sidebar">
             <div class="atlas-sidebar-top">
-              <div class="atlas-seg">
-                <button type="button" class="atlas-seg-btn active" data-mode="files">项目文件</button>
-                <button type="button" class="atlas-seg-btn" data-mode="routes">接口路由</button>
-                <button type="button" class="atlas-seg-btn" data-mode="symbols">符号搜索</button>
+              <div class="atlas-seg" role="tablist" aria-label="代码路线浏览维度">
+                <button type="button" role="tab" class="atlas-seg-btn active" data-mode="files" aria-selected="true" tabindex="0">项目文件</button>
+                <button type="button" role="tab" class="atlas-seg-btn" data-mode="routes" aria-selected="false" tabindex="-1">接口路由</button>
+                <button type="button" role="tab" class="atlas-seg-btn" data-mode="symbols" aria-selected="false" tabindex="-1">符号搜索</button>
+                <button type="button" role="tab" class="atlas-seg-btn atlas-seg-git" data-mode="git" aria-selected="false" tabindex="-1" title="Git 改动影响面雷达（波及文件 / 符号调用链 / 路由 / 功能 / 业务主线）">
+                  <span class="atlas-seg-label">Git 改动</span>
+                  <span id="code-git-badge" class="git-impact-badge" hidden>0</span>
+                </button>
               </div>
 
               <div class="atlas-search-wrap">

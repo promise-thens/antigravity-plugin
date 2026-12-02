@@ -26,6 +26,23 @@
   --fg-danger: #dc2626;
   --fg-success: #16a34a;
   --fg-warning: #d97706;
+  --fg-purple: #7c3aed;
+  --fg-teal: #0f766e;
+  --fg-cyan: #0284c7;
+
+  /* 语义化柔和状态底色与描边（浅/深双主题通透对比度对齐） */
+  --bg-accent-soft: rgba(37, 99, 235, 0.11);
+  --bd-accent-soft: rgba(37, 99, 235, 0.28);
+  --bg-success-soft: rgba(22, 163, 74, 0.11);
+  --bd-success-soft: rgba(22, 163, 74, 0.28);
+  --bg-warning-soft: rgba(217, 119, 6, 0.12);
+  --bd-warning-soft: rgba(217, 119, 6, 0.34);
+  --bg-danger-soft: rgba(220, 38, 38, 0.11);
+  --bd-danger-soft: rgba(220, 38, 38, 0.28);
+  --bg-purple-soft: rgba(124, 58, 237, 0.11);
+  --bd-purple-soft: rgba(124, 58, 237, 0.28);
+  --bg-teal-soft: rgba(15, 118, 110, 0.11);
+  --bd-teal-soft: rgba(15, 118, 110, 0.28);
 
   --border-subtle: rgba(15, 23, 42, 0.09);
   --border-strong: rgba(15, 23, 42, 0.16);
@@ -35,6 +52,7 @@
   --bd-warning: rgba(217, 119, 6, 0.45);
   --ring-focus: rgba(37, 99, 235, 0.25);
 
+  --card-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
   --card-shadow: 0 4px 14px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.05);
   --card-shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
   --canvas-dot: rgba(100, 116, 139, 0.24);
@@ -139,6 +157,22 @@
     --fg-danger: #f87171;
     --fg-success: #4ade80;
     --fg-warning: #fbbf24;
+    --fg-purple: #c4b5fd;
+    --fg-teal: #5eead4;
+    --fg-cyan: #38bdf8;
+
+    --bg-accent-soft: rgba(96, 165, 250, 0.16);
+    --bd-accent-soft: rgba(96, 165, 250, 0.36);
+    --bg-success-soft: rgba(74, 222, 128, 0.14);
+    --bd-success-soft: rgba(74, 222, 128, 0.34);
+    --bg-warning-soft: rgba(251, 191, 36, 0.16);
+    --bd-warning-soft: rgba(251, 191, 36, 0.4);
+    --bg-danger-soft: rgba(248, 113, 113, 0.16);
+    --bd-danger-soft: rgba(248, 113, 113, 0.36);
+    --bg-purple-soft: rgba(196, 181, 253, 0.16);
+    --bd-purple-soft: rgba(196, 181, 253, 0.36);
+    --bg-teal-soft: rgba(94, 234, 212, 0.14);
+    --bd-teal-soft: rgba(94, 234, 212, 0.34);
 
     --border-subtle: rgba(255, 255, 255, 0.09);
     --border-strong: rgba(255, 255, 255, 0.17);
@@ -148,6 +182,7 @@
     --bd-warning: rgba(251, 191, 36, 0.55);
     --ring-focus: rgba(96, 165, 250, 0.28);
 
+    --card-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.28);
     --card-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
     --card-shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.5);
     --canvas-dot: rgba(148, 163, 184, 0.16);
@@ -211,6 +246,22 @@
   --fg-danger: #f87171;
   --fg-success: #4ade80;
   --fg-warning: #fbbf24;
+  --fg-purple: #c4b5fd;
+  --fg-teal: #5eead4;
+  --fg-cyan: #38bdf8;
+
+  --bg-accent-soft: rgba(96, 165, 250, 0.16);
+  --bd-accent-soft: rgba(96, 165, 250, 0.36);
+  --bg-success-soft: rgba(74, 222, 128, 0.14);
+  --bd-success-soft: rgba(74, 222, 128, 0.34);
+  --bg-warning-soft: rgba(251, 191, 36, 0.16);
+  --bd-warning-soft: rgba(251, 191, 36, 0.4);
+  --bg-danger-soft: rgba(248, 113, 113, 0.16);
+  --bd-danger-soft: rgba(248, 113, 113, 0.36);
+  --bg-purple-soft: rgba(196, 181, 253, 0.16);
+  --bd-purple-soft: rgba(196, 181, 253, 0.36);
+  --bg-teal-soft: rgba(94, 234, 212, 0.14);
+  --bd-teal-soft: rgba(94, 234, 212, 0.34);
 
   --border-subtle: rgba(255, 255, 255, 0.09);
   --border-strong: rgba(255, 255, 255, 0.17);
@@ -220,6 +271,7 @@
   --bd-warning: rgba(251, 191, 36, 0.55);
   --ring-focus: rgba(96, 165, 250, 0.28);
 
+  --card-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.28);
   --card-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
   --card-shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.5);
   --canvas-dot: rgba(148, 163, 184, 0.16);
@@ -291,7 +343,7 @@ body {
   color: inherit;
 }
 
-/* 自定义细滚动条，并提供 @supports not (scrollbar-color: auto) 降级 */
+/* 自定义细滚动条，并提供 @supports not (scrollbar-color: auto) 降级及高对比度适配 */
 .scrollable,
 .tree-container,
 .search-results,
@@ -304,9 +356,22 @@ body {
 .project-grid,
 .conflict-diff,
 .context-list,
-.node-finder-options {
+.node-finder-options,
+.biz-code-snippet-body,
+.journey-flow-picker,
+.scan-log-pre,
+.group-quick-picks,
+.group-folder-list,
+.popover-menu {
   scrollbar-color: var(--scrollbar-thumb) transparent;
   scrollbar-width: thin;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --scrollbar-thumb: var(--fg-secondary);
+    --border-subtle: var(--border-strong);
+  }
 }
 
 @supports not (scrollbar-color: auto) {
@@ -322,7 +387,13 @@ body {
   .project-grid,
   .conflict-diff,
   .context-list,
-  .node-finder-options {
+  .node-finder-options,
+  .biz-code-snippet-body,
+  .journey-flow-picker,
+  .scan-log-pre,
+  .group-quick-picks,
+  .group-folder-list,
+  .popover-menu {
     scrollbar-width: auto;
   }
 
@@ -338,7 +409,13 @@ body {
   .project-grid::-webkit-scrollbar,
   .conflict-diff::-webkit-scrollbar,
   .context-list::-webkit-scrollbar,
-  .node-finder-options::-webkit-scrollbar {
+  .node-finder-options::-webkit-scrollbar,
+  .biz-code-snippet-body::-webkit-scrollbar,
+  .journey-flow-picker::-webkit-scrollbar,
+  .scan-log-pre::-webkit-scrollbar,
+  .group-quick-picks::-webkit-scrollbar,
+  .group-folder-list::-webkit-scrollbar,
+  .popover-menu::-webkit-scrollbar {
     width: 7px;
     height: 7px;
   }
@@ -355,9 +432,62 @@ body {
   .project-grid::-webkit-scrollbar-thumb,
   .conflict-diff::-webkit-scrollbar-thumb,
   .context-list::-webkit-scrollbar-thumb,
-  .node-finder-options::-webkit-scrollbar-thumb {
+  .node-finder-options::-webkit-scrollbar-thumb,
+  .biz-code-snippet-body::-webkit-scrollbar-thumb,
+  .journey-flow-picker::-webkit-scrollbar-thumb,
+  .scan-log-pre::-webkit-scrollbar-thumb,
+  .group-quick-picks::-webkit-scrollbar-thumb,
+  .group-folder-list::-webkit-scrollbar-thumb,
+  .popover-menu::-webkit-scrollbar-thumb {
     background: var(--scrollbar-thumb);
     border-radius: 999px;
+  }
+}
+
+/* 全站统一键盘焦点可见性（遵循 modern-web-guidance :focus-visible 规范） */
+:where(button, a[href], summary, input, textarea, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--fg-accent);
+  outline-offset: 2px;
+}
+
+:where(
+  .atlas-seg-btn,
+  .mode-tab,
+  .view-toggle-btn,
+  .git-mode-btn,
+  .git-file-row,
+  .git-route-row,
+  .git-flow-card,
+  .git-journey-head,
+  .git-journey-node-btn,
+  .git-symbol-head,
+  .atlas-tree-summary,
+  .atlas-tree-leaf,
+  .list-item,
+  .biz-card,
+  .journey-list-item,
+  .sidebar-search input,
+  .atlas-search-wrap input,
+  .git-branch-input
+):focus-visible {
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  :where(button, a[href], summary, input, textarea, select, [tabindex]):focus-visible {
+    outline: 2px solid Highlight;
+  }
+}
+
+/* 尊重系统减少动效偏好，降低或禁用全部非必要过渡与动画 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
@@ -424,12 +554,16 @@ select {
   transition: background 0.14s, border-color 0.14s, transform 0.08s;
 }
 
-.top-action-btn:hover,
-.toolbar-btn:hover,
-.btn-ghost:hover,
-.btn-xs:hover {
+.top-action-btn:hover:not(:disabled),
+.toolbar-btn:hover:not(:disabled),
+.btn-ghost:hover:not(:disabled),
+.btn-xs:hover:not(:disabled) {
   background: var(--bg-hover);
   border-color: var(--border-strong);
+}
+
+:where(.top-action-btn, .toolbar-btn, .btn-primary, .btn-ghost, .btn-danger, .btn-xs, .btn-sm, .icon-btn):active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .btn-primary,
