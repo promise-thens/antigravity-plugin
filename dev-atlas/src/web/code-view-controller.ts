@@ -32,6 +32,7 @@ import type { CanvasExportMeta } from './canvas-viewport.js';
 import { GraphCanvas } from './graph-canvas.js';
 import { renderHighlightedSnippet, renderInlinePreview } from './highlight.js';
 import { createFileIcon, createFolderIcon } from './icons.js';
+import { GitImpactPanel } from './git-impact-panel.js';
 import type { Reference } from './references.js';
 import { StackView } from './stack-view.js';
 
@@ -69,10 +70,18 @@ export interface CodeBrowseExtensionContext {
   keyword: string;
   treeHost: HTMLDivElement;
   catalogCountEl: HTMLSpanElement;
+  activeGroup: WorkspaceGroup | null;
+  currentProject: ProjectInfo | undefined;
   openSymbol: (target: SymbolTarget) => Promise<void>;
   openRoute: (route: string) => Promise<void>;
   openFileInEditor: (relPath: string, line?: number) => Promise<void>;
   jumpToBusinessFlow: (flowId: string, stepId?: string) => void;
+  jumpToBusinessJourney: (journeyId: string, nodeId?: string) => void;
+  switchBrowseMode: (mode: CodeBrowseSlotMode) => void;
+  clearKeyword: () => void;
+  attachReference: (item: Reference) => void;
+  openExportModal: (title: string, markdown: string) => void;
+  showToast: (message: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
 /** 扩展分段处理器接口（Wave 3C 可直接通过 registerBrowseModeExtension 注册） */
@@ -95,6 +104,7 @@ export interface CodeViewHost {
   onOpenFileInEditor: (relPath: string, line?: number) => Promise<void>;
   onAttachReference: (item: Reference) => void;
   jumpToBusinessFlow: (flowId: string, stepId?: string) => void;
+  jumpToBusinessJourney: (journeyId: string, nodeId?: string) => void;
   enterFeatureLiveWatchBurst: () => void;
   openExportModal: (title: string, markdown: string) => void;
   openContextMenu: (target: AtlasContextTarget, ev: MouseEvent) => void;
@@ -141,6 +151,7 @@ export class CodeViewController {
 
   // 预留扩展分段注册表（如 Wave 3C 的 Git 改动分段）
   private readonly modeExtensions = new Map<string, CodeBrowseModeExtension>();
+  private readonly gitImpactPanel: GitImpactPanel;
 
   private readonly atlasTree: AtlasTreeView;
   private readonly codeCanvas: GraphCanvas;
@@ -148,9 +159,11 @@ export class CodeViewController {
 
   // 关键 DOM 引用
   private readonly codeWorkspace = el<HTMLDivElement>('code-workspace');
+  private readonly codeSidebar = el<HTMLElement>('code-sidebar');
   private readonly modeButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>('#view-code .atlas-seg-btn'),
   );
+  private readonly codeGitBadge = document.getElementById('code-git-badge') as HTMLSpanElement | null;
   private readonly codeSearchInput = el<HTMLInputElement>('code-search-input');
   private readonly chkHideVendor = el<HTMLInputElement>('chk-hide-vendor');
   private readonly chkIncludeTests = el<HTMLInputElement>('chk-include-tests');
@@ -251,6 +264,14 @@ export class CodeViewController {
       },
     });
 
+    this.gitImpactPanel = new GitImpactPanel({
+      bridge: this.bridge,
+      badgeEl: this.codeGitBadge,
+      getActiveRepoPath: () => this.host.getActiveRepoPath(),
+      isGitModeActive: () => this.currentMode === 'git',
+    });
+    this.registerBrowseModeExtension('git', this.gitImpactPanel);
+
     this.bindEvents();
     this.syncModeButtons();
   }
@@ -295,6 +316,7 @@ export class CodeViewController {
     this.btnDeriveBusiness.textContent = this.bridge.canSendMessage()
       ? '✨ AI 反推功能路线'
       : '复制反推指令';
+    this.gitImpactPanel.syncHostCapabilities();
   }
 
   /** 控制代码路线侧边栏折叠状态 */
@@ -356,6 +378,7 @@ export class CodeViewController {
         void this.ensureFileSymbolsLoaded(fp);
       }
     }
+    void this.gitImpactPanel.refreshAfterScan();
   }
 
   /** 切换到「代码路线」或响应工具定位请求时激活加载 */
@@ -365,12 +388,15 @@ export class CodeViewController {
     if (this.currentMode === 'files' && activeRepoPath) {
       void this.ensureFileDirLoaded('');
     }
+    // 先加载目录与路由索引，避免与 Git 影响面雷达并发争抢 MAX_IN_FLIGHT = 3 槽位
+    await this.loadCodeCatalogIfNeeded(!options?.target);
     const ext = this.modeExtensions.get(this.currentMode);
     if (ext?.onActivate) {
       await ext.onActivate(this.buildExtensionContext());
+    } else if (activeRepoPath) {
+      this.gitImpactPanel.scheduleBadgeWarmup(activeRepoPath);
     }
-    await this.loadCodeCatalogIfNeeded(!options?.target);
-    if (options?.target) {
+    if (options?.target && (options.mode as string) !== 'git') {
       if (options.mode === 'routes') await this.openRouteGraph(options.target);
       else if (options.mode === 'processes') await this.openProcessGraph(options.target);
       else await this.openSymbolGraph({ name: options.target });
@@ -491,10 +517,33 @@ export class CodeViewController {
       keyword: this.codeSearchInput.value.trim(),
       treeHost: this.codeTreeHost,
       catalogCountEl: this.codeCatalogCount,
+      activeGroup: this.host.getActiveGroup(),
+      currentProject: this.host.getCurrentProject(),
       openSymbol: (target) => this.openSymbolGraph(target),
       openRoute: (route) => this.openRouteGraph(route),
       openFileInEditor: (relPath, line) => this.host.onOpenFileInEditor(relPath, line),
       jumpToBusinessFlow: (flowId, stepId) => this.host.jumpToBusinessFlow(flowId, stepId),
+      jumpToBusinessJourney: (journeyId, nodeId) =>
+        this.host.jumpToBusinessJourney(journeyId, nodeId),
+      switchBrowseMode: (mode) => {
+        this.currentMode = mode;
+        this.syncModeButtons();
+        if (mode === 'files') {
+          void this.ensureFileDirLoaded('');
+        }
+        const ext = this.modeExtensions.get(mode);
+        if (ext?.onActivate) {
+          void ext.onActivate(this.buildExtensionContext());
+        }
+        this.renderCodeList();
+      },
+      clearKeyword: () => {
+        this.codeSearchInput.value = '';
+        this.renderCodeList();
+      },
+      attachReference: (item) => this.host.onAttachReference(item),
+      openExportModal: (title, markdown) => this.host.openExportModal(title, markdown),
+      showToast: (message, kind) => this.host.showToast(message, kind),
     };
   }
 
@@ -523,8 +572,10 @@ export class CodeViewController {
     if (openDefault && this.catalog && !this.graphSelection) {
       if (this.currentMode === 'routes' && this.catalog.routes.length > 0) {
         await this.openRouteGraph(this.catalog.routes[0].route);
-      } else if (this.currentMode === 'files') {
-        void this.ensureFileDirLoaded('');
+      } else if (this.currentMode === 'files' || this.currentMode === 'git') {
+        if (this.currentMode === 'files') {
+          void this.ensureFileDirLoaded('');
+        }
         this.renderIndexedReadyGuide(proj);
       }
     }
@@ -538,12 +589,21 @@ export class CodeViewController {
     this.stackView.render(null);
     this.codeEmptyActions.textContent = '';
 
-    this.codeGraphTitle.textContent = `${proj.name} · 代码图谱已就绪`;
-    this.codeGraphSub.textContent =
-      '从左侧「项目文件」展开任意文件并选择函数，即可实时追踪多步执行流';
-    this.codeEmptyTitle.textContent = '已就绪 · 请从左侧选择项目文件与函数';
-    this.codeEmptyDesc.textContent =
-      '展开任意源码文件后，点击「函数 / 符号执行流」中的任意定义，将基于真实调用关系按需追踪完整多步调用链；也可切换「接口路由」查看跨端调用。';
+    if (this.currentMode === 'git') {
+      this.codeGraphTitle.textContent = `${proj.name} · Git 改动影响面雷达`;
+      this.codeGraphSub.textContent =
+        '从左侧点击受波及符号、Callers 或接口路由，即可在右侧画布展开调用图并居中定位';
+      this.codeEmptyTitle.textContent = 'Git 影响面雷达已就绪';
+      this.codeEmptyDesc.textContent =
+        '点击左侧改动文件可直接跳编辑器首行；点击受波及符号、1~2 跳调用方或接口路由，可在此实时追踪调用关系。';
+    } else {
+      this.codeGraphTitle.textContent = `${proj.name} · 代码图谱已就绪`;
+      this.codeGraphSub.textContent =
+        '从左侧「项目文件」展开任意文件并选择函数，即可实时追踪多步执行流';
+      this.codeEmptyTitle.textContent = '已就绪 · 请从左侧选择项目文件与函数';
+      this.codeEmptyDesc.textContent =
+        '展开任意源码文件后，点击「函数 / 符号执行流」中的任意定义，将基于真实调用关系按需追踪完整多步调用链；也可切换「接口路由」查看跨端调用。';
+    }
 
     if (this.catalog && this.catalog.routes.length > 0) {
       const firstRoute = this.catalog.routes[0];
@@ -617,8 +677,12 @@ export class CodeViewController {
   /** 同步代码浏览子模式（项目文件 / 接口路由 / 符号搜索 / 预留扩展）的激活态样式与搜索提示 */
   private syncModeButtons(): void {
     this.modeButtons.forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.mode === this.currentMode);
+      const isActive = btn.dataset.mode === this.currentMode;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-selected', String(isActive));
+      btn.tabIndex = isActive ? 0 : -1;
     });
+    this.codeSidebar.classList.toggle('is-git-mode', this.currentMode === 'git');
     const extPlaceholder = this.modeExtensions.get(this.currentMode)?.placeholder;
     const placeholderMap: Partial<Record<CodeBrowseMode, string>> = {
       files: '搜索项目内任意文件名或目录路径…',
@@ -1186,11 +1250,10 @@ export class CodeViewController {
     const prevScrollTop = sameMode ? this.codeTreeHost.scrollTop : 0;
     this.lastRenderedMode = this.currentMode;
 
-    this.codeTreeHost.textContent = '';
     const kw = this.codeSearchInput.value.trim().toLowerCase();
     const proj = this.host.getCurrentProject();
 
-    // 若命中已注册的自定义扩展分段（如 3C Git 改动分段），则委托扩展渲染
+    // 若命中已注册的自定义扩展分段（如 3C Git 改动分段），则委托扩展管理持久化根容器与渲染
     const ext = this.modeExtensions.get(this.currentMode);
     if (ext) {
       void Promise.resolve(ext.renderList(this.buildExtensionContext())).then(() => {
@@ -1198,6 +1261,8 @@ export class CodeViewController {
       });
       return;
     }
+
+    this.codeTreeHost.textContent = '';
 
     // 「项目文件」展示真实磁盘完整目录树，不强依赖索引或抽样限制
     if (this.currentMode === 'files' || this.currentMode === 'processes') {
@@ -1721,30 +1786,46 @@ export class CodeViewController {
     this.btnSymbolTrace.addEventListener('click', () => switchSymbolScope('trace'));
     this.btnSymbolNeighbors.addEventListener('click', () => switchSymbolScope('neighborhood'));
 
-    this.modeButtons.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.currentMode = (btn.dataset.mode as CodeBrowseSlotMode) || 'files';
-        this.syncModeButtons();
-        if (this.currentMode === 'files') {
-          const q = this.codeSearchInput.value.trim();
-          if (q) {
-            void this.searchProjectFiles(q);
-          } else {
-            void this.ensureFileDirLoaded('');
-          }
+    const activateBrowseButton = (btn: HTMLButtonElement) => {
+      this.currentMode = (btn.dataset.mode as CodeBrowseSlotMode) || 'files';
+      this.syncModeButtons();
+      if (this.currentMode === 'files') {
+        const q = this.codeSearchInput.value.trim();
+        if (q) {
+          void this.searchProjectFiles(q);
+        } else {
+          void this.ensureFileDirLoaded('');
         }
-        const ext = this.modeExtensions.get(this.currentMode);
-        if (ext?.onActivate) {
-          void ext.onActivate(this.buildExtensionContext());
-        }
-        this.renderCodeList();
-        if (
-          this.currentMode === 'routes' &&
-          this.catalog?.routes.length &&
-          this.currentCodeGraph?.sourceKind !== 'route'
-        ) {
-          void this.openRouteGraph(this.catalog.routes[0].route);
-        }
+      }
+      const ext = this.modeExtensions.get(this.currentMode);
+      if (ext?.onActivate) {
+        void ext.onActivate(this.buildExtensionContext());
+      }
+      this.renderCodeList();
+      if (
+        this.currentMode === 'routes' &&
+        this.catalog?.routes.length &&
+        this.currentCodeGraph?.sourceKind !== 'route'
+      ) {
+        void this.openRouteGraph(this.catalog.routes[0].route);
+      }
+    };
+
+    this.modeButtons.forEach((btn, idx) => {
+      btn.addEventListener('click', () => activateBrowseButton(btn));
+      // 遵循 ARIA tablist 键盘交互：左右方向键、Home/End 切换左侧分段维度
+      btn.addEventListener('keydown', (ev) => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) return;
+        ev.preventDefault();
+        let nextIdx = idx;
+        if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % this.modeButtons.length;
+        else if (ev.key === 'ArrowLeft')
+          nextIdx = (idx - 1 + this.modeButtons.length) % this.modeButtons.length;
+        else if (ev.key === 'Home') nextIdx = 0;
+        else if (ev.key === 'End') nextIdx = this.modeButtons.length - 1;
+        const nextBtn = this.modeButtons[nextIdx];
+        nextBtn.focus();
+        activateBrowseButton(nextBtn);
       });
     });
 
@@ -1869,10 +1950,11 @@ export class CodeViewController {
     });
   }
 
-  /** 清理搜索防抖定时器与画布实例 */
+  /** 清理搜索防抖定时器、雷达面板与画布实例 */
   dispose(): void {
     window.clearTimeout(this.searchTimer);
     this.searchTimer = undefined;
+    this.gitImpactPanel.dispose();
     this.codeCanvas.dispose();
   }
 }

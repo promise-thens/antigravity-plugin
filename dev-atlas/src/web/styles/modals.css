@@ -493,8 +493,8 @@
 }
 
 .export-pop-badge.is-accent {
-  border-color: color-mix(in srgb, var(--fg-accent) 32%, transparent);
-  background: color-mix(in srgb, var(--fg-accent) 12%, transparent);
+  border-color: var(--bd-accent-soft);
+  background: var(--bg-accent-soft);
   color: var(--fg-accent);
 }
 
@@ -510,7 +510,7 @@
   box-shadow: var(--card-shadow-lg);
 }
 
-.biz-level-popover:popover-open {
+.biz-level-popover:is(:popover-open, .\:popover-open) {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -616,7 +616,8 @@
   border: 1px solid var(--border-subtle);
   background: var(--bg-editor);
   font-size: 12.5px;
-  outline: none;
+  outline: 2px solid transparent;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .modal-input:focus,
@@ -878,6 +879,19 @@ dialog:modal {
   pointer-events: auto;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .toast {
+    animation: toast-slide-in 180ms ease-out both;
+  }
+}
+
+@keyframes toast-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+}
+
 .toast.error {
   border-color: rgba(220, 38, 38, 0.45);
   color: var(--fg-danger);
@@ -1023,7 +1037,7 @@ dialog:modal {
   border: 1px solid var(--border-subtle);
   background: var(--bg-editor);
   font-size: 12px;
-  outline: none;
+  outline: 2px solid transparent;
 }
 
 .group-path-input-row input:focus {
@@ -1097,7 +1111,7 @@ dialog:modal {
   background: var(--bg-editor);
   font-size: 12px;
   font-weight: 600;
-  outline: none;
+  outline: 2px solid transparent;
 }
 
 .group-alias-input:focus {

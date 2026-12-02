@@ -138,6 +138,8 @@ export class AtlasController {
       onOpenFileInEditor: (relPath, line) => this.callbacks.onOpenFileInEditor(relPath, line),
       onAttachReference: (item) => this.callbacks.onAttachReference(item),
       jumpToBusinessFlow: (flowId, stepId) => this.jumpToBusinessFlow(flowId, stepId),
+      jumpToBusinessJourney: (journeyId, nodeId) =>
+        this.callbacks.onJumpToBusinessJourney?.(journeyId, nodeId),
       enterFeatureLiveWatchBurst: () => this.featureView.enterLiveWatchBurst(),
       openExportModal: (title, markdown) => this.openExportModal(title, markdown),
       openContextMenu: (target, ev) => this.contextMenu.open(target, ev),
