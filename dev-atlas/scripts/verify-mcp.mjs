@@ -13,6 +13,739 @@ const INSTALL_DIR = process.env.DEV_ATLAS_VERIFY_DIR || path.join(os.homedir(), 
 const INSTALL_BIN = path.join(INSTALL_DIR, 'bin', 'start-server.sh');
 const TRACK_HOOK_BIN = path.join(INSTALL_DIR, 'bin', 'track-workspace.sh');
 
+/** 批量写入测试夹具源码文件（自动创建父目录） */
+async function writeFixtureFiles(rootDir, files) {
+  for (const [relPath, content] of Object.entries(files)) {
+    const abs = path.join(rootDir, ...relPath.split('/'));
+    await fs.mkdir(path.dirname(abs), { recursive: true });
+    await fs.writeFile(abs, content, 'utf8');
+  }
+}
+
+/** 初始化临时 Git 仓库并生成首个提交 */
+function initGitRepoWithCommit(cwd, message) {
+  execFileSync('git', ['init'], { cwd, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+  execFileSync('git', ['config', 'user.name', 'Tester'], { cwd });
+  execFileSync('git', ['add', '.'], { cwd });
+  execFileSync('git', ['commit', '-m', message], { cwd, stdio: 'ignore' });
+}
+
+/** 触发项目后台扫描并轮询等待索引完成 */
+async function waitForProjectScan(client, repoPath) {
+  const scanStart = await client.callTool({
+    name: 'app_scan_project',
+    arguments: { repoPath, force: false },
+  });
+  let job = scanStart.structuredContent.job;
+  const deadline = Date.now() + 90_000;
+  while ((job.status === 'running' || job.status === 'queued') && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 500));
+    const poll = await client.callTool({
+      name: 'app_get_scan_job',
+      arguments: { jobId: job.id },
+    });
+    job = poll.structuredContent.job;
+  }
+  assert.equal(
+    job.status,
+    'completed',
+    `扫描必须成功完成，当前状态=${job.status}，日志=${(job.logs || []).join(' | ')}`,
+  );
+}
+
+/**
+ * 验证 Phase 3 P3-2（标脏去噪与局部指纹缓存）与 P3-3（Git 改动影响面雷达）：
+ * 1. 顶部插空行提交 + 非锚定区间注释修改保持 stale: false；
+ * 2. 锚定行区间内修改精准标黄 stale: true 并定位 changedStepIds；
+ * 3. 无行号锚点与非 Git 仓库均保守标黄兜底；
+ * 4. app_get_git_impact 在 working / last_commit 模式下完整反查符号、1~2 跳调用链、路由、功能与业务主线，并拦截非法 baseBranch。
+ */
+async function verifyPhase3DenoiseAndRadar(client, tempBase) {
+  const padComments = (prefix, count) =>
+    Array.from({ length: count }, (_, idx) => `// ${prefix}-${idx + 1}`);
+
+  const buildCalcSource = ({
+    topBlanks = 0,
+    midLine77 = '// 无关中段注释：初始基线',
+    midLine78 = '// 无关中段注释：工作区待改行',
+    invoicePrefix = 'INV',
+  } = {}) => {
+    const lines = [
+      '// 计费与发票核心计算模块', // 1
+      'export const TAX_RATE = 0.06;', // 2
+      ...Array.from({ length: topBlanks }, () => ''),
+      ...padComments('top-pad', 17), // 3..19
+      'export function computeDiscount(amount: number): number {', // 20 (s1 锚点行)
+      '  if (amount <= 0) return 0;', // 21
+      '  if (amount >= 1000) return Math.round(amount * 0.9);', // 22
+      '  return amount;', // 23
+      '}', // 24
+      ...padComments('mid-upper', 52), // 25..76
+      midLine77, // 77（位于 [10,60] 与 [115,165] 之间）
+      midLine78, // 78（位于 [10,60] 与 [115,165] 之间）
+      ...padComments('mid-lower', 46), // 79..124
+      'export function finalizeInvoice(orderId: string, amount: number): string {', // 125 (s2 锚点行)
+      '  const net = computeDiscount(amount);', // 126
+      `  const prefix = '${invoicePrefix}';`, // 127（落在 [125,134] 与 [115,165] 内）
+      '  const code = `${prefix}-${orderId}`;', // 128
+      '  const summary = `${code}:${net}`;', // 129
+      '  const normalized = summary.trim();', // 130
+      '  const tag = normalized.toUpperCase();', // 131
+      '  return tag;', // 132
+      '}', // 133
+      ...padComments('bottom-pad', 12), // 134..145
+    ];
+    return `${lines.join('\n')}\n`;
+  };
+
+  const p3Repo = path.join(tempBase, 'p3-radar-repo');
+  await writeFixtureFiles(p3Repo, {
+    'package.json': JSON.stringify({
+      name: 'p3-radar-app',
+      private: true,
+      dependencies: { express: '^4.19.0' },
+    }),
+    'src/billing/calculator.ts': buildCalcSource(),
+    'src/services/invoiceService.ts': [
+      'import { finalizeInvoice } from "../billing/calculator.js";',
+      'export function issueInvoice(orderId: string, amount: number): string {',
+      '  return finalizeInvoice(orderId, amount);',
+      '}',
+    ].join('\n'),
+    'src/routes/invoice.ts': [
+      'import express from "express";',
+      'import { issueInvoice } from "../services/invoiceService.js";',
+      'const router = express.Router();',
+      'export function createInvoiceHandler(req: { body?: { orderId?: string; amount?: number } }, res: { json: (v: unknown) => void }) {',
+      '  const invoice = issueInvoice(req.body?.orderId || "ORD-1", req.body?.amount ?? 200);',
+      '  res.json({ invoice });',
+      '}',
+      'router.post("/api/invoices", createInvoiceHandler);',
+      'export default router;',
+    ].join('\n'),
+  });
+  initGitRepoWithCommit(p3Repo, 'c1: init p3 radar repo');
+  const realP3Repo = await fs.realpath(p3Repo);
+
+  await waitForProjectScan(client, realP3Repo);
+
+  // 保存包含顶部 s1（行 20）与底部 s2（行 125）的功能路线，以及一条无行号对比路线与一条业务主线
+  const flowRes = await client.callTool({
+    name: 'atlas_save_business_flow',
+    arguments: {
+      repoPath: realP3Repo,
+      title: '发票计算与开具核验',
+      description: '校验折扣计算与最终发票号生成链路',
+      domainPath: ['财务', '开票'],
+      actor: '财务人员',
+      triggerKind: 'api',
+      sourceKind: 'route',
+      sourceRef: 'POST /api/invoices',
+      steps: [
+        {
+          id: 's1',
+          title: '计算订单折扣金额',
+          summary: '调用 computeDiscount 计算折后金额',
+          confidence: 'verified',
+          codeRefs: [{ symbolName: 'computeDiscount', filePath: 'src/billing/calculator.ts', line: 20 }],
+        },
+        {
+          id: 's2',
+          title: '生成最终发票编号',
+          summary: '调用 finalizeInvoice 汇总税后发票串',
+          confidence: 'verified',
+          codeRefs: [{ symbolName: 'finalizeInvoice', filePath: 'src/billing/calculator.ts', line: 125 }],
+        },
+      ],
+    },
+  });
+  const anchoredFlowId = flowRes.structuredContent.flow.id;
+
+  const noLineRes = await client.callTool({
+    name: 'atlas_save_business_flow',
+    arguments: {
+      repoPath: realP3Repo,
+      title: '无行号保守标脏对比路线',
+      description: '缺省 line 时整文件任一变更应保守标黄兜底',
+      domainPath: ['财务', '兜底验证'],
+      sourceKind: 'symbol',
+      sourceRef: 'computeDiscount',
+      steps: [
+        {
+          id: 'nl-1',
+          title: '无行号引用计算模块',
+          summary: '仅记录文件路径与符号名，未记录行号',
+          confidence: 'inferred',
+          codeRefs: [{ symbolName: 'computeDiscount', filePath: 'src/billing/calculator.ts' }],
+        },
+      ],
+    },
+  });
+  const noLineFlowId = noLineRes.structuredContent.flow.id;
+
+  const journeyRes = await client.callTool({
+    name: 'atlas_save_business_journey',
+    arguments: {
+      repoPath: realP3Repo,
+      title: '订单开票业务主线',
+      description: '串联计费开票功能卡与直挂源码节点',
+      category: 'main_flow',
+      entityName: '发票',
+      lanes: [
+        { id: 'l-api', label: '开票接口层', kind: 'backend' },
+        { id: 'l-core', label: '计费内核', kind: 'data' },
+      ],
+      nodes: [
+        {
+          id: 'jn-invoice',
+          laneId: 'l-api',
+          title: '开票申请受理',
+          summary: '关联开票功能卡片',
+          nodeKind: 'action',
+          linkedFlowIds: [anchoredFlowId],
+        },
+        {
+          id: 'jn-direct',
+          laneId: 'l-core',
+          title: '发票编码落库准备',
+          summary: '直挂 finalizeInvoice 源码锚点',
+          nodeKind: 'end',
+          codeRefs: [{ symbolName: 'finalizeInvoice', filePath: 'src/billing/calculator.ts', line: 125 }],
+        },
+      ],
+      edges: [{ from: 'jn-invoice', to: 'jn-direct', kind: 'normal' }],
+    },
+  });
+  const invoiceJourneyId = journeyRes.structuredContent.journey.id;
+
+  const initialGet = await client.callTool({
+    name: 'atlas_get_business_flow',
+    arguments: { repoPath: realP3Repo, flowId: anchoredFlowId },
+  });
+  assert.equal(initialGet.structuredContent.flows[0]?.stale, false);
+  assert.equal(
+    Object.keys(initialGet.structuredContent.flows[0]?.refHashes || {}).length,
+    2,
+    'P3-2 保存带行号步骤时必须落盘 2 条局部指纹 refHashes',
+  );
+
+  // 场景 A1：顶部插入 2 个空行 + 修改两锚点之间无关注释后提交 c2（验证跨提交行偏移去噪）
+  const calcAbs = path.join(realP3Repo, 'src', 'billing', 'calculator.ts');
+  await fs.writeFile(
+    calcAbs,
+    buildCalcSource({
+      topBlanks: 2,
+      midLine77: '// 无关中段注释：跨提交已修改（不波及 s1/s2）',
+    }),
+    'utf8',
+  );
+  execFileSync('git', ['add', 'src/billing/calculator.ts'], { cwd: realP3Repo });
+  execFileSync('git', ['commit', '-m', 'c2: insert top blanks and unrelated mid comment'], {
+    cwd: realP3Repo,
+    stdio: 'ignore',
+  });
+
+  const afterCommitList = await client.callTool({
+    name: 'atlas_list_business_flows',
+    arguments: { repoPath: realP3Repo },
+  });
+  const afterCommitGet = await client.callTool({
+    name: 'atlas_get_business_flow',
+    arguments: { repoPath: realP3Repo, flowId: anchoredFlowId },
+  });
+  const denoisedFlowA1 = afterCommitList.structuredContent.flows.find((f) => f.id === anchoredFlowId);
+  const fallbackNoLine = afterCommitList.structuredContent.flows.find((f) => f.id === noLineFlowId);
+  assert.equal(denoisedFlowA1?.stale, false, 'P3-2 场景 A1：顶部插空行与无关注释提交后 list 应保持 stale: false');
+  assert.equal(
+    afterCommitGet.structuredContent.flows[0]?.stale,
+    false,
+    'P3-2 场景 A1：get 单条精读也应保持 stale: false',
+  );
+  assert.equal(
+    fallbackNoLine?.stale,
+    true,
+    'P3-2 场景 C：缺少行号的 codeRef 在文件哈希变更后必须保守标黄 stale: true',
+  );
+
+  // 场景 A2：工作区继续修改非锚定区间无关注释，并连续两次读取校验文件哈希缓存路径一致
+  await fs.writeFile(
+    calcAbs,
+    buildCalcSource({
+      topBlanks: 2,
+      midLine77: '// 无关中段注释：跨提交已修改（不波及 s1/s2）',
+      midLine78: '// 无关中段注释：工作区未提交修改（不波及 s1/s2）',
+    }),
+    'utf8',
+  );
+  const [workList1, workList2, workGet] = await Promise.all([
+    client.callTool({ name: 'atlas_list_business_flows', arguments: { repoPath: realP3Repo } }),
+    client.callTool({ name: 'atlas_list_business_flows', arguments: { repoPath: realP3Repo } }),
+    client.callTool({ name: 'atlas_get_business_flow', arguments: { repoPath: realP3Repo, flowId: anchoredFlowId } }),
+  ]);
+  assert.equal(
+    workList1.structuredContent.flows.find((f) => f.id === anchoredFlowId)?.stale,
+    false,
+    'P3-2 场景 A2：工作区非锚定区间改动必须去噪保持 stale: false',
+  );
+  assert.equal(
+    workList2.structuredContent.flows.find((f) => f.id === anchoredFlowId)?.stale,
+    false,
+    'P3-2 连续读取命中哈希缓存结果必须一致',
+  );
+  assert.equal(workGet.structuredContent.flows[0]?.stale, false);
+
+  // 场景 B：修改 s2（finalizeInvoice）锚定区间内的逻辑 → 准确标黄且 changedStepIds 仅含 s2
+  await fs.writeFile(
+    calcAbs,
+    buildCalcSource({
+      topBlanks: 2,
+      midLine77: '// 无关中段注释：跨提交已修改（不波及 s1/s2）',
+      midLine78: '// 无关中段注释：工作区未提交修改（不波及 s1/s2）',
+      invoicePrefix: 'INV-V2',
+    }),
+    'utf8',
+  );
+  const impactedList = await client.callTool({
+    name: 'atlas_list_business_flows',
+    arguments: { repoPath: realP3Repo },
+  });
+  const impactedGet = await client.callTool({
+    name: 'atlas_get_business_flow',
+    arguments: { repoPath: realP3Repo, flowId: anchoredFlowId },
+  });
+  const impactedFlow = impactedList.structuredContent.flows.find((f) => f.id === anchoredFlowId);
+  assert.equal(impactedFlow?.stale, true, 'P3-2 场景 B：修改锚定区间逻辑后必须准确标黄');
+  assert.ok(impactedFlow?.changedFiles?.includes('src/billing/calculator.ts'));
+  assert.deepEqual(
+    impactedFlow?.changedStepIds,
+    ['s2'],
+    'P3-2 场景 B：changedStepIds 必须精准定位到受影响步骤 s2，不得误伤 s1',
+  );
+  assert.deepEqual(impactedGet.structuredContent.flows[0]?.changedStepIds, ['s2']);
+
+  // 场景 C-2：非 Git 仓库改动无关行仍保守标黄兜底
+  const nonGitRepo = path.join(tempBase, 'p3-nongit-repo');
+  const buildHelperSource = (commentLine85) =>
+    [
+      ...padComments('ng-top', 14),
+      'export function runHelper(x: number): number {', // 15
+      '  return x + 1;',
+      '}',
+      ...padComments('ng-mid', 67),
+      commentLine85, // 85（锚点窗口外）
+      ...padComments('ng-end', 15),
+    ].join('\n');
+  await writeFixtureFiles(nonGitRepo, {
+    'src/helper.ts': buildHelperSource('// non-git 初始注释'),
+  });
+  const realNonGitRepo = await fs.realpath(nonGitRepo);
+  const ngFlowSave = await client.callTool({
+    name: 'atlas_save_business_flow',
+    arguments: {
+      repoPath: realNonGitRepo,
+      title: '非 Git 保守标脏验证',
+      description: '无 Git diff 时只要文件指纹变化必须保守标黄',
+      domainPath: ['兜底'],
+      sourceKind: 'symbol',
+      sourceRef: 'runHelper',
+      steps: [
+        {
+          id: 'ng-1',
+          title: '执行辅助计算',
+          summary: '调用 runHelper',
+          codeRefs: [{ symbolName: 'runHelper', filePath: 'src/helper.ts', line: 15 }],
+        },
+      ],
+    },
+  });
+  await fs.writeFile(
+    path.join(realNonGitRepo, 'src', 'helper.ts'),
+    buildHelperSource('// non-git 窗口外修改注释'),
+    'utf8',
+  );
+  const ngFlows = await client.callTool({
+    name: 'atlas_list_business_flows',
+    arguments: { repoPath: realNonGitRepo },
+  });
+  assert.equal(
+    ngFlows.structuredContent.flows.find((f) => f.id === ngFlowSave.structuredContent.flow.id)?.stale,
+    true,
+    'P3-2 场景 C：非 Git 仓库文件变化必须保守标黄兜底',
+  );
+
+  // P3-3：验证 app_get_git_impact 工作区模式、last_commit 模式、非 Git 降级与防注入拦截
+  const workingImpactRes = await client.callTool({
+    name: 'app_get_git_impact',
+    arguments: { repoPath: realP3Repo, mode: 'working' },
+  });
+  const wImpact = workingImpactRes.structuredContent;
+  assert.equal(wImpact.isGitRepo, true);
+  assert.equal(wImpact.mode, 'working');
+  assert.ok(wImpact.summary.changedFiles >= 1);
+  assert.ok(wImpact.summary.affectedSymbols >= 1);
+  assert.ok(wImpact.summary.affectedRoutes >= 1);
+  assert.ok(wImpact.summary.affectedFlows >= 1);
+  assert.ok(wImpact.summary.affectedJourneys >= 1);
+
+  const wCalcFile = wImpact.changedFiles.find((f) => f.filePath === 'src/billing/calculator.ts');
+  assert.ok(
+    wCalcFile && wCalcFile.status === 'modified' && wCalcFile.ranges.length >= 1,
+    'P3-3 working 模式必须返回改动文件与精确行区间',
+  );
+  const wSym = wImpact.affectedSymbols.find((s) => s.name === 'finalizeInvoice');
+  assert.ok(
+    wSym &&
+      wSym.callers.some((c) => c.name === 'issueInvoice' && c.hop === 1) &&
+      wSym.callers.some((c) => c.name === 'createInvoiceHandler' && c.hop === 2),
+    'P3-3 必须追踪到 finalizeInvoice 的 1 跳与 2 跳上游调用方',
+  );
+  assert.ok(
+    wImpact.affectedRoutes.some(
+      (r) => r.route === 'POST /api/invoices' && r.handler === 'src/routes/invoice.ts',
+    ),
+    'P3-3 必须反查到受上游调用链波及的路由 POST /api/invoices',
+  );
+  const wFlow = wImpact.affectedFlows.find((f) => f.flowId === anchoredFlowId);
+  assert.ok(
+    wFlow && wFlow.matchedStepIds.includes('s2'),
+    'P3-3 必须反查到受波及功能路线及步骤 s2',
+  );
+  const wJourney = wImpact.affectedJourneys.find((j) => j.journeyId === invoiceJourneyId);
+  assert.ok(
+    wJourney &&
+      wJourney.matchedNodeIds.includes('jn-invoice') &&
+      wJourney.matchedNodeIds.includes('jn-direct'),
+    'P3-3 必须冒泡到业务主线节点 jn-invoice 与 jn-direct',
+  );
+
+  // 提交 c3 后，验证 working 归零而 last_commit 准确命中 c3 影响面
+  execFileSync('git', ['add', 'src/billing/calculator.ts'], { cwd: realP3Repo });
+  execFileSync('git', ['commit', '-m', 'c3: update finalizeInvoice'], {
+    cwd: realP3Repo,
+    stdio: 'ignore',
+  });
+
+  const cleanWorkingImpact = await client.callTool({
+    name: 'app_get_git_impact',
+    arguments: { repoPath: realP3Repo, mode: 'working' },
+  });
+  assert.equal(cleanWorkingImpact.structuredContent.summary.changedFiles, 0, '提交后工作区改动数应归零');
+
+  const lastCommitRes = await client.callTool({
+    name: 'app_get_git_impact',
+    arguments: { repoPath: realP3Repo, mode: 'last_commit' },
+  });
+  const lcImpact = lastCommitRes.structuredContent;
+  assert.equal(lcImpact.isGitRepo, true);
+  assert.equal(lcImpact.mode, 'last_commit');
+  assert.ok(
+    lcImpact.changedFiles.some((f) => f.filePath === 'src/billing/calculator.ts' && f.ranges.length >= 1),
+    'P3-3 last_commit 必须返回 c3 改动文件与行区间',
+  );
+  assert.ok(lcImpact.affectedSymbols.some((s) => s.name === 'finalizeInvoice'));
+  assert.ok(lcImpact.affectedRoutes.some((r) => r.route === 'POST /api/invoices'));
+  assert.ok(lcImpact.affectedFlows.some((f) => f.flowId === anchoredFlowId));
+  assert.ok(lcImpact.affectedJourneys.some((j) => j.journeyId === invoiceJourneyId));
+
+  for (const unsafeRef of ['--upload-pack=touch /tmp/pwn', 'main..HEAD']) {
+    const injectRes = await client.callTool({
+      name: 'app_get_git_impact',
+      arguments: { repoPath: realP3Repo, mode: 'base_branch', baseBranch: unsafeRef },
+    });
+    assert.equal(injectRes.isError, true, `P3-3 必须拦截非法 baseBranch 参数：${unsafeRef}`);
+  }
+
+  const nonGitImpact = await client.callTool({
+    name: 'app_get_git_impact',
+    arguments: { repoPath: realNonGitRepo, mode: 'working' },
+  });
+  assert.equal(nonGitImpact.structuredContent.isGitRepo, false);
+  assert.equal(nonGitImpact.structuredContent.summary.changedFiles, 0);
+  assert.ok((nonGitImpact.structuredContent.warnings || []).length >= 1);
+}
+
+/**
+ * 验证 Phase 3 P3-4（多技术栈后端路由提取 + 高密度元数据嗅探）：
+ * 覆盖 NestJS、Next.js App Router（含 Route Group）、Python FastAPI（含空路径装饰器）、Go Gin
+ * 与 openapi.yaml / prisma/schema.prisma / src/router/index.ts / db/schema.sql 元数据文件，
+ * 并同时校验单仓与 group:<id> 组合项目模式。
+ */
+async function verifyPhase3MultiStackAndMetadata(client, tempBase) {
+  const buildFeFiles = (prefix = '') => {
+    const p = prefix ? `${prefix}/` : '';
+    return {
+      [`${p}package.json`]: JSON.stringify({
+        name: 'multi-web-fe',
+        private: true,
+        dependencies: { vue: '^3.5.0', axios: '^1.7.0' },
+        devDependencies: { vite: '^6.0.0' },
+      }),
+      [`${p}vite.config.ts`]: [
+        'export default {',
+        '  server: {',
+        '    proxy: {',
+        '      "/api": { target: "http://localhost:8080", changeOrigin: true },',
+        '      "/prod-api": { target: "http://localhost:3000", rewrite: (s) => s.replace(/^\\/prod-api/, "") }',
+        '    }',
+        '  }',
+        '};',
+      ].join('\n'),
+      [`${p}src/router/index.ts`]: 'export const routes = [{ path: "/orders", name: "Orders" }];\n',
+      [`${p}src/api/multiApi.ts`]: [
+        'import axios from "axios";',
+        'export function getNestOrder(id: string) { return axios.get(`/prod-api/orders/${id}`); }',
+        'export function createNestOrder(data: unknown) { return axios.post("/prod-api/orders", data); }',
+        'export function getNextMetric(id: string) { return axios.get(`/api/metrics/${id}`); }',
+        'export function listFastApiOrders() { return axios.get("/api/v1/orders"); }',
+        'export function createFastApiItem(data: unknown) { return axios.post("/api/v1/orders/items", data); }',
+        'export function listGinAccounts() { return axios.get("/api/accounts"); }',
+      ].join('\n'),
+    };
+  };
+
+  const buildPolyglotBackendFiles = (prefix = '') => {
+    const p = prefix ? `${prefix}/` : '';
+    return {
+      [`${p}nest-svc/package.json`]: JSON.stringify({
+        name: 'nest-svc',
+        private: true,
+        dependencies: { '@nestjs/core': '^10.0.0', '@nestjs/schedule': '^4.0.0' },
+      }),
+      [`${p}nest-svc/src/orders.controller.ts`]: [
+        'import { Controller, Get, Post } from "@nestjs/common";',
+        'import { Cron } from "@nestjs/schedule";',
+        '@Controller("orders")',
+        'export class OrdersController {',
+        '  @Get(":id")',
+        '  getOrder() { return {}; }',
+        '  @Post()',
+        '  createOrder() { return {}; }',
+        '  @Cron("0 */5 * * * *")',
+        '  syncOrdersCron() {}',
+        '}',
+      ].join('\n'),
+      [`${p}next-app/package.json`]: JSON.stringify({
+        name: 'next-app',
+        private: true,
+        dependencies: { next: '^15.0.0', react: '^19.0.0' },
+      }),
+      [`${p}next-app/src/app/(dashboard)/api/metrics/[id]/route.ts`]: [
+        'export async function GET() { return Response.json({ ok: true }); }',
+        'export const POST = async () => Response.json({ ok: true });',
+      ].join('\n'),
+      [`${p}py-fastapi/requirements.txt`]: 'fastapi==0.115.0\nuvicorn==0.30.0\n',
+      [`${p}py-fastapi/app/routers/orders.py`]: [
+        'from fastapi import APIRouter',
+        'router = APIRouter(prefix="/orders")',
+        '',
+        '@router.get("")',
+        'async def list_orders():',
+        '    return []',
+        '',
+        '@router.post("/items")',
+        'async def create_order_item():',
+        '    return {}',
+      ].join('\n'),
+      [`${p}py-fastapi/app/main.py`]: [
+        'from fastapi import FastAPI',
+        'from app.routers import orders',
+        'app = FastAPI()',
+        'app.include_router(orders.router, prefix="/api/v1")',
+      ].join('\n'),
+      [`${p}go-gin/go.mod`]: 'module demo/gogin\n\ngo 1.22\n\nrequire github.com/gin-gonic/gin v1.10.0\n',
+      [`${p}go-gin/routes/account.go`]: [
+        'package routes',
+        'import "github.com/gin-gonic/gin"',
+        'func listAccounts(c *gin.Context) {}',
+        'func RegisterRoutes(r *gin.Engine) {',
+        '  api := r.Group("/api")',
+        '  api.GET("/accounts", listAccounts)',
+        '}',
+      ].join('\n'),
+      [`${p}openapi.yaml`]: 'openapi: 3.0.3\ninfo:\n  title: Polyglot API\n  version: 1.0.0\n',
+      [`${p}prisma/schema.prisma`]: 'model Order {\n  id Int @id\n}\n',
+      [`${p}db/schema.sql`]: 'CREATE TABLE orders (id INT PRIMARY KEY);\n',
+    };
+  };
+
+  // 断言多栈路由提取、前后端配对与元数据嗅探通用校验函数（兼容单仓与 group:<id> 前缀）
+  const assertMultiStackAndMetadata = (catalog, overview, expectedFePrefix, expectedBePrefix) => {
+    const fePrefix = expectedFePrefix ? `${expectedFePrefix}/` : '';
+    const bePrefix = expectedBePrefix ? `${expectedBePrefix}/` : '';
+    const routes = catalog.routes;
+
+    assert.ok(
+      routes.some(
+        (r) =>
+          r.framework === 'nestjs' &&
+          r.route === 'GET /orders/:id' &&
+          r.fnName === 'getOrder' &&
+          r.handler === `${bePrefix}nest-svc/src/orders.controller.ts` &&
+          (r.pairedFrontendApis || []).some((fe) => fe.route === 'GET /prod-api/orders/${id}'),
+      ),
+      'P3-4 必须提取 NestJS @Controller + @Get 路由并反向关联前端 API',
+    );
+    assert.ok(
+      routes.some((r) => r.framework === 'nestjs' && r.route === 'POST /orders' && r.fnName === 'createOrder'),
+      'P3-4 必须提取 NestJS @Post() 路由',
+    );
+    assert.ok(
+      routes.some(
+        (r) =>
+          r.framework === 'nextjs' &&
+          r.route === 'GET /api/metrics/{id}' &&
+          r.fnName === 'GET' &&
+          r.handler.startsWith(`${bePrefix}next-app/src/app/(dashboard)/api/metrics/`),
+      ),
+      'P3-4 必须提取 Next.js App Router 含 (dashboard) Route Group 的 GET 路由',
+    );
+    assert.ok(
+      routes.some(
+        (r) =>
+          r.framework === 'fastapi' &&
+          r.route === 'GET /api/v1/orders' &&
+          r.fnName === 'list_orders' &&
+          r.handler === `${bePrefix}py-fastapi/app/routers/orders.py`,
+      ) &&
+        routes.some(
+          (r) =>
+            r.framework === 'fastapi' &&
+            r.route === 'POST /api/v1/orders/items' &&
+            r.fnName === 'create_order_item',
+        ),
+      'P3-4 必须提取 Python FastAPI APIRouter + include_router + @router.get("") 与 @router.post("/items")',
+    );
+    assert.ok(
+      routes.some(
+        (r) =>
+          r.framework === 'gin' &&
+          r.route === 'GET /api/accounts' &&
+          r.fnName === 'listAccounts' &&
+          r.handler === `${bePrefix}go-gin/routes/account.go`,
+      ),
+      'P3-4 必须提取 Go Gin r.Group("/api") + .GET 路由',
+    );
+
+    assert.ok(
+      overview.pairedRoutes.some((p) => p.backend?.framework === 'nestjs' && p.normalizedPath === '/orders/{param}') &&
+        overview.pairedRoutes.some((p) => p.backend?.framework === 'nextjs' && p.normalizedPath === '/api/metrics/{param}') &&
+        overview.pairedRoutes.some((p) => p.backend?.framework === 'fastapi' && p.normalizedPath === '/api/v1/orders') &&
+        overview.pairedRoutes.some((p) => p.backend?.framework === 'fastapi' && p.normalizedPath === '/api/v1/orders/items') &&
+        overview.pairedRoutes.some((p) => p.backend?.framework === 'gin' && p.normalizedPath === '/api/accounts'),
+      'P3-4 atlas_project_overview 必须完成 4 类后端栈与前端 API 的跨端配对',
+    );
+    assert.ok(
+      overview.backgroundEntries.some(
+        (b) => b.framework === 'nestjs' && b.kind === 'cron' && b.name === 'syncOrdersCron',
+      ),
+      'P3-4 必须捕获 NestJS @Cron 后台任务',
+    );
+
+    const meta = overview.metadataFiles || [];
+    assert.ok(
+      meta.some((m) => m.path === `${fePrefix}src/router/index.ts` && m.kind === 'router') &&
+        meta.some((m) => m.path === `${bePrefix}openapi.yaml` && m.kind === 'openapi') &&
+        meta.some((m) => m.path === `${bePrefix}prisma/schema.prisma` && m.kind === 'schema') &&
+        meta.some((m) => m.path === `${bePrefix}db/schema.sql` && m.kind === 'sql'),
+      `P3-4 metadataFiles 必须准确嗅探 router/openapi/schema/sql 路径，实际返回=${JSON.stringify(meta)}`,
+    );
+  };
+
+  // A. 单仓多技术栈验证
+  const multiSingleRepo = path.join(tempBase, 'p3-multistack-single');
+  await writeFixtureFiles(multiSingleRepo, {
+    ...buildFeFiles('web-fe'),
+    ...buildPolyglotBackendFiles(),
+  });
+  const realMultiSingle = await fs.realpath(multiSingleRepo);
+
+  const singleCatalog = await client.callTool({
+    name: 'app_get_code_catalog',
+    arguments: { repoPath: realMultiSingle },
+  });
+  const singleOverview = await client.callTool({
+    name: 'atlas_project_overview',
+    arguments: { repoPath: realMultiSingle },
+  });
+  assertMultiStackAndMetadata(
+    singleCatalog.structuredContent,
+    singleOverview.structuredContent,
+    'web-fe',
+    '',
+  );
+  assert.ok(
+    singleOverview.structuredContent.subprojects.some(
+      (s) => s.dir === 'next-app' && s.role === 'fullstack',
+    ) &&
+      singleOverview.structuredContent.subprojects.some(
+        (s) => s.dir === 'py-fastapi' && s.frameworks.includes('Python FastAPI'),
+      ) &&
+      singleOverview.structuredContent.subprojects.some(
+        (s) => s.dir === 'go-gin' && s.frameworks.includes('Go Gin'),
+      ) &&
+      singleOverview.structuredContent.subprojects.some(
+        (s) => s.dir === 'nest-svc' && s.frameworks.includes('NestJS'),
+      ),
+    'P3-4 subprojects 必须识别 NestJS、Next.js fullstack、FastAPI 与 Go Gin',
+  );
+
+  // includeRouteDetails=false 时也必须保留 metadataFiles 清单
+  const singleCompactOverview = await client.callTool({
+    name: 'atlas_project_overview',
+    arguments: { repoPath: realMultiSingle, includeRouteDetails: false },
+  });
+  assert.ok(
+    (singleCompactOverview.structuredContent.metadataFiles || []).some(
+      (m) => m.path === 'openapi.yaml' && m.kind === 'openapi',
+    ),
+    'P3-4 includeRouteDetails=false 时仍须保留 metadataFiles 清单',
+  );
+
+  // B. 多文件夹组合项目（group:<id>）多栈与元数据前缀验证
+  const groupFeDir = path.join(tempBase, 'p3-group-fe');
+  const groupBeDir = path.join(tempBase, 'p3-group-be');
+  await writeFixtureFiles(groupFeDir, buildFeFiles());
+  await writeFixtureFiles(groupBeDir, buildPolyglotBackendFiles());
+  const realGroupFe = await fs.realpath(groupFeDir);
+  const realGroupBe = await fs.realpath(groupBeDir);
+
+  const savePolyGroup = await client.callTool({
+    name: 'app_save_workspace_group',
+    arguments: {
+      name: 'P3 多栈分仓组合',
+      folders: [
+        { path: realGroupFe, alias: 'fe-portal' },
+        { path: realGroupBe, alias: 'polyglot-be' },
+      ],
+    },
+  });
+  const polyGroupId = savePolyGroup.structuredContent.group.id;
+  const polyGroupRef = `group:${polyGroupId}`;
+
+  try {
+    const groupCatalog = await client.callTool({
+      name: 'app_get_code_catalog',
+      arguments: { repoPath: polyGroupRef },
+    });
+    const groupOverview = await client.callTool({
+      name: 'atlas_project_overview',
+      arguments: { repoPath: polyGroupRef },
+    });
+    assertMultiStackAndMetadata(
+      groupCatalog.structuredContent,
+      groupOverview.structuredContent,
+      'fe-portal',
+      'polyglot-be',
+    );
+  } finally {
+    await client.callTool({
+      name: 'app_delete_workspace_group',
+      arguments: { groupId: polyGroupId, deleteFlows: true },
+    });
+  }
+}
+
 /**
  * 端到端验证已安装到 ~/.gemini/config/plugins/dev-atlas/ 的 Dev Atlas 插件：
  * 1. 全程使用独立临时 GITNEXUS_HOME 与 dataDir，绝不污染用户真实 ~/.gitnexus/registry.json；
@@ -446,7 +1179,8 @@ async function main() {
   try {
     await client.connect(transport);
 
-    // 2. 校验 capabilities、单文件 HTML 与 CSP 合规性
+    // 2. 校验服务端版本号、capabilities、单文件 HTML 与 CSP 合规性
+    assert.equal(client.getServerVersion()?.version, '1.7.0', 'MCP Server 版本号必须同步为 1.7.0');
     const caps = client.getServerCapabilities();
     assert.ok(caps?.tools, 'Server 必须声明 tools 能力');
     assert.ok(caps?.resources, 'Server 必须声明 resources 能力');
@@ -521,7 +1255,8 @@ async function main() {
       ['aux_pane', 'global'],
     );
 
-    for (const modelToolName of [
+    const expectedModelTools = [
+      'open_dev_atlas',
       'atlas_list_workspaces',
       'atlas_search_symbols',
       'atlas_inspect_route',
@@ -539,17 +1274,28 @@ async function main() {
       'atlas_save_business_journey',
       'atlas_save_business_journeys',
       'atlas_ack_business_journeys',
-    ]) {
+    ];
+    for (const modelToolName of expectedModelTools) {
       const t = tools.find((item) => item.name === modelToolName);
       assert.ok(t, `必须存在模型可见工具 ${modelToolName}`);
       assert.equal(t._meta?.ui?.visibility, undefined, `${modelToolName} 不应隐藏于模型`);
     }
+    const actualModelTools = tools.filter((t) => !t.name.startsWith('app_')).map((t) => t.name).sort();
+    assert.deepEqual(
+      actualModelTools,
+      [...expectedModelTools].sort(),
+      '模型可见工具列表必须与预期清单完全一致，避免 app 内部工具意外暴露',
+    );
 
     const appTools = tools.filter((t) => t.name.startsWith('app_'));
     assert.equal(
       appTools.length,
-      43,
-      '13 个文件与导出工作台工具 + 27 个图谱、功能路线与业务路线工具 + 3 个组合工作区工具共计 43 个 app_* 内部工具',
+      44,
+      '9 个文件与导出工作台工具 + 9 个代码图谱与 Git 影响面工具 + 13 个功能/业务路线工具 + 13 个工作区与扫描管理工具共计 44 个 app_* 内部工具',
+    );
+    assert.ok(
+      appTools.some((t) => t.name === 'app_get_git_impact'),
+      'app_* 工具清单必须包含 P3-3 新增的 app_get_git_impact',
     );
     for (const t of appTools) {
       assert.deepEqual(t._meta?.ui?.visibility, ['app'], `${t.name} 必须设置 visibility: ["app"]`);
@@ -3309,7 +4055,13 @@ async function main() {
       await isoClient.close().catch(() => undefined);
     }
 
-    console.log('✅ Dev Atlas 全链路端到端验证通过（文件编辑/冲突检测/图谱扫描/路由映射/业务路线/两档删除/多文件夹组合/跨宿主共享与迁移全部正常）！');
+    // 12. 验证 Phase 3 P3-2 标脏去噪/缓存与 P3-3 Git 改动影响面雷达
+    await verifyPhase3DenoiseAndRadar(client, tempBase);
+
+    // 13. 验证 Phase 3 P3-4 多技术栈后端路由提取（NestJS/Next.js/FastAPI/Go Gin）与元数据嗅探
+    await verifyPhase3MultiStackAndMetadata(client, tempBase);
+
+    console.log('✅ Dev Atlas 全链路端到端验证通过（文件编辑/冲突检测/图谱扫描/路由映射/业务路线/两档删除/多文件夹组合/跨宿主共享与迁移/P3去噪与影响面雷达/多技术栈全栈扩展全部正常）！');
   } finally {
     await client.close().catch(() => undefined);
     await fs.rm(tempBase, { recursive: true, force: true });

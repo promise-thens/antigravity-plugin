@@ -1,7 +1,7 @@
 {
   "name": "dev-atlas",
   "displayName": "Dev Atlas",
-  "version": "1.5.6",
+  "version": "1.7.0",
   "description": "一体化轻量文件编辑与立体研发地图工作台：融合目录树编辑、Markdown 分屏预览、外部冲突对比、本地 GitNexus 执行流/接口映射、全量功能路线导图与端到端整体业务流程图。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
