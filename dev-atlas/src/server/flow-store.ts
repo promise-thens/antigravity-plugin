@@ -1018,8 +1018,11 @@ export class FlowStore {
         return { impacted: true };
       }
 
+      // 若存在有效且不同于 HEAD 的 anchoredCommit 跨提交 diff，优先使用全程 baseDiffs 以完整累加提交间的行号偏移
       const fileDiff =
-        diffBundle.headDiffs.get(innerRelPath) ?? diffBundle.baseDiffs?.get(innerRelPath);
+        diffBundle.baseDiffs !== null
+          ? diffBundle.baseDiffs.get(innerRelPath)
+          : diffBundle.headDiffs.get(innerRelPath);
       if (!fileDiff || fileDiff.status !== 'modified' || fileDiff.hunks.length === 0) {
         return { impacted: true };
       }
