@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark light" />
+  <title>极光猫猫工作室 · Aurora Cat Studio</title>
+  <link rel="stylesheet" href="./panel.css" />
+</head>
+<body>
+  <div id="liveAnnouncer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- 2.5D 极光猫猫工作室全屏舞台容器 -->
+  <div id="stageRoot" class="stage-root" data-theme="night" data-mood="quiet">
+    <!-- 满屏 2.5D 等距活世界画布（支持拖拽平移、滚轮缩放、点击摸猫与直达终端） -->
+    <canvas id="worldCanvas" class="world-canvas" aria-label="2.5D 极光猫猫工作室实时场景"></canvas>
+
+    <!-- 窄屏底部抽屉切换条（仅在侧边栏宽度 < 760px 时展示） -->
+    <div id="compactTabs" class="compact-tabs" role="tablist" aria-label="信息面板切换">
+      <button type="button" class="compact-tab is-active" data-tab="roster" role="tab" aria-selected="true">猫猫</button>
+      <button type="button" class="compact-tab" data-tab="activity" role="tab" aria-selected="false">战报</button>
+      <button type="button" class="compact-tab" data-tab="usage" role="tab" aria-selected="false">算力</button>
+      <button type="button" id="compactCollapseBtn" class="compact-tab compact-hide-btn" title="收起抽屉全屏看工作室">收起</button>
+    </div>
+
+    <!-- ==================== 左上 HUD：品牌标 + 猫猫花名册 + 项目切换 ==================== -->
+    <aside class="hud-panel hud-top-left" data-compact-panel="roster" aria-label="猫猫打工人花名册">
+      <div class="brand-pill">
+        <span class="brand-accent">极光雪猫</span>
+        <span id="focusedProjectBadge" class="brand-sub" title="当前跟随的项目">猫猫工作室</span>
+        <span id="moodBadge" class="mood-badge is-quiet">暖炉打盹</span>
+      </div>
+
+      <section class="hud-card hud-roster-card">
+        <header class="hud-card-head">
+          <div class="hud-head-left">
+            <span class="hud-head-title">在岗猫猫</span>
+            <span id="agentCountBadge" class="hud-count">0</span>
+          </div>
+          <div class="hud-head-right">
+            <div class="scope-switch" role="group" aria-label="监控范围切换">
+              <button type="button" class="scope-btn is-active" data-scope="project" title="自动跟随左侧当前项目">本项目</button>
+              <button type="button" class="scope-btn" data-scope="all" title="查看全部项目的猫猫">全部</button>
+            </div>
+            <button type="button" class="hud-fold-btn" data-fold="roster" aria-expanded="true" title="折叠或展开猫猫花名册">▾</button>
+          </div>
+        </header>
+        <div id="rosterBody" class="hud-card-body">
+          <div id="rosterList" class="roster-list" role="list"></div>
+
+          <div class="ws-section">
+            <div class="ws-section-title">项目切换</div>
+            <div id="workspaceList" class="workspace-list" role="list"></div>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- ==================== 右上 HUD：本机真实算力与 Token 实况 ==================== -->
+    <aside class="hud-panel hud-top-right" data-compact-panel="usage" aria-label="本机算力与 Token 消耗">
+      <section class="hud-card hud-usage-card">
+        <header class="hud-card-head">
+          <span class="hud-head-title">算力消耗</span>
+          <div class="hud-head-right">
+            <span id="usageHeadSummary" class="hud-sub-metric">今日 0</span>
+            <button type="button" class="hud-fold-btn" data-fold="usage" aria-expanded="true" title="折叠或展开算力看板">▾</button>
+          </div>
+        </header>
+
+        <div id="usageBody" class="hud-card-body">
+          <div class="usage-section-label">近 7 日引擎分布</div>
+          <div id="providerList" class="provider-list"></div>
+
+          <div class="usage-divider"></div>
+
+          <div class="usage-section-label">本机 Token 消耗</div>
+          <div class="token-kpi-grid">
+            <div class="token-kpi">
+              <span class="kpi-label">今日消耗</span>
+              <span id="todayTokensVal" class="kpi-val is-gold">0</span>
+              <span class="kpi-unit">Token</span>
+            </div>
+            <div class="token-kpi">
+              <span class="kpi-label">近 7 日累计</span>
+              <span id="weekTokensVal" class="kpi-val is-cyan">0</span>
+              <span class="kpi-unit">Token</span>
+            </div>
+          </div>
+          <div id="usageFootnote" class="usage-footnote">基于本机 Orca 会话真实统计</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- ==================== 左下 HUD：实时小战报 + 在线心跳 ==================== -->
+    <aside class="hud-panel hud-bottom-left" data-compact-panel="activity" aria-label="实时小战报">
+      <section class="hud-card hud-activity-card">
+        <header class="hud-card-head">
+          <span class="hud-head-title">小战报</span>
+          <div class="hud-head-right">
+            <span id="activityCountBadge" class="hud-count">0</span>
+            <button type="button" class="hud-fold-btn" data-fold="activity" aria-expanded="true" title="折叠或展开小战报">▾</button>
+          </div>
+        </header>
+        <div id="activityBody" class="hud-card-body">
+          <div id="activityList" class="activity-list" role="list"></div>
+        </div>
+      </section>
+
+      <div id="liveFooterPill" class="live-footer-pill">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span id="liveFooterText">实时监工 · 0 个工作区 · 0 只猫猫</span>
+      </div>
+    </aside>
+
+    <!-- ==================== 右下 HUD：昼夜、飘雪、演示与镜头缩放控制条 ==================== -->
+    <div class="hud-panel hud-bottom-right" aria-label="舞台与镜头控制">
+      <!-- 昼夜与飘雪微胶囊 -->
+      <div class="dock-pill">
+        <button type="button" class="dock-btn" data-mode="auto" title="自动跟随 Orca 浅深色">自动</button>
+        <button type="button" class="dock-btn" data-mode="day" title="切换晨雪浅色主题">晨雪</button>
+        <button type="button" class="dock-btn" data-mode="night" title="切换极夜深色主题">极夜</button>
+        <span class="dock-sep" aria-hidden="true"></span>
+        <button type="button" id="effectCycleBtn" class="dock-btn is-active" title="切换飘雪 / 极光星尘 / 关闭">❄ 飘雪</button>
+      </div>
+
+      <!-- 演示与缩放控制条 -->
+      <div class="dock-pill">
+        <button type="button" id="demoBtn" class="dock-btn dock-demo-btn" title="切换满员猫猫工作室演示模式">演示</button>
+        <span class="dock-sep" aria-hidden="true"></span>
+        <button type="button" id="zoomOutBtn" class="dock-btn dock-icon-btn" title="缩小">−</button>
+        <span id="zoomPercent" class="dock-zoom-val">100%</span>
+        <button type="button" id="zoomInBtn" class="dock-btn dock-icon-btn" title="放大">+</button>
+        <button type="button" id="zoomFitBtn" class="dock-btn" title="居中适配画布">适配</button>
+        <button type="button" id="zoomResetBtn" class="dock-btn" title="还原 1:1 比例">1:1</button>
+      </div>
+    </div>
+
+    <!-- 选中某只小猫时的轻量浮动操作条（点击可直达终端） -->
+    <div id="selectedCatBar" class="selected-cat-bar" hidden>
+      <span id="selectedCatInfo" class="selected-cat-info"></span>
+      <button type="button" id="focusTerminalBtn" class="selected-cat-btn">打开终端 ↗</button>
+    </div>
+
+    <!-- 底部轻量提示浮层（遵循 popover="manual" 规范） -->
+    <div id="toastEl" class="stage-toast" popover="manual" role="status">
+      <span id="toastText"></span>
+    </div>
+  </div>
+
+  <script type="module" src="./panel.js"></script>
+</body>
+</html>

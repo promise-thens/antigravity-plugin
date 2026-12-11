@@ -1,0 +1,117 @@
+{
+  "manifestVersion": 2,
+  "id": "aurora-cat-studio",
+  "name": "极光雪猫 · Aurora Cat",
+  "version": "2.0.0",
+  "description": "2.5D 极光猫猫工作室活世界监控台：每只 AI 助手化身为会敲代码、举爪求助、壁炉打盹与茶水间摸鱼的萌猫打工人，融合晨雪/极夜光影、四象限毛玻璃 HUD、真实 Token 统计，以及全套昼夜主题与冰晶文件图标。",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "themes": [
+      {
+        "id": "aurora-cat-day",
+        "title": "极光雪猫 · 晨雪（浅色）",
+        "path": "themes/aurora-cat-day.json"
+      },
+      {
+        "id": "aurora-cat-night",
+        "title": "极光雪猫 · 极夜（深色）",
+        "path": "themes/aurora-cat-night.json"
+      }
+    ],
+    "terminalThemes": [
+      {
+        "id": "aurora-cat-terminal-day",
+        "title": "极光雪猫 · 晨雪（终端浅色）",
+        "path": "terminal/aurora-cat-day.json"
+      },
+      {
+        "id": "aurora-cat-terminal-night",
+        "title": "极光雪猫 · 极夜（终端深色）",
+        "path": "terminal/aurora-cat-night.json"
+      }
+    ],
+    "iconThemes": [
+      {
+        "id": "aurora-cat-icons",
+        "title": "极光雪猫 · 冰晶图标",
+        "path": "icons/theme.json"
+      }
+    ],
+    "panels": [
+      {
+        "id": "stage",
+        "title": "极光雪猫",
+        "icon": {
+          "path": "M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4M12 6.5l2-2M12 6.5l-2-2M12 17.5l2 2M12 17.5l-2 2M6.5 12l-2-2M6.5 12l-2 2M17.5 12l2-2M17.5 12l2 2",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "commands": [
+      {
+        "id": "aurora-cat.open",
+        "title": "极光雪猫：打开伴侣舞台",
+        "when": "global"
+      },
+      {
+        "id": "aurora-cat.toggleMode",
+        "title": "极光雪猫：切换晨雪 / 极夜主题",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "aurora-cat.open",
+        "key": "Mod+Alt+C",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "aurora-cat-entry",
+        "text": "极光雪猫",
+        "icon": "star",
+        "tooltip": "打开极光雪猫伴侣舞台与实时 Agent 看板 (⌘⌥C)",
+        "alignment": "left",
+        "command": "aurora-cat.open"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "appearance:write"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

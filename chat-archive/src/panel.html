@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- 遵循暗色模式规范：提前声明支持浅色与深色主题，避免加载白闪 -->
+  <meta name="color-scheme" content="light dark" />
+  <title>对话归档</title>
+  <link rel="stylesheet" href="./panel.css" />
+</head>
+<body>
+  <!-- 屏幕阅读器动态播报区域（兼容不支持 ariaNotify 的环境） -->
+  <div id="liveAnnouncer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- 冰川极光环境氛围层（纯装饰，不拦截鼠标事件） -->
+  <div class="ambient-aurora" aria-hidden="true"></div>
+
+  <!-- 应用主容器：分为“列表视图”与“详情阅读视图”两个互斥工作面 -->
+  <div id="app" class="app-shell">
+    <!-- ==================== 视图一：全部聊天记录列表 ==================== -->
+    <section id="listView" class="view view-list" aria-label="全部聊天记录">
+      <!-- 顶部冰川控制区：概览霜卡 + 搜索控制行 + 助手胶囊筛选 -->
+      <header class="top-bar">
+        <!-- 概览霜卡：品牌标题、操作入口、实时分色空间占比条与排序 -->
+        <div class="hero-card">
+          <div class="header-row">
+            <div class="brand">
+              <span class="brand-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="5" rx="1.5" />
+                  <path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4" />
+                </svg>
+              </span>
+              <div class="brand-text">
+                <h1 class="brand-title">对话归档</h1>
+                <p id="headerMeta" class="brand-subtitle">正在扫描本地记录…</p>
+              </div>
+            </div>
+
+            <div class="header-actions">
+              <button id="toggleSelectBtn" type="button" class="btn-chip" aria-pressed="false" title="开启或关闭批量管理">
+                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m3 6 2 2 3-4M3 14l2 2 3-4M12 6h9M12 14h9" />
+                </svg>
+                <span>多选</span>
+              </button>
+              <button id="refreshBtn" type="button" class="btn-icon" aria-label="刷新聊天记录" title="重新扫描本地记录">
+                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                  <path d="M3 3v5h5" />
+                  <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                  <path d="M16 16h5v5" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- 各助手占用空间分色进度条（由 JS 按真实字节数动态渲染） -->
+          <div id="storageBar" class="storage-bar" role="img" aria-label="各助手占用空间分布"></div>
+
+          <!-- 概览卡底栏：助手图例 + 紧凑排序选择器 -->
+          <div class="hero-footer">
+            <div id="storageLegend" class="storage-legend"></div>
+
+            <div class="sort-control">
+              <label for="sortSelect" class="sr-only">排序方式</label>
+              <select id="sortSelect" class="sort-select" aria-label="排序方式">
+                <option value="newest">按最新时间</option>
+                <option value="messages">按消息条数</option>
+                <option value="size">按占用空间</option>
+              </select>
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m7 10 5 5 5-5" />
+              </svg>
+            </div>
+          </div>
+        </div>
+
+        <!-- 搜索框（按 / 快捷聚焦）+ 子任务过滤胶囊开关 -->
+        <div class="search-row">
+          <div class="search-box">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            <input
+              id="searchInput"
+              type="search"
+              class="search-input"
+              placeholder="搜索标题、项目或助手"
+              aria-label="搜索聊天记录"
+              aria-keyshortcuts="/"
+              autocomplete="off"
+            />
+            <button id="clearSearchBtn" type="button" class="search-clear" aria-label="清空搜索" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+            <kbd class="search-shortcut" aria-hidden="true">/</kbd>
+          </div>
+
+          <label class="subagent-toggle" title="勾选后隐藏子任务会话">
+            <input id="hideSubagentsChk" type="checkbox" />
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="12" height="10" rx="2" />
+              <path d="M9 14v4a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-4" />
+            </svg>
+            <span class="subagent-toggle-text">藏子任务</span>
+          </label>
+        </div>
+
+        <!-- 助手筛选胶囊组：使用原生按钮与 aria-pressed 表达当前激活态 -->
+        <div id="agentTabs" class="agent-tabs" role="group" aria-label="按 AI 助手筛选">
+          <button type="button" class="agent-tab is-active" aria-pressed="true" data-agent="all">
+            <span>全部</span><span class="tab-count" data-count="all">0</span>
+          </button>
+          <button type="button" class="agent-tab agent-antigravity" aria-pressed="false" data-agent="antigravity">
+            <span class="tab-dot" aria-hidden="true"></span>
+            <span>反重力</span><span class="tab-count" data-count="antigravity">0</span>
+          </button>
+          <button type="button" class="agent-tab agent-codex" aria-pressed="false" data-agent="codex">
+            <span class="tab-dot" aria-hidden="true"></span>
+            <span>Codex</span><span class="tab-count" data-count="codex">0</span>
+          </button>
+          <button type="button" class="agent-tab agent-claude" aria-pressed="false" data-agent="claude">
+            <span class="tab-dot" aria-hidden="true"></span>
+            <span>Claude</span><span class="tab-count" data-count="claude">0</span>
+          </button>
+          <button type="button" class="agent-tab agent-grok" aria-pressed="false" data-agent="grok">
+            <span class="tab-dot" aria-hidden="true"></span>
+            <span>Grok</span><span class="tab-count" data-count="grok">0</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- 会话列表滚动主区 -->
+      <main id="listScroller" class="scroller list-scroller" aria-live="polite">
+        <div id="sessionList" class="session-list"></div>
+      </main>
+
+      <!-- 批量管理模式下的底部悬浮毛玻璃操作栏 -->
+      <footer id="bulkBar" class="bulk-bar" hidden>
+        <div class="bulk-info">
+          <button id="selectAllBtn" type="button" class="btn-link">全选当前</button>
+          <span id="bulkCount" class="bulk-count">已选 0 项</span>
+        </div>
+        <div class="bulk-actions">
+          <button id="cancelSelectBtn" type="button" class="btn-ghost-sm">取消</button>
+          <button id="bulkDeleteBtn" type="button" class="btn-danger-sm" disabled>移入废纸篓</button>
+        </div>
+      </footer>
+    </section>
+
+    <!-- ==================== 视图二：单条聊天记录阅读器 ==================== -->
+    <section id="detailView" class="view view-detail" aria-label="聊天记录详情" hidden>
+      <header class="detail-header">
+        <div class="detail-nav">
+          <button id="backBtn" type="button" class="btn-back" aria-label="返回会话列表">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m15 18-6-6 6-6" />
+            </svg>
+            <span>返回</span>
+          </button>
+
+          <div class="detail-actions">
+            <button id="resumeBtn" type="button" class="btn-icon-label" title="在 Orca 中继续此对话">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="6 4 20 12 6 20 6 4" />
+              </svg>
+              <span>继续</span>
+            </button>
+            <button id="exportBtn" type="button" class="btn-icon" aria-label="导出为 Markdown" title="导出为 Markdown 文件">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+            </button>
+            <button id="revealBtn" type="button" class="btn-icon" aria-label="在访达中显示" title="在访达中显示源文件">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
+              </svg>
+            </button>
+            <button id="detailDeleteBtn" type="button" class="btn-icon btn-icon-danger" aria-label="移入废纸篓" title="移入废纸篓">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 6h18" />
+                <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="detail-meta-card">
+          <div class="detail-badges">
+            <span id="detailAgentPill" class="agent-label"></span>
+            <span id="detailOriginTag" class="meta-tag"></span>
+            <span id="detailRunningPill" class="running-pill" hidden>
+              <span class="live-dot" aria-hidden="true"></span>
+              <span>运行中</span>
+            </span>
+          </div>
+          <h2 id="detailTitle" class="detail-title"></h2>
+          <p id="detailSubMeta" class="detail-submeta"></p>
+        </div>
+
+        <!-- 会话内关键词筛选 -->
+        <div class="detail-search-row">
+          <div class="search-box detail-search-box">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            <input
+              id="detailFilterInput"
+              type="search"
+              class="detail-filter-input"
+              placeholder="在当前对话中筛选消息…"
+              aria-label="在当前对话中筛选消息"
+            />
+          </div>
+          <span id="detailMatchCount" class="detail-match-count"></span>
+        </div>
+      </header>
+
+      <main id="detailScroller" class="scroller detail-scroller">
+        <div id="detailBanner" class="info-banner" hidden></div>
+        <div id="messageList" class="message-list"></div>
+      </main>
+    </section>
+  </div>
+
+  <!-- 原生删除确认弹层：遵循原生 <dialog> 与 light-dismiss 规范，默认聚焦在安全按钮“取消” -->
+  <dialog id="deleteDialog" class="confirm-dialog" closedby="any" aria-labelledby="deleteDialogTitle">
+    <form method="dialog" class="dialog-card">
+      <div class="dialog-head">
+        <span class="dialog-warn-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 6h18" />
+            <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+          </svg>
+        </span>
+        <h1 id="deleteDialogTitle" class="dialog-title">移入系统废纸篓？</h1>
+      </div>
+
+      <p id="deleteDialogDesc" class="dialog-desc"></p>
+      <ul id="deletePreviewList" class="dialog-preview-list"></ul>
+      <p class="dialog-safety-note">文件会移至 macOS 废纸篓而不是永久销毁，误删时可在废纸篓中还原。</p>
+
+      <div class="dialog-footer">
+        <button type="submit" value="cancel" class="btn-secondary" autofocus>取消</button>
+        <button type="submit" value="confirm" class="btn-danger">确认移入废纸篓</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 底部轻量通知浮层：遵循 popover="manual" 规范 -->
+  <div id="toastRegion" class="toast-region" role="region" aria-label="操作提示">
+    <div id="toastEl" class="toast-card" popover="manual">
+      <span id="toastText" class="toast-text"></span>
+      <button type="button" class="toast-close" popovertarget="toastEl" popovertargetaction="hide" aria-label="关闭提示">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 6 6 18" />
+          <path d="m6 6 12 12" />
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <script type="module" src="./panel.js"></script>
+</body>
+</html>

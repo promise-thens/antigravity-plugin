@@ -1,0 +1,67 @@
+{
+  "manifestVersion": 2,
+  "id": "chat-archive",
+  "name": "对话归档",
+  "version": "0.1.0",
+  "description": "统一查看、搜索、预览与安全回收本机各 AI 助手（Antigravity、Claude、Codex、Grok）的历史聊天记录。",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "chat-archive",
+        "title": "对话归档",
+        "icon": {
+          "path": "M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 4v-4H6a2 2 0 0 1-2-2V6M8 9h8M8 12.5h5",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "commands": [
+      {
+        "id": "chat-archive.open",
+        "title": "对话归档：打开聊天记录",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "chat-archive.open",
+        "key": "Mod+Alt+H",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "chat-archive-entry",
+        "text": "对话归档",
+        "icon": "folder",
+        "tooltip": "打开对话归档，统一查看与清理所有聊天记录 (⌘⌥H)",
+        "alignment": "left",
+        "command": "chat-archive.open"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "history:read"
+    }
+  ]
+}

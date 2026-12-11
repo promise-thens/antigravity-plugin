@@ -9,6 +9,13 @@ Antigravity 自定义插件仓库。
   - **代码路线**：内嵌 GitNexus 本地知识图谱引擎（纯索引模式 `--index-only`，不向业务仓库写入多余配置文件），提供 IDE 嵌套目录树、执行流 / 前后端接口路由 / 符号图谱浏览，以及 n8n / FigJam 立体卡片与步骤源码双视图；
   - **功能路线**：以思维导图全量盘点项目功能目录树，支持 AI 自动按模块深挖前后端取数口径、计算公式与交互联动，并与内置编辑器双向跳转精修源码；
   - **业务路线**：默认以端到端整体流程图（无泳道分块，支持一键切换横/纵向泳道）按跨菜单业务先后依赖串联完整主线，支持挂载功能路线卡片双轨标脏联动、整链替换旧碎片，以及导出扁平或泳道 Mermaid 手册。所有功能路线、业务路线、项目概览与多文件夹组合项目统一保存在跨宿主共享目录 `~/.dev-atlas/`，在 Antigravity、Codex、Claude 等客户端间自动互通。
+- [`dual-swarm`](./dual-swarm)（详细说明见 [`dual-swarm/plugin/README.md`](./dual-swarm/plugin/README.md)）：原生纯 Skill 异构双核协作插件（v0.3.0），全程在 Antigravity 当前对话通过原生进度条与中文播报驱动，旨在发挥 Antigravity 与 Codex 各自长板：按最难验证的风险点定主责、按判断难度与出错代价分级推理、支持独立盲审追链与实验收敛双核会诊，并内置独立临时目录与严格验收校验等可靠性底座。
+
+### Dual Swarm 安装（Antigravity，零依赖免构建）
+
+```bash
+node dual-swarm/scripts/install-plugin.mjs
+```
 
 ## 安装到 Codex 桌面端
 

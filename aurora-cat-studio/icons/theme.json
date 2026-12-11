@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "icons": {
+    "file": "icons/file.svg",
+    "folder": "icons/folder.svg",
+    "folder-open": "icons/folder-open.svg"
+  },
+  "fileNames": {
+    "orca-plugin.json": "icons/json.svg",
+    "package.json": "icons/json.svg",
+    "tsconfig.json": "icons/config.svg",
+    ".gitignore": "icons/git.svg",
+    ".gitattributes": "icons/git.svg",
+    "readme.md": "icons/markdown.svg",
+    "license": "icons/markdown.svg"
+  },
+  "fileExtensions": {
+    "ts": "icons/ts.svg",
+    "mts": "icons/ts.svg",
+    "cts": "icons/ts.svg",
+    "tsx": "icons/tsx.svg",
+    "js": "icons/js.svg",
+    "mjs": "icons/js.svg",
+    "cjs": "icons/js.svg",
+    "jsx": "icons/jsx.svg",
+    "vue": "icons/vue.svg",
+    "html": "icons/html.svg",
+    "htm": "icons/html.svg",
+    "css": "icons/css.svg",
+    "scss": "icons/css.svg",
+    "less": "icons/css.svg",
+    "json": "icons/json.svg",
+    "jsonc": "icons/json.svg",
+    "md": "icons/markdown.svg",
+    "mdx": "icons/markdown.svg",
+    "py": "icons/python.svg",
+    "go": "icons/go.svg",
+    "rs": "icons/rust.svg",
+    "sh": "icons/shell.svg",
+    "zsh": "icons/shell.svg",
+    "bash": "icons/shell.svg",
+    "yml": "icons/yaml.svg",
+    "yaml": "icons/yaml.svg",
+    "toml": "icons/config.svg",
+    "env": "icons/config.svg",
+    "png": "icons/image.svg",
+    "jpg": "icons/image.svg",
+    "jpeg": "icons/image.svg",
+    "webp": "icons/image.svg",
+    "svg": "icons/image.svg",
+    "gif": "icons/image.svg"
+  }
+}

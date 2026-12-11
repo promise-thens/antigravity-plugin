@@ -1,0 +1,1017 @@
+/**
+ * 极光猫猫工作室 · 2.5D 活世界四象限 HUD 样式表
+ * 支持大画布宽屏四象限悬浮控制台 + 窄侧边栏自适应底部抽屉，融合晨雪/极夜双生毛玻璃质感。
+ */
+
+:root {
+  color-scheme: dark light;
+  --font-sans: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif);
+  --font-mono: var(--orca-font-mono, ui-monospace, "SF Mono", Menlo, monospace);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ==================== 昼夜主题变量 ==================== */
+.stage-root {
+  position: relative;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+  user-select: none;
+
+  /* 极夜深色 HUD 变量 */
+  --hud-bg: rgba(13, 19, 32, 0.78);
+  --hud-card-item: rgba(255, 255, 255, 0.035);
+  --hud-card-hover: rgba(92, 224, 200, 0.1);
+  --hud-border: rgba(148, 179, 214, 0.16);
+  --hud-shadow: 0 12px 32px rgba(2, 6, 16, 0.48), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+  --text-main: #eef5ff;
+  --text-sub: #8fa5c4;
+  --text-dim: #647b99;
+  --divider: rgba(148, 179, 214, 0.13);
+  --accent: #5ce0c8;
+  --gold: #f5b963;
+  --amber: #f59e0b;
+  --green: #34d399;
+  --pill-bg: rgba(255, 255, 255, 0.06);
+  --pill-active-bg: #39b8a8;
+  --pill-active-fg: #05181c;
+  --scrollbar-thumb: rgba(148, 186, 224, 0.3);
+}
+
+.stage-root[data-theme="day"] {
+  /* 晨雪浅色毛玻璃 HUD 变量 */
+  --hud-bg: rgba(248, 252, 255, 0.8);
+  --hud-card-item: rgba(20, 62, 92, 0.045);
+  --hud-card-hover: rgba(20, 143, 138, 0.1);
+  --hud-border: rgba(255, 255, 255, 0.9);
+  --hud-shadow: 0 10px 28px rgba(22, 58, 86, 0.12), 0 0 0 1px rgba(20, 143, 138, 0.14);
+  --text-main: #132537;
+  --text-sub: #4d677e;
+  --text-dim: #738ca3;
+  --divider: rgba(22, 56, 82, 0.1);
+  --accent: #0f8b85;
+  --gold: #c97a08;
+  --amber: #d97706;
+  --green: #059669;
+  --pill-bg: rgba(20, 62, 92, 0.07);
+  --pill-active-bg: #127d78;
+  --pill-active-fg: #ffffff;
+  --scrollbar-thumb: rgba(65, 102, 128, 0.28);
+}
+
+/* ==================== 全屏 2.5D 工作室画布 ==================== */
+.world-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+}
+
+/* ==================== 四象限悬浮 HUD 通用样式 ==================== */
+.hud-panel {
+  position: absolute;
+  z-index: 10;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hud-panel > * {
+  pointer-events: auto;
+}
+
+.hud-top-left {
+  top: 12px;
+  left: 12px;
+  width: 214px;
+}
+
+.hud-top-right {
+  top: 12px;
+  right: 12px;
+  width: 224px;
+}
+
+.hud-bottom-left {
+  bottom: 12px;
+  left: 12px;
+  width: 256px;
+}
+
+.hud-bottom-right {
+  bottom: 12px;
+  right: 12px;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* 标题和状态保持单行，项目名使用剩余宽度。 */
+.brand-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  line-height: 1.4;
+  white-space: nowrap;
+  border-radius: 10px;
+  background: var(--hud-bg);
+  border: 1px solid var(--hud-border);
+  box-shadow: var(--hud-shadow);
+  backdrop-filter: blur(16px) saturate(155%);
+  -webkit-backdrop-filter: blur(16px) saturate(155%);
+}
+
+.brand-accent {
+  flex: none;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 780;
+  letter-spacing: 0.02em;
+  color: var(--gold);
+}
+
+.brand-sub {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10.5px;
+  color: var(--text-sub);
+}
+
+.mood-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.8px;
+  font-weight: 650;
+}
+
+.mood-badge.is-working {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+
+.mood-badge.is-attention {
+  background: color-mix(in srgb, var(--amber) 22%, transparent);
+  color: var(--amber);
+}
+
+.mood-badge.is-quiet {
+  background: var(--pill-bg);
+  color: var(--text-sub);
+}
+
+/* 通用毛玻璃 HUD 卡片 */
+.hud-card {
+  border-radius: 12px;
+  background: var(--hud-bg);
+  color: var(--text-main);
+  border: 1px solid var(--hud-border);
+  box-shadow: var(--hud-shadow);
+  backdrop-filter: blur(16px) saturate(155%);
+  -webkit-backdrop-filter: blur(16px) saturate(155%);
+  overflow: hidden;
+  transition: border-color 0.3s ease;
+}
+
+.stage-root[data-mood="attention"] .hud-roster-card {
+  border-color: color-mix(in srgb, var(--amber) 50%, var(--hud-border));
+}
+
+.hud-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--divider);
+}
+
+.hud-head-title {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 720;
+  letter-spacing: 0.02em;
+  color: var(--text-main);
+}
+
+.hud-head-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.hud-head-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.scope-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1.5px;
+  border-radius: 7px;
+  background: var(--pill-bg);
+}
+
+.scope-btn {
+  height: 17px;
+  padding: 0 5.5px;
+  border: none;
+  border-radius: 5.5px;
+  background: transparent;
+  color: var(--text-sub);
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 620;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.scope-btn:hover {
+  color: var(--text-main);
+}
+
+.scope-btn.is-active {
+  background: var(--pill-active-bg);
+  color: var(--pill-active-fg);
+}
+
+.ws-row.is-current {
+  background: var(--hud-card-item);
+}
+
+.ws-current-dot {
+  display: inline-block;
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 999px;
+  margin-right: 5px;
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+  vertical-align: middle;
+}
+
+.hud-count,
+.hud-sub-metric {
+  font-family: var(--font-mono);
+  font-size: 10.2px;
+  color: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-fold-btn {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-sub);
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1;
+  transition: transform 0.18s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.hud-fold-btn:hover {
+  background: var(--pill-bg);
+  color: var(--text-main);
+}
+
+.hud-fold-btn[aria-expanded="false"] {
+  transform: rotate(-90deg);
+}
+
+.hud-card-body {
+  padding: 7px 8px 8px;
+}
+
+/* ==================== 猫猫花名册 & 工作区列表 ==================== */
+.roster-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 280px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.roster-item {
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  padding: 5px 7px;
+  background: var(--hud-card-item);
+  color: var(--text-main);
+  font-family: inherit;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.roster-item:hover {
+  background: var(--hud-card-hover);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.roster-item.is-selected {
+  background: var(--hud-card-hover);
+  border-color: color-mix(in srgb, var(--accent) 62%, transparent);
+}
+
+.cat-avatar-wrap {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  background: var(--pill-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.roster-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.roster-top-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.roster-name {
+  font-size: 11.5px;
+  font-weight: 680;
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.roster-engine-tag {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--pill-bg);
+  color: var(--text-sub);
+  font-size: 9.5px;
+  line-height: 15px;
+}
+
+.roster-status-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.2px;
+  color: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+}
+
+.state-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--text-dim);
+}
+
+.state-dot.is-working {
+  background: var(--gold);
+  box-shadow: 0 0 6px var(--gold);
+  animation: pulseDot 1.6s ease-in-out infinite;
+}
+
+.state-dot.is-attention {
+  background: var(--amber);
+  box-shadow: 0 0 8px var(--amber);
+  animation: pulseDot 1.1s ease-in-out infinite;
+}
+
+.state-dot.is-done {
+  background: var(--text-dim);
+}
+
+.ws-section {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--divider);
+}
+
+.ws-section-title,
+.usage-section-label {
+  font-family: var(--font-mono);
+  font-size: 9.4px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+  margin-bottom: 5px;
+}
+
+.workspace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 92px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.ws-row {
+  width: 100%;
+  border: none;
+  border-radius: 6px;
+  padding: 3.5px 6px;
+  background: transparent;
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 10.8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.ws-row:hover {
+  background: var(--hud-card-hover);
+}
+
+.ws-row-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-row-branch {
+  margin-left: 4px;
+  color: var(--text-dim);
+  font-size: 9.8px;
+  font-family: var(--font-mono);
+}
+
+.ws-row-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--gold);
+  flex-shrink: 0;
+}
+
+/* ==================== 右上 USAGE 真实算力与 Token 看板 ==================== */
+.provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.provider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.provider-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.provider-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.provider-name {
+  font-size: 11.2px;
+  font-weight: 680;
+  color: var(--text-main);
+}
+
+.provider-running {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--green) 18%, transparent);
+  color: var(--green);
+  font-size: 9.2px;
+  font-weight: 650;
+}
+
+.provider-tokens {
+  font-family: var(--font-mono);
+  font-size: 10.2px;
+  font-weight: 650;
+  color: var(--text-main);
+  font-variant-numeric: tabular-nums;
+}
+
+.provider-sub {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.6px;
+  color: var(--text-dim);
+}
+
+.provider-cache {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 9px;
+  color: var(--text-dim);
+  opacity: 0.85;
+  font-variant-numeric: tabular-nums;
+}
+
+.provider-bar-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--pill-bg);
+  overflow: hidden;
+}
+
+.provider-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.45s ease;
+}
+
+.usage-divider {
+  height: 1px;
+  background: var(--divider);
+  margin: 9px 0 8px;
+}
+
+.token-kpi-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.token-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--hud-card-item);
+}
+
+.kpi-label {
+  font-family: var(--font-mono);
+  font-size: 8.6px;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+}
+
+.kpi-val {
+  font-family: var(--font-mono);
+  font-size: 17px;
+  font-weight: 800;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+
+.kpi-val.is-gold {
+  color: var(--gold);
+}
+
+.kpi-val.is-cyan {
+  color: var(--accent);
+}
+
+.kpi-unit {
+  font-size: 9.4px;
+  color: var(--text-dim);
+}
+
+.usage-footnote {
+  margin-top: 7px;
+  font-size: 9.5px;
+  color: var(--text-dim);
+  line-height: 1.35;
+}
+
+/* ==================== 左下 ACTIVITY 小战报与心跳 ==================== */
+.activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 132px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.activity-row {
+  width: 100%;
+  border: none;
+  border-radius: 6px;
+  padding: 3px 5px;
+  background: transparent;
+  color: var(--text-sub);
+  font-family: inherit;
+  font-size: 10.4px;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.activity-row:hover {
+  background: var(--hud-card-hover);
+  color: var(--text-main);
+}
+
+.act-time {
+  font-family: var(--font-mono);
+  font-size: 9.6px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.act-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.act-dot.is-started { background: var(--gold); }
+.act-dot.is-attention { background: var(--amber); }
+.act-dot.is-done,
+.act-dot.is-all_done { background: var(--green); }
+
+.act-text {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-footer-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--hud-bg);
+  border: 1px solid var(--hud-border);
+  box-shadow: var(--hud-shadow);
+  backdrop-filter: blur(14px);
+  font-size: 10.5px;
+  color: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+}
+
+.live-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  background: var(--green);
+  box-shadow: 0 0 8px var(--green);
+  animation: pulseDot 2s ease-in-out infinite;
+}
+
+/* ==================== 右下控制胶囊 ==================== */
+.dock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 4px;
+  border-radius: 10px;
+  background: var(--hud-bg);
+  border: 1px solid var(--hud-border);
+  box-shadow: var(--hud-shadow);
+  backdrop-filter: blur(16px) saturate(155%);
+  -webkit-backdrop-filter: blur(16px) saturate(155%);
+}
+
+.dock-btn {
+  height: 23px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-sub);
+  font-family: var(--font-mono);
+  font-size: 10.4px;
+  font-weight: 640;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.dock-btn:hover {
+  background: var(--pill-bg);
+  color: var(--text-main);
+}
+
+.dock-btn.is-active {
+  background: var(--pill-active-bg);
+  color: var(--pill-active-fg);
+}
+
+.dock-demo-btn.is-active {
+  background: var(--gold);
+  color: #1c1205;
+}
+
+.dock-icon-btn {
+  width: 23px;
+  padding: 0;
+  font-size: 13px;
+}
+
+.dock-zoom-val {
+  min-width: 38px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 10.4px;
+  font-weight: 650;
+  color: var(--text-main);
+  font-variant-numeric: tabular-nums;
+}
+
+.dock-sep {
+  width: 1px;
+  height: 13px;
+  margin: 0 2px;
+  background: var(--divider);
+}
+
+/* 选中猫猫时的底部居中快捷操作条 */
+.selected-cat-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 54px;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 5px 12px;
+  border-radius: 999px;
+  background: var(--hud-bg);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--hud-border));
+  box-shadow: var(--hud-shadow);
+  backdrop-filter: blur(16px);
+  font-size: 11px;
+  color: var(--text-main);
+  max-width: calc(100% - 28px);
+}
+
+.selected-cat-info {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.selected-cat-btn {
+  flex-shrink: 0;
+  border: none;
+  border-radius: 999px;
+  padding: 3px 9px;
+  background: var(--pill-active-bg);
+  color: var(--pill-active-fg);
+  font-family: inherit;
+  font-size: 10.4px;
+  font-weight: 680;
+  cursor: pointer;
+}
+
+.empty-hint {
+  padding: 8px 4px;
+  text-align: center;
+  font-size: 10.5px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+/* 顶部/底部轻量 Toast */
+.stage-toast {
+  inset: 14px auto auto 50%;
+  transform: translateX(-50%);
+  margin: 0;
+  max-width: 300px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--hud-border);
+  background: var(--hud-bg);
+  color: var(--text-main);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--hud-shadow);
+  font-size: 11px;
+  text-align: center;
+}
+
+.stage-toast:is(:popover-open, .\:popover-open) {
+  display: block;
+}
+
+/* 默认隐藏窄屏专用 Tab 条 */
+.compact-tabs {
+  display: none;
+}
+
+@keyframes pulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.42; transform: scale(0.76); }
+}
+
+/* ==================== 窄侧边栏自适应布局（< 760px） ==================== */
+@media (max-width: 759px) {
+  .hud-top-left {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    width: auto;
+    pointer-events: none;
+  }
+
+  /* 窄屏顶部第一行：左侧简洁品牌徽章（隐藏副标省空间，防撞车） */
+  .hud-top-left .brand-pill {
+    position: fixed;
+    top: 8px;
+    left: 8px;
+    z-index: 12;
+    width: fit-content;
+    padding: 4px 8px;
+    gap: 5px;
+  }
+
+  .hud-top-left .brand-sub {
+    display: none;
+  }
+
+  /* 窄屏顶部第二行：昼夜 + 缩放胶囊清爽错开，绝不遮挡品牌条 */
+  .hud-bottom-right {
+    top: 40px;
+    left: 8px;
+    right: 8px;
+    bottom: auto;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .hud-bottom-right .dock-pill {
+    padding: 2px 3px;
+  }
+
+  .hud-bottom-right .dock-btn {
+    height: 21px;
+    padding: 0 6px;
+    font-size: 9.8px;
+  }
+
+  /* 三个信息卡片统一收纳到底部抽屉，按 tab 切换！ */
+  .hud-top-left .hud-roster-card,
+  .hud-top-right,
+  .hud-bottom-left {
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    top: auto;
+    bottom: 42px;
+    width: auto;
+    z-index: 11;
+  }
+
+  .hud-bottom-left .live-footer-pill {
+    display: none;
+  }
+
+  .compact-tabs {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    z-index: 13;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--hud-bg);
+    border: 1px solid var(--hud-border);
+    box-shadow: var(--hud-shadow);
+    backdrop-filter: blur(16px);
+  }
+
+  .compact-tab {
+    flex: 1;
+    height: 24px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-sub);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 620;
+    cursor: pointer;
+  }
+
+  .compact-tab.is-active {
+    background: var(--pill-active-bg);
+    color: var(--pill-active-fg);
+  }
+
+  .compact-hide-btn {
+    flex: 0 0 auto;
+    padding: 0 9px;
+    color: var(--text-dim);
+  }
+
+  /* 由 JS 的 data-compact-tab 控制当前显示哪个抽屉 */
+  .stage-root[data-compact-tab="none"] .hud-roster-card,
+  .stage-root[data-compact-tab="none"] .hud-top-right,
+  .stage-root[data-compact-tab="none"] .hud-bottom-left,
+  .stage-root[data-compact-tab="roster"] .hud-top-right,
+  .stage-root[data-compact-tab="roster"] .hud-bottom-left,
+  .stage-root[data-compact-tab="activity"] .hud-roster-card,
+  .stage-root[data-compact-tab="activity"] .hud-top-right,
+  .stage-root[data-compact-tab="usage"] .hud-roster-card,
+  .stage-root[data-compact-tab="usage"] .hud-bottom-left {
+    display: none;
+  }
+
+  .roster-list {
+    max-height: 156px;
+  }
+
+  .selected-cat-bar {
+    bottom: 48px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot,
+  .state-dot {
+    animation: none;
+  }
+}

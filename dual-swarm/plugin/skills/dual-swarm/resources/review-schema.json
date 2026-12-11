@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["pass", "summary", "blockers", "nits"],
+  "properties": {
+    "pass": { "type": "boolean" },
+    "summary": { "type": "string" },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "file", "detail"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "file": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    },
+    "nits": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "dual-swarm",
+  "displayName": "Dual Swarm",
+  "version": "0.3.1",
+  "description": "原生纯 Skill 异构双核协作工作流：在当前对话通过原生进度条驱动，结合 Antigravity 与 Codex 各自长板按风险点分工、质量分级推理、独立盲审、局部续审与实验收敛会诊。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "用 dual-swarm 让 Codex 独立盲审一下当前改动",
+    "用 dual-swarm 发挥双核长板协作开发这个功能并交叉审查",
+    "用 dual-swarm 对这个疑难问题发起一次双核会诊"
+  ]
+}

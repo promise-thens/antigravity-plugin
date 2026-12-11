@@ -1,0 +1,47 @@
+{
+  "manifestVersion": 2,
+  "id": "glacier-frost-theme",
+  "name": "冰川冷萃 · Glacier Frost",
+  "version": "1.2.1",
+  "description": "极简苹果与 Linear 质感的冰川冷萃蓝灰皮肤套装：提供强色阶立体画框/黑曜纵深与轻盈晨雾/极夜四套主题，同步适配 Orca 全局界面、代码编辑器、Diff 高亮与终端 ANSI 16 色。",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "data",
+  "contributes": {
+    "themes": [
+      {
+        "id": "glacier-frame-light",
+        "title": "冰川冷萃 · 立体画框（浅色）",
+        "path": "themes/glacier-frame-light.json"
+      },
+      {
+        "id": "glacier-depth-dark",
+        "title": "冰川冷萃 · 黑曜纵深（深色）",
+        "path": "themes/glacier-depth-dark.json"
+      },
+      {
+        "id": "glacier-frost-light",
+        "title": "冰川冷萃 · 晨雾轻盈（浅色）",
+        "path": "themes/glacier-frost-light.json"
+      },
+      {
+        "id": "glacier-frost-dark",
+        "title": "冰川冷萃 · 极夜沉静（深色）",
+        "path": "themes/glacier-frost-dark.json"
+      }
+    ],
+    "terminalThemes": [
+      {
+        "id": "glacier-frost-terminal-light",
+        "title": "冰川冷萃 · 浅色（终端）",
+        "path": "terminal/glacier-frost-light.json"
+      },
+      {
+        "id": "glacier-frost-terminal-dark",
+        "title": "冰川冷萃 · 深色（终端）",
+        "path": "terminal/glacier-frost-dark.json"
+      }
+    ]
+  }
+}
