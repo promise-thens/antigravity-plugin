@@ -4,6 +4,8 @@
  * 每秒脉搏计时、本机真实 Token 看板、满员 DEMO 演示模式，以及昼夜全局主题联动。
  */
 
+import { nickname, personality, splitFloors } from './cat-life.js'
+import { showInsights } from './insights.js'
 import { CAT_PROFILES, createStudioWorld, renderCatAvatarSvg } from './studio-world.js'
 
 const LONG_WORK_MS = 5 * 60 * 1000
@@ -19,8 +21,12 @@ const state = {
     scope: 'project',
     collapsed: false,
     activityOpen: false,
+    quality: 'balanced', pins: [], notes: {}, autoFocus: false,
     demoMode: false
   },
+  floor: 0,
+  outside: false,
+  floors: [[]],
   snapshot: null,
   selectedCat: null,
   compactTab: 'roster',
@@ -68,6 +74,13 @@ const els = {
   liveAnnouncer: document.getElementById('liveAnnouncer')
 }
 
+const byId = id => document.getElementById(id)
+const desk = byId('desk')
+const body = byId('deskBody')
+const waiting = cat => cat.state === 'waiting' || cat.state === 'blocked'
+const task = cat => state.prefs.notes[cat.id] || cat.taskTitle || (cat.title !== cat.agent && cat.title) || cat.workspaceName
+const effects = { snow: '飘雪', rain: '细雨', storm: '暴雪', stardust: '星尘', aurora: '极光', off: '晴空' }
+let period = ''
 let toastTimer = null
 let demoTimer = null
 let demoSnapshot = null
@@ -84,7 +97,14 @@ function escapeHtml(str) {
 }
 
 /** 计算当前解析后的昼夜主题（day / night） */
+function localLight() {
+  if (state.prefs.mode !== 'clock') return ''
+  const hour = new Date().getHours()
+  return hour < 6 || hour >= 23 ? 'late' : hour < 9 ? 'dawn' : hour < 17 ? 'day' : hour < 19 ? 'dusk' : 'night'
+}
+
 function getResolvedTheme() {
+  if (period) return period === 'late' || period === 'night' ? 'night' : 'day'
   if (state.prefs.mode === 'day') return 'day'
   if (state.prefs.mode === 'night') return 'night'
   return state.hostScheme === 'dark' ? 'night' : 'day'
@@ -282,6 +302,7 @@ function createDemoSnapshot() {
       available: true,
       todayTokens: 14_400_000,
       weekTokens: 58_200_000,
+      dailyTokens: [3200000, 8700000, 4400000, 6500000, 13700000, 7300000, 14400000],
       totalSessions7d: 26,
       providers: [
         { agentKind: 'antigravity', label: '反重力', todayTokens: 7_200_000, weekTokens: 29_800_000, sessions7d: 12, runningCount: 1, sharePct: 51, todayCacheReadTokens: 6_100_000, cacheReadTokens: 25_400_000 },
@@ -296,7 +317,7 @@ function createDemoSnapshot() {
 
 /** 演示模式下定时随机让某只猫猫切换干活/摸鱼，展示完整走动寻路生命力 */
 function stepDemoSimulation() {
-  if (!state.prefs.demoMode || !demoSnapshot) return
+  if (!state.prefs.demoMode || !demoSnapshot || document.visibilityState === 'hidden') return
   const now = Date.now()
   const idx = Math.floor(Math.random() * demoSnapshot.agents.length)
   const target = demoSnapshot.agents[idx]
@@ -317,6 +338,7 @@ function stepDemoSimulation() {
     id: `demo-ev-${now}`,
     at: now,
     kind: evKind,
+    agentId: target.id,
     agent: target.agent,
     agentKind: target.agentKind,
     workspaceName: target.workspaceName,
@@ -367,8 +389,9 @@ const world = createStudioWorld(els.canvas, {
   onZoomChange(pct) {
     els.zoomPercent.textContent = `${pct}%`
   },
+  onServer() { openInsights() },
   onCatSelect(cat) {
-    state.selectedCat = cat
+    state.selectedCat = getActiveSnapshot()?.agents.find(a => a.id === cat?.id) ?? null
     renderSelectedCatBar()
     renderRosterSelection()
   },
@@ -388,12 +411,13 @@ async function focusCatTerminal(cat) {
     showToast(`演示模式：${cat.agent}（${cat.workspaceName}）正在卖力演出中 🐾`)
     return
   }
-  await window.orca?.plugin
+  const result = await window.orca?.plugin
     ?.request('stage.focusAgent', {
       terminalId: cat.terminalId || null,
       workspaceId: cat.workspaceId || null
     })
     .catch(() => undefined)
+  if (!result?.ok) showToast('无法定位，请确认终端或工作区仍然打开')
 }
 
 /** 渲染底部选中猫猫快捷条 */
@@ -403,11 +427,16 @@ function renderSelectedCatBar() {
     els.selectedCatBar.hidden = true
     return
   }
-  const stText =
-    cat.state === 'working' ? '敲代码中' : cat.state === 'waiting' || cat.state === 'blocked' ? '举爪等你' : '摸鱼休息中'
-  const prof = CAT_PROFILES[cat.agentKind] || CAT_PROFILES.other
-  els.selectedCatInfo.textContent = `${cat.agent} · ${prof.name} · ${cat.workspaceName}（${stText}）`
+  const status = cat.state === 'working' ? '工作中' : waiting(cat) ? '等你批示' : '已收工'
+  const detail = [cat.projectName, cat.workspaceName, cat.branch].filter(Boolean)
+  els.selectedCatInfo.innerHTML = `<strong>${escapeHtml(task(cat))}</strong>
+    <span>${escapeHtml(nickname(cat))} · ${escapeHtml(cat.agent)} · ${personality(cat)[1]} · ${status}
+    <time class="pulse-elapsed" data-started-at="${Number(cat.stateStartedAt)}">${formatElapsed(cat.stateStartedAt)}</time></span>
+    <span>${escapeHtml([...new Set(detail)].join(' / '))}</span>`
+  els.selectedCatInfo.title = task(cat)
+  byId('pinBtn').textContent = state.prefs.pins.includes(cat.id) ? '取消置顶' : '置顶'
   els.focusTerminalBtn.hidden = Boolean(state.prefs.demoMode)
+  els.focusTerminalBtn.textContent = cat.terminalId ? '打开终端 ↗' : '工作区 ↗'
   els.selectedCatBar.hidden = false
 }
 
@@ -431,7 +460,11 @@ function getScopedAgents(snap) {
 
 /** 渲染控制条、昼夜主题、范围按钮与窄屏抽屉态 */
 function renderControls() {
+  period = localLight()
   const theme = getResolvedTheme()
+  const used = getActiveSnapshot()?.usage?.todayTokens ?? 0
+  world.configure(state.prefs, period, used)
+  els.stageRoot.dataset.quality = state.prefs.quality
   els.stageRoot.dataset.theme = theme
   els.stageRoot.dataset.compactTab = state.compactTab
   world.setTheme(theme)
@@ -441,13 +474,13 @@ function renderControls() {
     btn.classList.toggle('is-active', btn.dataset.mode === state.prefs.mode)
   })
 
-  const effectiveScope = state.prefs.scope === 'all' ? 'all' : 'project'
+  const effectiveScope = state.prefs.demoMode || state.prefs.scope === 'all' ? 'all' : 'project'
   document.querySelectorAll('[data-scope]').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.scope === effectiveScope)
+    btn.disabled = state.prefs.demoMode
   })
 
-  const effectLabels = { snow: '❄ 飘雪', stardust: '✦ 星尘', off: '❄ 关闭' }
-  els.effectCycleBtn.textContent = effectLabels[state.prefs.effect] || '❄ 飘雪'
+  els.effectCycleBtn.textContent = effects[state.prefs.effect]
   els.effectCycleBtn.classList.toggle('is-active', state.prefs.effect !== 'off')
   els.demoBtn.classList.toggle('is-active', Boolean(state.prefs.demoMode))
 
@@ -498,22 +531,19 @@ function renderRosterAndWorkspaces(snap) {
     els.moodBadge.className = 'mood-badge is-quiet'
   }
 
+  const pendingCount = snap?.agents.filter(waiting).length || 0
+  byId('pendingBtn').textContent = '待处理 ' + pendingCount
+  byId('pendingBtn').classList.toggle('alert', pendingCount > 0)
+  byId('pendingBtn').title = '所有项目的待处理任务'
   if (agents.length === 0) {
     els.rosterList.innerHTML = isAllScope
       ? '<div class="empty-hint">工作室暂时空荡荡的～<br/>打开任意助手或点右下角 <b>演示</b> 看满屋小猫 🐾</div>'
       : `<div class="empty-hint">项目「${escapeHtml(projectLabel)}」暂无在岗猫猫<br/>点上方 <b>全部</b> 可查看其他项目 🐾</div>`
   } else {
-    // 同名工作区自动编号，方便一眼分清多只分身
-    const nameTotals = new Map()
-    for (const a of agents) {
-      const base = isAllScope && a.projectName && a.projectName !== a.workspaceName
-        ? `${a.projectName} · ${a.workspaceName}`
-        : a.workspaceName || a.title
-      nameTotals.set(base, (nameTotals.get(base) || 0) + 1)
-    }
-    const nameSeen = new Map()
-
-    els.rosterList.innerHTML = agents
+    // 同一份昵称用于花名册、场景、任务板和战报，置顶不改变工位。
+    const pinned = new Set(state.prefs.pins)
+    els.rosterList.innerHTML = [...agents]
+      .sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)))
       .map((item) => {
         const isWork = item.state === 'working'
         const isWait = item.state === 'waiting' || item.state === 'blocked'
@@ -522,21 +552,14 @@ function renderRosterAndWorkspaces(snap) {
         const statusText = isWait ? '等你批示' : isWork ? '干活中' : '摸鱼中'
         const selectedClass = state.selectedCat?.id === item.id ? ' is-selected' : ''
 
-        const baseName =
-          isAllScope && item.projectName && item.projectName !== item.workspaceName
-            ? `${item.projectName} · ${item.workspaceName}`
-            : item.workspaceName || item.title
-        const seenCount = (nameSeen.get(baseName) || 0) + 1
-        nameSeen.set(baseName, seenCount)
-        const displayName = (nameTotals.get(baseName) || 0) > 1 ? `${baseName} #${seenCount}` : baseName
-
+        const displayName = (pinned.has(item.id) ? '★ ' : '') + nickname(item)
         return `
           <button
             type="button"
             class="roster-item${selectedClass}"
             role="listitem"
             data-agent-id="${escapeHtml(item.id)}"
-            title="单击聚焦这只小猫，双击打开终端（${escapeHtml(item.projectName || item.workspaceName)}）"
+            title="${escapeHtml(task(item))} · 双击前往（${escapeHtml(item.projectName || item.workspaceName)}）"
           >
             <div class="cat-avatar-wrap">${renderCatAvatarSvg(item.agentKind)}</div>
             <div class="roster-meta">
@@ -544,6 +567,7 @@ function renderRosterAndWorkspaces(snap) {
                 <span class="roster-name">${escapeHtml(displayName)}</span>
                 <span class="roster-engine-tag">${escapeHtml(item.agent)}</span>
               </div>
+              <span class="task-line">${escapeHtml((isAllScope ? item.projectName + ' · ' : '') + task(item))}</span>
               <div class="roster-status-line">
                 <span class="state-dot ${dotClass}" aria-hidden="true"></span>
                 <span>${statusText}</span>
@@ -599,12 +623,9 @@ function renderUsage(snap) {
   els.usageHeadSummary.textContent = `今日 ${formatTokens(usage.todayTokens)}`
   els.todayTokensVal.textContent = formatTokens(usage.todayTokens)
   els.weekTokensVal.textContent = formatTokens(usage.weekTokens)
-  const hasCacheBreakdown = usage.providers.some((p) => (p.cacheReadTokens || 0) > 0)
   els.usageFootnote.textContent = state.prefs.demoMode
     ? '当前为演示数据 · 关闭「演示」即可切回本机真实统计'
-    : hasCacheBreakdown
-      ? `本机近 7 日共 ${usage.totalSessions7d} 个 Orca 会话 · 含反重力本地缓存统计`
-      : `本机近 7 日共 ${usage.totalSessions7d} 个 Orca 会话（不含独立 IDE 外部记录）`
+    : `近 7 日 · ${usage.totalSessions7d} 会话 · ${usage.partial ? '部分数据' : '增量估算'}`
 
   if (!usage.providers.length) {
     els.providerList.innerHTML = '<div class="empty-hint">近 7 日暂无会话 Token 记录</div>'
@@ -653,7 +674,8 @@ function renderUsage(snap) {
 
 /** 渲染左下实时小战报与在线心跳胶囊 */
 function renderActivities(snap) {
-  const items = snap?.activities || []
+  const items = (snap?.activities || []).filter(ev => state.prefs.demoMode || state.prefs.scope === 'all' ||
+    (ev.projectId ? ev.projectId === snap.focusedProjectId : ev.workspaceId === snap.focusedWorkspaceId))
   const visibleAgents = getScopedAgents(snap)
   const projCount = snap?.projects?.length || snap?.workspaces?.length || 0
   const catCount = visibleAgents.length
@@ -665,6 +687,7 @@ function renderActivities(snap) {
       ? `实时监工 · ${projCount} 个项目 · ${catCount} 只猫猫`
       : `跟随项目 · ${snap?.focusedProjectName || '当前项目'} · ${catCount} 只猫猫`
 
+  if (snap?.coverage?.partial) els.liveFooterText.textContent += ` · 已查 ${snap.coverage.scanned}/${snap.coverage.total} 区`
   if (items.length === 0) {
     els.activityList.innerHTML = '<div class="empty-hint">小猫们静静值守中，有新动态会立刻记在这里 🐾</div>'
     return
@@ -699,36 +722,44 @@ function renderAll() {
   renderRosterAndWorkspaces(snap)
   renderUsage(snap)
   renderActivities(snap)
-  world.syncAgents(visibleAgents)
+  state.floors = splitFloors(visibleAgents)
+  state.selectedCat = visibleAgents.find(a => a.id === state.selectedCat?.id) || null
+  if (state.selectedCat && state.selectedCat.state !== 'done') state.outside = false
+  if (state.selectedCat) state.floor = state.floors.findIndex(f => f.includes(state.selectedCat))
+  state.floor = Math.min(state.floor, state.floors.length - 1)
+  renderFloor()
+  renderSelectedCatBar()
+  if (desk.open && desk.dataset.view === 'tasks') refreshBoard()
 }
 
 /** 每秒跳动刷新花名册脉搏时长，并让久干/久等的小猫在场景里主动冒泡 */
 function tickPulse() {
   const now = Date.now()
-  els.rosterList.querySelectorAll('.pulse-elapsed[data-started-at]').forEach((node) => {
+  if (period !== localLight()) renderControls()
+  els.stageRoot.querySelectorAll('.pulse-elapsed[data-started-at]').forEach((node) => {
     const started = Number(node.dataset.startedAt)
     if (started) node.textContent = formatElapsed(started, now)
   })
 
   if (state.prefs.demoMode) return
-  const agents = state.snapshot?.agents || []
+  const agents = getScopedAgents(state.snapshot)
   const activeKeySet = new Set()
   for (const item of agents) {
     if (item.state !== 'working' && item.state !== 'waiting' && item.state !== 'blocked') continue
     const key = `${item.id}:${item.state}:${item.stateStartedAt}`
     activeKeySet.add(key)
-    if (nudgedStateKeys.has(key) || !item.stateStartedAt) continue
+    if (nudgedStateKeys.has(key) || !item.stateStartedAt || state.outside ||
+      !state.floors[state.floor].some(cat => cat.id === item.id)) continue
     const elapsed = now - item.stateStartedAt
     const mins = Math.max(1, Math.floor(elapsed / 60000))
     if ((item.state === 'waiting' || item.state === 'blocked') && elapsed >= LONG_WAIT_MS) {
       nudgedStateKeys.add(key)
       world.triggerCatBubble(item.id, `等你 ${mins} 分钟啦，快来看看我 🐾`, 'attention', 5500, true)
-      break
+      continue
     }
     if (item.state === 'working' && elapsed >= LONG_WORK_MS) {
       nudgedStateKeys.add(key)
       world.triggerCatBubble(item.id, `埋头敲了 ${mins} 分钟啦，冲刺中 💻`, 'working', 4800, false)
-      break
     }
   }
   for (const k of nudgedStateKeys) {
@@ -745,12 +776,11 @@ function handleIncomingActivity(ev) {
     return
   }
   const snap = state.snapshot
-  const matched = snap?.agents?.find(
-    (a) =>
-      (ev.terminalId && a.terminalId === ev.terminalId) ||
-      (a.agent === ev.agent && a.workspaceName === ev.workspaceName)
-  )
+  // 有唯一标识时绝不回退到同名工作区，防止同一项目多只 Codex 串台。
+  const matched = getScopedAgents(snap).find(a => ev.agentId ? a.id === ev.agentId :
+    ev.terminalId && ev.terminalId === a.terminalId && ev.workspaceId === a.workspaceId)
   if (!matched) return
+  if (ev.kind === 'attention' && state.prefs.autoFocus && !desk.open) selectCat(matched)
   const tone = ev.kind === 'attention' ? 'attention' : ev.kind === 'done' ? 'celebrate' : 'calm'
   world.triggerCatBubble(matched.id, ev.text, tone, 4800, ev.kind === 'done' || ev.kind === 'attention')
 }
@@ -762,7 +792,7 @@ async function updatePrefs(patch) {
   try {
     await window.orca?.plugin?.request('stage.prefs.set', patch)
   } catch {
-    // 忽略瞬时存储失败
+    showToast('设置暂未保存，当前面板仍可使用')
   }
 }
 
@@ -780,12 +810,16 @@ function setDemoMode(enabled) {
     showToast('已切回本机真实实时监控')
   }
   state.selectedCat = null
+  state.floor = 0
+  state.outside = false
+  world.clearSelection()
   renderSelectedCatBar()
   void updatePrefs({ demoMode: enabled })
 }
 
 /** 绑定全部界面与宿主事件 */
 function bindEvents() {
+  bindDesk()
   // 监听 Orca 深浅主题变更
   if (window.orca?.on) {
     window.orca.on('theme', (theme) => {
@@ -797,6 +831,7 @@ function bindEvents() {
   // 监听 Worker 实时推送
   if (window.orca?.plugin?.on) {
     window.orca.plugin.on('roster.changed', (snap) => {
+      if (snap.updatedAt < (state.snapshot?.updatedAt ?? 0)) return
       state.snapshot = snap
       if (!state.prefs.demoMode) renderAll()
     })
@@ -828,10 +863,7 @@ function bindEvents() {
     const snap = getActiveSnapshot()
     const item = snap?.agents?.find((a) => a.id === agentId)
     if (!item) return
-    state.selectedCat = item
-    world.focusCat(agentId)
-    renderSelectedCatBar()
-    renderRosterSelection()
+    selectCat(item)
   })
 
   els.rosterList.addEventListener('dblclick', (e) => {
@@ -847,6 +879,7 @@ function bindEvents() {
     btn.addEventListener('click', () => {
       const nextScope = btn.dataset.scope === 'all' ? 'all' : 'project'
       state.selectedCat = null
+      world.clearSelection()
       renderSelectedCatBar()
       void updatePrefs({ scope: nextScope })
     })
@@ -900,7 +933,7 @@ function bindEvents() {
 
   // 右下飘雪/星尘/关闭循环按钮
   els.effectCycleBtn.addEventListener('click', () => {
-    const order = ['snow', 'stardust', 'off']
+    const order = Object.keys(effects)
     const next = order[(order.indexOf(state.prefs.effect) + 1) % order.length]
     void updatePrefs({ effect: next })
   })
@@ -940,7 +973,7 @@ async function init() {
       window.orca.plugin.request('roster.snapshot')
     ])
     if (prefs) state.prefs = { ...state.prefs, ...prefs }
-    if (snap) state.snapshot = snap
+    if (snap && (!state.snapshot || snap.updatedAt >= state.snapshot.updatedAt)) state.snapshot = snap
   } catch {
     // 保持优雅降级
   }
@@ -956,15 +989,196 @@ async function init() {
     if (document.visibilityState === 'visible') tickPulse()
   }, 1000)
 
-  // 可见时每 15 秒静默同步一次快照兜底
+  // 状态事件负责实时性，面板可见时低频校准，跳过完全相同的数据。
   setInterval(async () => {
     if (document.visibilityState !== 'visible' || state.prefs.demoMode) return
     const snap = await window.orca?.plugin?.request?.('roster.snapshot').catch(() => null)
-    if (snap) {
-      state.snapshot = snap
-      renderAll()
-    }
-  }, 15000)
+    if (!snap || snap.updatedAt <= (state.snapshot?.updatedAt ?? 0)) return
+    const data = snap
+    const old = state.snapshot || {}
+    state.snapshot = snap
+    if (JSON.stringify(data.usage?.providers) !== JSON.stringify(old.usage?.providers) ||
+        data.usage?.partial !== old.usage?.partial || data.usage?.available !== old.usage?.available ||
+        JSON.stringify(data.projects) !== JSON.stringify(old.projects) ||
+        JSON.stringify(data.agents) !== JSON.stringify(old.agents) ||
+        data.focusedWorkspaceId !== old.focusedWorkspaceId || data.activities?.[0]?.id !== old.activities?.[0]?.id ||
+        data.coverage?.scanned !== old.coverage?.scanned || data.coverage?.total !== old.coverage?.total) renderAll()
+  }, 30000)
 }
 
 void init()
+
+/** 同步当前一层的实体，花名册和任务板始终可跳到其它楼层。 */
+function renderFloor() {
+  const button = byId('floorBtn')
+  button.hidden = state.floors.length < 2
+  button.textContent = `${state.floor + 1}/${state.floors.length}F`
+  button.title = '切换下一层'
+  byId('roofBtn').textContent = state.outside ? '回屋' : '天台'
+  world.setTerrace(state.outside)
+  const residents = state.floors[state.floor]
+  world.syncAgents(state.outside ? residents.filter(cat => cat.state === 'done') : residents)
+}
+
+function selectCat(cat) {
+  const floor = state.floors.findIndex(list => list.some(a => a.id === cat.id))
+  if (floor < 0) return
+  state.selectedCat = cat
+  if (floor !== state.floor || (state.outside && cat.state !== 'done')) {
+    if (cat.state !== 'done') state.outside = false
+    state.floor = floor
+    renderFloor()
+  }
+  world.focusCat(cat.id)
+  renderRosterSelection()
+  renderSelectedCatBar()
+}
+
+/** 三种低频视图共用一个对话框，不常驻图表和任务节点。 */
+function openDesk(view, title, content) {
+  desk.dataset.view = view
+  byId('deskTitle').textContent = title
+  body.innerHTML = content
+  desk.showModal()
+}
+
+function openInsights() {
+  openDesk('usage', state.prefs.demoMode ? '近 7 天 Token 用量 · 演示' : '近 7 天 Token 用量', '')
+  showInsights(body, getActiveSnapshot()?.usage)
+}
+
+function openBoard(group = 'all') {
+  const snap = getActiveSnapshot()
+  if (!snap) return
+  const options = (values) => [...new Set(values)].filter(Boolean).map(v => `<option>${escapeHtml(v)}</option>`).join('')
+  openDesk('tasks', '任务看板', `
+    <div class="filters">
+      <select id="boardState" aria-label="任务状态"><option value="all">全部任务</option><option value="pending">待处理</option>
+      <option value="working">工作中</option><option value="done">已收工</option><option value="history">时间轴</option></select>
+      <select id="boardProject" aria-label="项目"><option value="">全部项目</option>${snap.projects.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('')}</select>
+      <select id="boardEngine" aria-label="引擎"><option value="">全部引擎</option>${options(snap.agents.map(a => a.agent))}</select>
+    </div>
+    <div id="boardList"></div>`)
+  byId('boardState').value = group
+  if (group !== 'pending' && state.prefs.scope !== 'all' && !state.prefs.demoMode) {
+    byId('boardProject').value = snap.focusedProjectId
+  }
+  body.querySelectorAll('select').forEach(el => el.onchange = refreshBoard)
+  byId('boardList').onclick = e => {
+    const button = e.target.closest('[data-go]')
+    if (!button) return
+    const item = getActiveSnapshot().agents.find(a => a.id === button.dataset.go)
+    if (!item) return
+    desk.close()
+    if (button.dataset.open) return void focusCatTerminal(item)
+    if (!item.isCurrentProject && !state.prefs.demoMode) void updatePrefs({ scope: 'all' })
+    selectCat(item)
+  }
+  refreshBoard()
+}
+
+function refreshBoard() {
+  const snap = getActiveSnapshot()
+  const group = byId('boardState').value
+  const proj = byId('boardProject').value
+  const engine = byId('boardEngine').value
+  const list = byId('boardList')
+  const coverage = snap.coverage
+  const note = coverage?.partial ? `<p>已扫描 ${coverage.scanned}/${coverage.total} 个工作区，优先显示活跃任务。</p>` : ''
+  let html = ''
+  if (group === 'history') {
+    html = snap.activities.filter(ev => (!engine || ev.agent === engine) &&
+      (!proj || ev.projectId === proj || (!ev.projectId && snap.agents.some(a => a.workspaceId === ev.workspaceId && a.projectId === proj))))
+      .map(ev => `<div class="log-line"><time>${formatClock(ev.at)}</time>${escapeHtml(ev.text)}</div>`).join('')
+    html = '<p>当前运行期间的最近 120 条状态变化</p>' + (html || '<p>暂无匹配的战报</p>')
+  } else {
+    const agents = snap.agents.filter(a => (!proj || a.projectId === proj) && (!engine || a.agent === engine))
+    for (const [key, label] of [['pending', '待处理'], ['working', '工作中'], ['done', '已收工']]) {
+      if (group !== 'all' && group !== key) continue
+      const matches = agents.filter(a => key === 'pending' ? waiting(a) : a.state === key)
+      if (!matches.length) continue
+      matches.sort((a,b) => Number(state.prefs.pins.includes(b.id)) - Number(state.prefs.pins.includes(a.id)) ||
+        (key === 'pending' ? a.stateStartedAt - b.stateStartedAt : b.stateStartedAt - a.stateStartedAt))
+      html += `<h3>${label} · ${matches.length}</h3>`
+      for (const cat of matches) {
+        const id = escapeHtml(cat.id)
+        const flag = key === 'working' && Date.now() - cat.stateStartedAt > 1800000
+        html += `<div class="job">
+          <button data-go="${id}"><strong>${escapeHtml(task(cat))}</strong>
+          <small>${escapeHtml([nickname(cat), cat.agent, cat.projectName, cat.branch].filter(Boolean).join(' · '))}</small>
+          ${flag ? '<small class="alert">已连续工作 30 分钟以上，可查看进度</small>' : ''}</button>
+          <time class="pulse-elapsed" data-started-at="${Number(cat.stateStartedAt)}">${formatElapsed(cat.stateStartedAt)}</time>
+          <button data-go="${id}" data-open="yes">前往 ↗</button></div>`
+      }
+    }
+  }
+  list.innerHTML = note + (html || '<div class="empty-hint">目前没有匹配的任务</div>')
+}
+
+/** 只在明确选择后改变偏好，不发送任何系统通知。 */
+function bindDesk() {
+  byId('closeDesk').onclick = () => desk.close()
+  desk.onclose = () => { body.replaceChildren() }
+  byId('tasksBtn').onclick = () => openBoard()
+  byId('pendingBtn').onclick = () => openBoard('pending')
+  byId('historyBtn').onclick = () => openBoard('history')
+  byId('insightBtn').onclick = openInsights
+  byId('roofBtn').onclick = () => {
+    state.outside = !state.outside
+    byId('dismissBtn').click()
+    renderFloor()
+    if (state.outside) showToast(state.floors[state.floor].some(c => c.state === 'done')
+      ? '点一只猫，移动鼠标逗它玩' : '本层的猫还没收工，天台暂时没人')
+  }
+  byId('floorBtn').onclick = () => {
+    state.floor = (state.floor + 1) % state.floors.length
+    byId('dismissBtn').click()
+    renderFloor()
+  }
+  byId('dismissBtn').onclick = () => {
+    state.selectedCat = null
+    world.clearSelection()
+    world.fitView()
+    renderSelectedCatBar()
+    renderRosterSelection()
+  }
+  // 用户备注只用于本地展示，永远不修改宿主任务或会话标题。
+  byId('noteBtn').onclick = () => {
+    const { id } = state.selectedCat
+    openDesk('note', '任务备注', `<form><label>仅本机显示<input name="note" maxlength="48" autocomplete="off" placeholder="留空删除备注"></label>
+      <p>最多 48 个字。请勿填写密钥或密码。</p><button type="submit">保存</button></form>`)
+    const field = body.querySelector('input')
+    field.value = state.prefs.notes[id] || ''
+    field.focus()
+    body.querySelector('form').onsubmit = e => {
+      e.preventDefault()
+      const notes = { ...state.prefs.notes }
+      delete notes[id]
+      if (field.value.trim()) notes[id] = field.value.trim()
+      void updatePrefs({ notes: Object.fromEntries(Object.entries(notes).slice(-100)) })
+      desk.close()
+    }
+  }
+  byId('pinBtn').onclick = () => {
+    const id = state.selectedCat.id
+    const pins = state.prefs.pins
+    void updatePrefs({ pins: pins.includes(id) ? pins.filter(k => k !== id) : [id, ...pins].slice(0, 100) })
+  }
+  byId('feedBtn').onclick = () => world.feed(state.selectedCat.id)
+  byId('optionsBtn').onclick = () => {
+    const controls = {
+      quality: ['性能', { eco: '节能 · 15 FPS', balanced: '均衡 · 30 FPS', smooth: '流畅 · 60 FPS' }],
+      mode: ['工作室光影', { auto: '跟随 Orca', clock: '本地时间', day: '晨雪', night: '极夜' }],
+      effect: ['窗外天气', effects]
+    }
+    openDesk('options', '工作室设置', Object.entries(controls).map(([key,[label,opts]]) =>
+      `<label>${label}<select name="${key}">${Object.entries(opts).map(([v, t]) =>
+        `<option value="${v}" ${state.prefs[key] === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('') +
+      `<label>新求助时聚焦猫猫<input type="checkbox" name="autoFocus" ${state.prefs.autoFocus ? 'checked' : ''}></label>
+      <p>设置即时生效。光影仅影响工作室。主工具栏的晨雪、极夜会同时更换 Orca 主题。</p>
+      <p>均衡档在空房间降到 15 FPS。关闭侧栏会释放画布，状态栏仍可提醒你。</p>`)
+    for (const el of body.querySelectorAll('input,select')) {
+      el.onchange = () => void updatePrefs({ [el.name]: el.type === 'checkbox' ? el.checked : el.value })
+    }
+  }
+}

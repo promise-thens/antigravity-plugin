@@ -5,6 +5,9 @@
  */
 
 import * as fs from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { dayStart } from './usage-ledger'
+import type { UsageBucket } from './protocol'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
@@ -38,6 +41,7 @@ export interface AgyLocalUsageResult {
   weekCacheReadTokens: number
   sessions7d: number
   /** 本次刷新实际执行了全量/增量读取的文件数量（便于观测性能与单测断言） */
+  rows?: UsageBucket[]
   filesRead: number
 }
 
@@ -106,21 +110,12 @@ function ingestChunkIntoEntry(entry: AgyFileCacheEntry, chunk: string): void {
   }
 }
 
-/** 从指定字节偏移读取文件新增内容（用于日志追加写入时的增量读取） */
-async function readFileFromOffset(filePath: string, offset: number, length: number): Promise<string> {
-  const handle = await fs.open(filePath, 'r')
-  try {
-    const buffer = Buffer.allocUnsafe(length)
-    let totalRead = 0
-    while (totalRead < length) {
-      const { bytesRead } = await handle.read(buffer, totalRead, length - totalRead, offset + totalRead)
-      if (bytesRead <= 0) break
-      totalRead += bytesRead
-    }
-    return buffer.subarray(0, totalRead).toString('utf8')
-  } finally {
-    await handle.close()
-  }
+/** 按文件快照长度流式读取，避免一次为整份大日志分配 Buffer 和字符串。 */
+async function ingestFile(entry: AgyFileCacheEntry, filePath: string, start: number, size: number) {
+  if (start >= size) return
+  const stream = createReadStream(filePath, { start, end: size - 1, encoding: 'utf8', highWaterMark: 256 * 1024 })
+  for await (const chunk of stream) ingestChunkIntoEntry(entry, chunk)
+  if (stream.bytesRead !== size - start) throw new Error('日志在读取期间被截断')
 }
 
 /** 获取当前平台上 Orca 托管的反重力会话根目录列表 */
@@ -238,20 +233,18 @@ export async function collectAgyLocalUsage(options?: {
   const startOfToday = new Date(now)
   startOfToday.setHours(0, 0, 0, 0)
   const todayCutoff = startOfToday.getTime()
-  const weekCutoff = now - 7 * 24 * 60 * 60 * 1000
+  const weekCutoff = dayStart(now, 6)
+  const cutoff = dayStart(now, 29)
 
   const files = await discoverTranscriptFiles(roots)
   const activePaths = new Set<string>()
   let filesRead = 0
 
   for (const file of files) {
+    // 只保留近 30 个自然日内变更的日志。
+    if (file.mtimeMs < cutoff) continue
     activePaths.add(file.filePath)
     const cached = cache.get(file.filePath)
-
-    // 超过 7 天未修改且未曾缓存的老会话直接跳过，零磁盘读取
-    if (!cached && file.mtimeMs < weekCutoff) {
-      continue
-    }
 
     // 文件大小与修改时间都未变化，直接复用内存缓存
     if (cached && cached.size === file.size && cached.mtimeMs === file.mtimeMs) {
@@ -261,14 +254,12 @@ export async function collectAgyLocalUsage(options?: {
     try {
       if (cached && file.size > cached.size) {
         // 日志追加写入：仅读取新增字节区间，保持极低 IO 延迟
-        const delta = await readFileFromOffset(file.filePath, cached.size, file.size - cached.size)
-        ingestChunkIntoEntry(cached, delta)
+        await ingestFile(cached, file.filePath, cached.size, file.size)
         cached.size = file.size
         cached.mtimeMs = file.mtimeMs
         filesRead += 1
       } else {
         // 首次读取或文件被截断重写：重算该单份会话日志
-        const content = await fs.readFile(file.filePath, 'utf8')
         const entry: AgyFileCacheEntry = {
           mtimeMs: file.mtimeMs,
           size: file.size,
@@ -276,12 +267,13 @@ export async function collectAgyLocalUsage(options?: {
           lineCount: 0,
           steps: new Map()
         }
-        ingestChunkIntoEntry(entry, content)
+        await ingestFile(entry, file.filePath, 0, file.size)
         cache.set(file.filePath, entry)
         filesRead += 1
       }
     } catch {
-      // 单份日志偶发并发读写失败时跳过，不影响其他会话统计
+      // 丢弃可能只追加了一半的记录，下次按新长度重读。
+      cache.delete(file.filePath)
     }
   }
 
@@ -298,10 +290,20 @@ export async function collectAgyLocalUsage(options?: {
   let weekCacheReadTokens = 0
   let sessions7d = 0
 
+  // 同一份日志直接生成图表与合计，尾行沿用相同的去重规则。
+  const hourly = new Map<number, UsageBucket>()
   for (const entry of cache.values()) {
     let hasWeekActivity = false
-    for (const step of entry.steps.values()) {
+    const add = (step: AgyStepRecord) => {
+      if (step.ts < cutoff || step.ts > now + 60_000) return
       const total = step.input + step.output + step.cacheRead
+      const hour = new Date(step.ts).setMinutes(0, 0, 0)
+      const row = hourly.get(hour) ?? { hour, kind: 'antigravity', space: '', tokens: 0 }
+      row.tokens += total
+      row.input = (row.input ?? 0) + step.input
+      row.output = (row.output ?? 0) + step.output
+      row.cache = (row.cache ?? 0) + step.cacheRead
+      hourly.set(hour, row)
       if (step.ts >= weekCutoff) {
         hasWeekActivity = true
         weekTokens += total
@@ -312,30 +314,14 @@ export async function collectAgyLocalUsage(options?: {
         todayCacheReadTokens += step.cacheRead
       }
     }
-
-    // 处理末尾无换行但已落盘的最后一行（不破坏 entry.remainder，仅做只读补算）
-    if (entry.remainder.trim()) {
-      const tail = parseTranscriptLine(entry.remainder, entry.lineCount + 1)
-      if (tail && !entry.steps.has(tail.stepKey)) {
-        const total = tail.record.input + tail.record.output + tail.record.cacheRead
-        if (tail.record.ts >= weekCutoff) {
-          hasWeekActivity = true
-          weekTokens += total
-          weekCacheReadTokens += tail.record.cacheRead
-        }
-        if (tail.record.ts >= todayCutoff) {
-          todayTokens += total
-          todayCacheReadTokens += tail.record.cacheRead
-        }
-      }
-    }
-
-    if (hasWeekActivity) {
-      sessions7d += 1
-    }
+    for (const step of entry.steps.values()) add(step)
+    const tail = parseTranscriptLine(entry.remainder, entry.lineCount + 1)
+    if (tail && !entry.steps.has(tail.stepKey)) add(tail.record)
+    if (hasWeekActivity) sessions7d++
   }
 
   return {
+    rows: [...hourly.values()],
     hasLogs: files.length > 0,
     todayTokens,
     weekTokens,

@@ -18,16 +18,18 @@ import type {
   StageActivityItem,
   StagePrefs,
   UsageProviderSummary,
+  UsageBucket,
   UsageSummary,
   WorkspaceSummaryItem
 } from './protocol'
+import { dayStart, opaqueId, sampleUsage, type Ledger, type SessionSample } from './usage-ledger'
 import { collectAgyLocalUsage, type AgyFileCacheEntry, type AgyLocalUsageResult } from './agy-usage'
 
 const execFileAsync = promisify(execFile)
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const PREFS_KEY = 'stage.prefs.v3'
 /** 内存中保留的近期战报最大条数 */
-const MAX_ACTIVITIES = 18
+const MAX_ACTIVITIES = 120
 /** Token 会话统计缓存时长（避免高频事件触发重复扫描历史） */
 const USAGE_CACHE_TTL_MS = 20_000
 
@@ -39,6 +41,10 @@ const DEFAULT_PREFS: StagePrefs = {
   scope: 'project',
   collapsed: false,
   activityOpen: false,
+  quality: 'balanced',
+  pins: [],
+  notes: {},
+  autoFocus: false,
   demoMode: false
 }
 
@@ -54,10 +60,16 @@ async function loadPrefs(orca: OrcaWorkerApi): Promise<StagePrefs> {
           ? obj.scope
           : DEFAULT_PREFS.scope
       return {
-        mode: obj.mode === 'day' || obj.mode === 'night' || obj.mode === 'auto' ? obj.mode : DEFAULT_PREFS.mode,
-        effect: obj.effect === 'snow' || obj.effect === 'stardust' || obj.effect === 'off' ? obj.effect : DEFAULT_PREFS.effect,
+        mode: obj.mode === 'clock' || obj.mode === 'day' || obj.mode === 'night' || obj.mode === 'auto' ? obj.mode : DEFAULT_PREFS.mode,
+        effect: obj.effect === 'rain' || obj.effect === 'storm' || obj.effect === 'aurora' || obj.effect === 'snow' || obj.effect === 'stardust' || obj.effect === 'off' ? obj.effect : DEFAULT_PREFS.effect,
         density: obj.density === 'light' || obj.density === 'normal' || obj.density === 'heavy' ? obj.density : DEFAULT_PREFS.density,
         scope: migratedScope,
+        quality: obj.quality === 'eco' || obj.quality === 'smooth' ? obj.quality : 'balanced',
+        autoFocus: obj.autoFocus === true,
+        pins: Array.isArray(obj.pins) ? obj.pins.filter(id => typeof id === 'string').slice(0, 100) : [],
+        notes: obj.notes && typeof obj.notes === 'object'
+          ? Object.fromEntries(Object.entries(obj.notes).filter(([,v]) => typeof v === 'string').slice(-100))
+          : {},
         collapsed: typeof obj.collapsed === 'boolean' ? obj.collapsed : DEFAULT_PREFS.collapsed,
         activityOpen: typeof obj.activityOpen === 'boolean' ? obj.activityOpen : DEFAULT_PREFS.activityOpen,
         demoMode: typeof obj.demoMode === 'boolean' ? obj.demoMode : DEFAULT_PREFS.demoMode
@@ -109,12 +121,17 @@ export function diffRosterActivities(
     const prev = prevStates.get(item.id)
     if (prev === item.state) continue
 
+    const task = item.taskTitle || (item.title !== item.agent ? item.title : '')
     const wsLabel = item.workspaceName || '当前工作区'
+    const subject = task ? task.slice(0, 30) : wsLabel
+    const actor = item.agent + ' ' + item.id.slice(-4).toUpperCase()
+    const identity = { agentId: item.id, projectId: item.projectId }
     const uid = `${now}-${item.id}-${item.state}`
 
     if (item.state === 'blocked' || item.state === 'waiting') {
       if (prev === 'blocked' || prev === 'waiting') continue
       events.push({
+        ...identity,
         id: uid,
         at: now,
         kind: 'attention',
@@ -123,10 +140,11 @@ export function diffRosterActivities(
         workspaceName: wsLabel,
         workspaceId: item.workspaceId,
         terminalId: item.terminalId,
-        text: `${item.agent} 在 ${wsLabel} 举爪等你批示`
+        text: `${actor} 举爪等你 · ${subject}`
       })
     } else if (item.state === 'working') {
       events.push({
+        ...identity,
         id: uid,
         at: now,
         kind: 'started',
@@ -135,11 +153,12 @@ export function diffRosterActivities(
         workspaceName: wsLabel,
         workspaceId: item.workspaceId,
         terminalId: item.terminalId,
-        text: `${item.agent} 跑到工位开始干活 (${wsLabel})`
+        text: `${actor} 开始干活 · ${subject}`
       })
     } else if (item.state === 'done' && (prev === 'working' || prev === 'waiting' || prev === 'blocked')) {
       hasCompletedAny = true
       events.push({
+        ...identity,
         id: uid,
         at: now,
         kind: 'done',
@@ -148,7 +167,7 @@ export function diffRosterActivities(
         workspaceName: wsLabel,
         workspaceId: item.workspaceId,
         terminalId: item.terminalId,
-        text: `${item.agent} 完成了 ${wsLabel}，去休息区摸鱼啦`
+        text: `${actor} 已收工 · ${subject}`
       })
     }
   }
@@ -172,202 +191,98 @@ export function diffRosterActivities(
   return events
 }
 
-/** 聚合本机最近会话的今日/7日真实 Token 消耗 */
-export function summarizeSessionUsage(
-  sessions: ReadonlyArray<{
-    agent: string
-    updatedAt: number
-    totalTokens: number
-    running: boolean
-  }>,
-  now = Date.now()
-): UsageSummary {
-  const startOfToday = new Date(now)
-  startOfToday.setHours(0, 0, 0, 0)
-  const todayCutoff = startOfToday.getTime()
-  const weekCutoff = now - 7 * 24 * 60 * 60 * 1000
-
-  let todayTokens = 0
-  let weekTokens = 0
-  let totalSessions7d = 0
-
-  const byKind = new Map<
-    AgentKind,
-    { label: string; todayTokens: number; weekTokens: number; sessions7d: number; runningCount: number }
-  >()
-
-  for (const s of sessions) {
-    const tokens = Number.isFinite(s.totalTokens) && s.totalTokens > 0 ? s.totalTokens : 0
-    const ts = Number.isFinite(s.updatedAt) ? s.updatedAt : 0
-    if (ts < weekCutoff && !s.running) continue
-
-    const kind = resolveAgentKind(s.agent)
-    const entry = byKind.get(kind) ?? {
-      label: formatAgentDisplay(s.agent),
-      todayTokens: 0,
-      weekTokens: 0,
-      sessions7d: 0,
-      runningCount: 0
+/** 同一引擎仅使用一个来源。有反重力逐条日志时优先按响应时间归属。 */
+export function summarizeSessionUsage(sessions: SessionSample[], rows: UsageBucket[], now: number, agySessions = 0) {
+  // 自然日边界按本地日历计算，不能用固定的 24 小时推算夏令时日期。
+  const days = Array.from({ length: 7 }, (_, i) => dayStart(now, 6 - i))
+  const today = days[6]
+  const week = days[0]
+  const byKind = new Map<AgentKind, UsageProviderSummary>()
+  function provider(kind: AgentKind) {
+    let item = byKind.get(kind)
+    if (!item) {
+      item = { agentKind: kind, label: formatAgentDisplay(kind), todayTokens: 0, weekTokens: 0,
+        sessions7d: 0, runningCount: 0, sharePct: 0 }
+      byKind.set(kind, item)
     }
-    entry.weekTokens += tokens
-    entry.sessions7d += 1
-    if (s.running) entry.runningCount += 1
-    if (ts >= todayCutoff) {
-      entry.todayTokens += tokens
-      todayTokens += tokens
+    return item
+  }
+  for (const session of sessions) {
+    if (session.updatedAt < week && !session.running) continue
+    const p = provider(resolveAgentKind(session.agent))
+    if (session.updatedAt >= week) p.sessions7d++
+    if (session.running) p.runningCount++
+  }
+  if (agySessions) {
+    const agy = provider('antigravity')
+    agy.sessions7d = Math.max(agySessions, agy.sessions7d)
+  }
+  // 图表与用量卡共用同一组自然日数据，面板只接收七个数字。
+  const dailyTokens = days.map(() => 0)
+  const tomorrow = dayStart(now, -1)
+  for (const row of rows) {
+    if (row.hour < week || row.hour >= tomorrow) continue
+    const p = provider(row.kind)
+    dailyTokens[days.indexOf(dayStart(row.hour))] += row.tokens
+    p.weekTokens += row.tokens
+    if (row.cache) p.cacheReadTokens = (p.cacheReadTokens ?? 0) + row.cache
+    if (row.hour >= today) {
+      p.todayTokens += row.tokens
+      if (row.cache) p.todayCacheReadTokens = (p.todayCacheReadTokens ?? 0) + row.cache
     }
-    weekTokens += tokens
-    totalSessions7d += 1
-    byKind.set(kind, entry)
   }
-
-  const providers: UsageProviderSummary[] = [...byKind.entries()]
-    .map(([agentKind, item]) => ({
-      agentKind,
-      label: item.label,
-      todayTokens: item.todayTokens,
-      weekTokens: item.weekTokens,
-      sessions7d: item.sessions7d,
-      runningCount: item.runningCount,
-      sharePct:
-        weekTokens > 0 && item.weekTokens > 0
-          ? Math.max(2, Math.round((item.weekTokens / weekTokens) * 100))
-          : 0
-    }))
-    .sort((a, b) => b.weekTokens - a.weekTokens || b.runningCount - a.runningCount)
-
-  return {
-    available: true,
-    todayTokens,
-    weekTokens,
-    totalSessions7d,
-    providers,
-    updatedAt: now
-  }
+  const weekTokens = dailyTokens.reduce((sum, value) => sum + value, 0)
+  const providers = [...byKind.values()].sort((a, b) => b.weekTokens - a.weekTokens || b.runningCount - a.runningCount)
+  for (const p of providers) p.sharePct = weekTokens ? Math.round(p.weekTokens * 100 / weekTokens) : 0
+  return { dailyTokens, todayTokens: dailyTokens[6], weekTokens, providers, totalSessions7d: providers.reduce((n, p) => n + p.sessions7d, 0) }
 }
 
-/**
- * 将反重力本地日志的真实 Token 汇总并入 Orca 会话统计结果
- * 采用按指标取较大值的策略：既补齐 Orca 会话列表对反重力返回 0 的缺口，
- * 也能在未来 Orca 原生补齐反重力统计时避免重复累加。
- */
-export function mergeAgyLocalUsage(base: UsageSummary, agy: AgyLocalUsageResult): UsageSummary {
-  if (!agy.hasLogs || (agy.weekTokens <= 0 && agy.todayTokens <= 0)) {
-    return base
-  }
-
-  const nextProviders = base.providers.map((item) => ({ ...item }))
-  const existingIdx = nextProviders.findIndex((item) => item.agentKind === 'antigravity')
-
-  if (existingIdx >= 0) {
-    const existing = nextProviders[existingIdx]
-    nextProviders[existingIdx] = {
-      ...existing,
-      todayTokens: Math.max(existing.todayTokens, agy.todayTokens),
-      weekTokens: Math.max(existing.weekTokens, agy.weekTokens),
-      sessions7d: Math.max(existing.sessions7d, agy.sessions7d),
-      ...(agy.weekCacheReadTokens > 0
-        ? {
-            cacheReadTokens: agy.weekCacheReadTokens,
-            todayCacheReadTokens: agy.todayCacheReadTokens
-          }
-        : {})
-    }
-  } else {
-    nextProviders.push({
-      agentKind: 'antigravity',
-      label: formatAgentDisplay('antigravity'),
-      todayTokens: agy.todayTokens,
-      weekTokens: agy.weekTokens,
-      sessions7d: agy.sessions7d,
-      runningCount: 0,
-      sharePct: 0,
-      ...(agy.weekCacheReadTokens > 0
-        ? {
-            cacheReadTokens: agy.weekCacheReadTokens,
-            todayCacheReadTokens: agy.todayCacheReadTokens
-          }
-        : {})
-    })
-  }
-
-  const todayTokens = nextProviders.reduce((sum, item) => sum + item.todayTokens, 0)
-  const weekTokens = nextProviders.reduce((sum, item) => sum + item.weekTokens, 0)
-  const totalSessions7d = nextProviders.reduce((sum, item) => sum + item.sessions7d, 0)
-
-  const providers = nextProviders
-    .map((item) => ({
-      ...item,
-      sharePct:
-        weekTokens > 0 && item.weekTokens > 0
-          ? Math.max(2, Math.round((item.weekTokens / weekTokens) * 100))
-          : 0
-    }))
-    .sort((a, b) => b.weekTokens - a.weekTokens || b.runningCount - a.runningCount)
-
-  return {
-    available: true,
-    todayTokens,
-    weekTokens,
-    totalSessions7d,
-    providers,
-    updatedAt: Math.max(base.updatedAt, Date.now())
-  }
-}
-
-/** 采集本机近期会话 Token 统计（合并 Orca 会话列表与反重力本地增量日志） */
+/** 按需读取本机计数，冷启动并行获取数据，计数不变时不写存储。 */
 async function collectUsageSummary(
   orca: OrcaWorkerApi,
-  agyCache?: Map<string, AgyFileCacheEntry>
+  agyCache?: Map<string, AgyFileCacheEntry>,
+  titles?: Map<string, string>
 ): Promise<UsageSummary> {
   const now = Date.now()
-  const agyPromise = collectAgyLocalUsage({ now, cache: agyCache }).catch(
-    (): AgyLocalUsageResult => ({
-      hasLogs: false,
-      todayTokens: 0,
-      weekTokens: 0,
-      todayCacheReadTokens: 0,
-      weekCacheReadTokens: 0,
-      sessions7d: 0,
-      filesRead: 0
-    })
-  )
-
-  let base: UsageSummary
-  if (!orca.host.has('agent.listSessions')) {
-    base = {
-      available: false,
-      todayTokens: 0,
-      weekTokens: 0,
-      totalSessions7d: 0,
-      providers: [],
-      updatedAt: now
-    }
-  } else {
-    try {
-      const res = await orca.host.call('agent.listSessions', { limit: 200 })
-      base = summarizeSessionUsage(res?.sessions || [], now)
-    } catch {
-      base = {
-        available: false,
-        todayTokens: 0,
-        weekTokens: 0,
-        totalSessions7d: 0,
-        providers: [],
-        updatedAt: now
+  const [agy, result, saved] = await Promise.all([
+    collectAgyLocalUsage({ now, cache: agyCache }).catch(() => null),
+    orca.host.has('agent.listSessions') ? orca.host.call('agent.listSessions', { limit: 200 }).catch(() => null) : null,
+    orca.storage.get('usage.hourly.v1').catch(() => undefined)
+  ])
+  const ledger: Ledger = (saved as Ledger | null) ?? { rows: [], counters: {} }
+  const sessions = result?.sessions ?? []
+  // 复用同一批会话元数据，只在内存中保留简短标题，不把消息或标题写进统计账本。
+  if (titles && result) {
+    titles.clear()
+    for (const s of result.sessions) {
+      const title = s.title?.split('\n', 1)[0].trim()
+      if (s.sessionId && title && !/https?:|sk-|password|token[ :=]|密钥|密码/i.test(title)) {
+        titles.set(JSON.stringify([s.workspaceId, s.sessionId]), title.slice(0, 80))
       }
     }
   }
-
-  const agy = await agyPromise
-  return mergeAgyLocalUsage(base, agy)
+  let partial = !result || !!result.truncated || !agy || saved === undefined
+  if (sampleUsage(ledger, sessions, now, resolveAgentKind) && saved !== undefined) {
+    await orca.storage.set('usage.hourly.v1', ledger).catch(() => { partial = true })
+  }
+  // 当天有逐条数据时，用它替换同一天的引擎累计增量，避免重复相加。
+  const logs = agy?.rows ?? []
+  const days = new Set(logs.map(row => dayStart(row.hour)))
+  const rows = ledger.rows.filter(row => row.kind !== 'antigravity' || !days.has(dayStart(row.hour))).concat(logs)
+  return {
+    ...summarizeSessionUsage(sessions, rows, now, agy?.sessions7d),
+    available: !!result || rows.length > 0,
+    partial: partial || Object.values(ledger.counters).some(([, , unknown]) => unknown),
+    updatedAt: now
+  }
 }
 
 /** 采集跨工作区或当前工作区的实时 Agent 状态快照 */
 export async function collectRosterSnapshot(
   orca: OrcaWorkerApi,
   activities: StageActivityItem[] = [],
-  usageOverride?: UsageSummary
+  usageOverride?: UsageSummary,
+  titles?: Map<string, string>
 ): Promise<RosterSnapshot> {
   const ctx = orca.host.has('workspace.readContext')
     ? await orca.host.call('workspace.readContext').catch(() => null)
@@ -401,13 +316,19 @@ export async function collectRosterSnapshot(
     projectName: string
   }> = []
 
+  let missed = 0
   if (wsResult?.workspaces?.length) {
+    const urgent = (state?: string) => state === 'working' || state === 'permission'
     const sorted = [...wsResult.workspaces].sort((a, b) => {
       if (a.id === focusedWorkspaceId) return -1
       if (b.id === focusedWorkspaceId) return 1
+      const priority = Number(urgent(b.status?.state)) - Number(urgent(a.status?.state))
+      if (priority) return priority
       return (b.status?.lastActivityAt || 0) - (a.status?.lastActivityAt || 0)
     })
-    for (const ws of sorted.slice(0, 16)) {
+    // 不让大量闲置工作区挤走正在工作或等待权限的会话。
+    const limit = Math.max(16, sorted.filter(w => urgent(w.status?.state)).length + 1)
+    for (const ws of sorted.slice(0, limit)) {
       const pName =
         ws.project ||
         (ws.projectId ? projectNameById.get(ws.projectId) : null) ||
@@ -442,65 +363,37 @@ export async function collectRosterSnapshot(
   const usagePromise = usageOverride ? Promise.resolve(usageOverride) : collectUsageSummary(orca)
 
   if (orca.host.has('agents.list')) {
-    if (workspaceTargets.length > 0) {
-      await Promise.all(
-        workspaceTargets.map(async (ws) => {
-          const res = await orca.host.call('agents.list', { workspaceId: ws.id }).catch(() => null)
-          if (!res?.agents?.length) return
-          for (const item of res.agents) {
-            const key = `${ws.id}:${item.terminalId || item.sessionId || item.title || item.agent}`
-            if (seenKeys.has(key)) continue
-            seenKeys.add(key)
-            const agentKind = resolveAgentKind(item.agent)
-            const agentLabel = formatAgentDisplay(item.agent)
-            agents.push({
-              id: key,
-              terminalId: item.terminalId ?? null,
-              workspaceId: ws.id,
-              workspaceName: ws.name,
-              projectId: ws.projectId,
-              projectName: ws.projectName,
-              branch: ws.branch,
-              agent: agentLabel,
-              agentKind,
-              title: item.title || agentLabel,
-              taskTitle: item.task?.title ?? null,
-              state: item.state,
-              stateStartedAt: item.stateStartedAt,
-              isCurrentWorkspace: ws.id === focusedWorkspaceId,
-              isCurrentProject: Boolean(focusedProjectId && ws.projectId === focusedProjectId)
-            })
-          }
-        })
-      )
-    } else {
-      const res = await orca.host.call('agents.list').catch(() => null)
-      for (const item of res?.agents || []) {
-        const key = `focused:${item.terminalId || item.sessionId || item.title || item.agent}`
-        if (seenKeys.has(key)) continue
-        seenKeys.add(key)
-        const agentKind = resolveAgentKind(item.agent)
-        const agentLabel = formatAgentDisplay(item.agent)
-        agents.push({
-          id: key,
-          terminalId: item.terminalId ?? null,
-          workspaceId: focusedWorkspaceId,
-          workspaceName: focusedWorkspaceName,
-          projectId: focusedProjectId,
-          projectName: focusedProjectName,
-          branch: focusedBranch,
-          agent: agentLabel,
-          agentKind,
-          title: item.title || agentLabel,
-          taskTitle: item.task?.title ?? null,
-          state: item.state,
-          stateStartedAt: item.stateStartedAt,
-          isCurrentWorkspace: true,
-          isCurrentProject: true
-        })
+    // 最多四个在途请求，避免大项目同时向宿主发出大量调用。
+    const targets = workspaceTargets.length ? workspaceTargets : [null]
+    let cursor = 0
+    const readNext = async () => {
+      while (cursor < targets.length) {
+        const ws = targets[cursor++]
+        const workspaceId = ws?.id ?? focusedWorkspaceId
+        const res = await orca.host.call('agents.list', ws ? { workspaceId: ws.id } : undefined).catch(() => null)
+        if (!res) { missed++; continue }
+        for (const [index, item] of res.agents.entries()) {
+          // 稳定身份由工作区和宿主标识决定，排序与显示标题不会改变身份。
+          const id = opaqueId(JSON.stringify([workspaceId, item.terminalId || item.sessionId || [item.agent, index]]))
+          if (seenKeys.has(id)) continue
+          seenKeys.add(id)
+          const agent = formatAgentDisplay(item.agent)
+          agents.push({
+            id, terminalId: item.terminalId ?? null, workspaceId,
+            workspaceName: ws?.name ?? focusedWorkspaceName,
+            projectId: ws?.projectId ?? focusedProjectId, projectName: ws?.projectName ?? focusedProjectName,
+            branch: ws?.branch ?? focusedBranch, agent, agentKind: resolveAgentKind(item.agent),
+            title: item.title || agent,
+            taskTitle: item.task?.title || (item.sessionId && titles?.get(JSON.stringify([workspaceId, item.sessionId]))) || null,
+            state: item.state, stateStartedAt: item.stateStartedAt,
+            isCurrentWorkspace: workspaceId === focusedWorkspaceId,
+            isCurrentProject: !ws || ws.projectId === focusedProjectId
+          })
+        }
       }
     }
-  }
+    await Promise.all(Array.from({ length: Math.min(4, targets.length) }, readNext))
+  } else missed = workspaceTargets.length
 
   // 状态优先级排序：等你批示 > 干活中 > 已完成；同状态优先当前项目
   const weight: Record<RosterAgentItem['state'], number> = {
@@ -616,6 +509,11 @@ export async function collectRosterSnapshot(
     agents,
     projects,
     workspaces,
+    coverage: {
+      scanned: Math.max(0, workspaceTargets.length - missed),
+      total: wsResult?.workspaces.length ?? workspaceTargets.length,
+      partial: !!missed || !wsResult || !!wsResult.truncated || !!wsResult.statusTruncated || workspaceTargets.length < wsResult.workspaces.length
+    },
     totalCount: agents.length,
     workingCount,
     attentionCount,
@@ -714,9 +612,11 @@ async function openStagePanel(orca: OrcaWorkerApi): Promise<void> {
 export default function activate(orca: OrcaWorkerApi): void {
   let pushTimer: ReturnType<typeof setTimeout> | null = null
   let hasBootstrapped = false
+  let postedAt = 0
   let prevStates = new Map<string, RosterAgentItem['state']>()
   let activities: StageActivityItem[] = []
   let cachedUsage: UsageSummary | null = null
+  const titles = new Map<string, string>()
   let cachedUsageAt = 0
   let usageRefreshInFlight: Promise<UsageSummary> | null = null
   /** 反重力日志按文件维度的内存增量缓存（仅在文件变更时读取新增部分） */
@@ -727,7 +627,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!prev) return true
     if (
       prev.available !== next.available ||
-      prev.todayTokens !== next.todayTokens ||
+      prev.partial !== next.partial ||
+      prev.dailyTokens.some((value, i) => value !== next.dailyTokens[i]) ||
       prev.weekTokens !== next.weekTokens ||
       prev.totalSessions7d !== next.totalSessions7d ||
       prev.providers.length !== next.providers.length
@@ -741,6 +642,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         p.agentKind !== n.agentKind ||
         p.todayTokens !== n.todayTokens ||
         p.weekTokens !== n.weekTokens ||
+        p.runningCount !== n.runningCount ||
         p.cacheReadTokens !== n.cacheReadTokens
       )
     })
@@ -750,7 +652,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const runUsageRefresh = (notifyPanelWhenChanged: boolean): Promise<UsageSummary> => {
     if (usageRefreshInFlight) return usageRefreshInFlight
     const prev = cachedUsage
-    usageRefreshInFlight = collectUsageSummary(orca, agyFileCache)
+    usageRefreshInFlight = collectUsageSummary(orca, agyFileCache, titles)
       .then((fresh) => {
         cachedUsage = fresh
         cachedUsageAt = Date.now()
@@ -784,9 +686,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /** 采集快照并对比状态跃迁，沉淀有温度的小战报动态 */
-  const refreshSnapshot = async (emitActivity: boolean): Promise<RosterSnapshot> => {
+  const collect = async (): Promise<RosterSnapshot> => {
     const usage = await getUsageWithCache()
-    const rawSnap = await collectRosterSnapshot(orca, activities, usage)
+    const rawSnap = await collectRosterSnapshot(orca, activities, usage, titles)
     const nextStates = new Map<string, RosterAgentItem['state']>()
     for (const item of rawSnap.agents) {
       nextStates.set(item.id, item.state)
@@ -795,6 +697,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let freshEvents: StageActivityItem[] = []
     if (hasBootstrapped) {
       freshEvents = diffRosterActivities(prevStates, rawSnap.agents, rawSnap.updatedAt)
+      if (rawSnap.coverage?.partial) freshEvents = freshEvents.filter(ev => ev.kind !== 'all_done')
       if (freshEvents.length > 0) {
         activities = [...freshEvents.slice().reverse(), ...activities].slice(0, MAX_ACTIVITIES)
       }
@@ -809,12 +712,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     void syncStatusBar(orca, snapshot)
 
-    if (emitActivity && freshEvents.length > 0) {
+    if (freshEvents.length > 0) {
       const highlight =
         freshEvents.find((ev) => ev.kind === 'attention') ||
         freshEvents.find((ev) => ev.kind === 'all_done') ||
         freshEvents[freshEvents.length - 1]
       if (highlight) {
+        // 先推快照，保证新增的猫已入场，再显示对应的求助气泡。
+        postedAt = snapshot.updatedAt
+        orca.panels.post('roster.changed', snapshot)
         orca.panels.post('roster.activity', highlight)
       }
     }
@@ -822,19 +728,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     return snapshot
   }
 
+  // 推送和面板同时请求时复用正在进行的采集，防止状态被较旧的快照覆盖。
+  let pending: Promise<RosterSnapshot> | null = null
+  const refreshSnapshot = () => {
+    pending ??= collect().finally(() => { pending = null })
+    return pending
+  }
+
   /** 250ms 防抖推送最新看板状态，避免事件风暴 */
   const schedulePush = () => {
     if (pushTimer) clearTimeout(pushTimer)
     pushTimer = setTimeout(async () => {
       pushTimer = null
-      const snap = await refreshSnapshot(true).catch(() => null)
+      if (pending) await pending.catch(() => null)
+      const snap = await refreshSnapshot().catch(() => null)
       if (!snap) return
-      orca.panels.post('roster.changed', snap)
+      if (postedAt !== snap.updatedAt) orca.panels.post('roster.changed', snap)
     }, 250)
   }
 
   // 启动时预热一次状态基线与状态栏计数
-  void refreshSnapshot(false).catch(() => undefined)
+  void refreshSnapshot().catch(() => undefined)
 
   // 订阅工作区与 Agent 状态变更事件
   orca.events.on('workspace.changed', () => schedulePush())
@@ -858,8 +772,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   // 面板请求 1：获取 Agent 实时看板快照与 Token 统计
-  orca.panels.handle('roster.snapshot', async () => refreshSnapshot(true))
-
+  orca.panels.handle('roster.snapshot', async () => refreshSnapshot())
   // 面板请求 2：读取偏好
   orca.panels.handle('stage.prefs.get', async () => loadPrefs(orca))
 
@@ -885,8 +798,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!input?.workspaceId || !orca.host.has('workspace.open')) {
       return { ok: false }
     }
-    await orca.host.call('workspace.open', { workspaceId: input.workspaceId }).catch(() => undefined)
-    return { ok: true }
+    const opened = await orca.host.call('workspace.open', { workspaceId: input.workspaceId }).catch(() => null)
+    return { ok: !!opened?.opened }
   })
 
   // 面板请求 6：点击小猫角色直接聚焦其终端（失败时优雅回退到打开工作区）
@@ -898,8 +811,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (res?.focused) return { ok: true }
     }
     if (input?.workspaceId && orca.host.has('workspace.open')) {
-      await orca.host.call('workspace.open', { workspaceId: input.workspaceId }).catch(() => undefined)
-      return { ok: true }
+      const opened = await orca.host.call('workspace.open', { workspaceId: input.workspaceId }).catch(() => null)
+      return { ok: !!opened?.opened }
     }
     return { ok: false }
   })

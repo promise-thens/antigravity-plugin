@@ -4,9 +4,9 @@
  */
 
 /** 舞台昼夜模式：自动跟随 Orca 主题 / 强制晨雪白天 / 强制极夜深色 */
-export type StageMode = 'auto' | 'day' | 'night'
+export type StageMode = 'auto' | 'day' | 'night' | 'clock'
 /** 粒子特效类型：雪花 / 极光星尘 / 关闭 */
-export type StageEffect = 'snow' | 'stardust' | 'off'
+export type StageEffect = 'snow' | 'stardust' | 'off' | 'rain' | 'storm' | 'aurora'
 /** 粒子密度 */
 export type StageDensity = 'light' | 'normal' | 'heavy'
 /** Agent 监控视角范围：跟随当前项目 / 全部项目总览 */
@@ -19,7 +19,7 @@ export type AgentKind = 'antigravity' | 'codex' | 'claude' | 'gemini' | 'grok' |
 export type ActivityKind = 'started' | 'attention' | 'done' | 'all_done'
 
 /** 持久化保存的舞台偏好设置 */
-export interface StagePrefs {
+export type StagePrefs = {
   mode: StageMode
   effect: StageEffect
   density: StageDensity
@@ -27,6 +27,10 @@ export interface StagePrefs {
   collapsed: boolean
   activityOpen: boolean
   demoMode: boolean
+  quality: 'eco' | 'balanced' | 'smooth'
+  autoFocus: boolean
+  pins: string[]
+  notes: Record<string, string>
 }
 
 /** 看板单条 Agent（猫猫打工人）实时运行条目 */
@@ -78,6 +82,8 @@ export interface StageActivityItem {
   id: string
   at: number
   kind: ActivityKind
+  agentId?: string
+  projectId?: string | null
   agent: string
   agentKind: AgentKind
   workspaceName: string
@@ -101,9 +107,23 @@ export interface UsageProviderSummary {
   todayCacheReadTokens?: number
 }
 
+/** 已聚合的本地小时，space 是工作区摘要，不写入本机路径。 */
+export type UsageBucket = {
+  hour: number
+  kind: AgentKind
+  space: string
+  tokens: number
+  input?: number
+  output?: number
+  cache?: number
+}
+
 /** 本机算力与 Token 消耗实况 */
 export interface UsageSummary {
   available: boolean
+  partial?: boolean
+  /** 按本地自然日从六天前排到今天。 */
+  dailyTokens: number[]
   todayTokens: number
   weekTokens: number
   totalSessions7d: number
@@ -121,6 +141,7 @@ export interface RosterSnapshot {
   agents: RosterAgentItem[]
   projects: ProjectSummaryItem[]
   workspaces: WorkspaceSummaryItem[]
+  coverage?: { scanned: number; total: number; partial: boolean }
   totalCount: number
   workingCount: number
   attentionCount: number

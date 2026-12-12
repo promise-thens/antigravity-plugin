@@ -1,3 +1,6 @@
+import { drawTerrace } from './terrace.js'
+import { GRID_COLS, GRID_ROWS, WORK_DESKS, IDLE_SPOTS, MEETING_SPOTS, nickname, findPath, roam } from './cat-life.js'
+
 /**
  * 极光猫猫工作室 · 2.5D 等距活世界渲染与仿真引擎
  * 负责绘制五分区微缩玻璃屋、昼夜光影与飘雪极光、六大品种萌猫打工人动画、
@@ -7,8 +10,7 @@
 /** 等距瓦片基础尺寸（2:1 经典比例） */
 const TILE_W = 46
 const TILE_H = 23
-const GRID_COLS = 16
-const GRID_ROWS = 14
+
 const WALL_H = 58
 const WORKSHOP_WINDOWS = [[7.4, 9.6], [11.4, 13.6]]
 
@@ -109,59 +111,6 @@ const CAT_COATS = {
   ]
 }
 
-/** 6 张代码工坊工位坐标（桌子与对应猫咪座位） */
-const WORK_DESKS = [
-  { desk: [5, 2], seat: [5, 3], chairColor: '#56c4d8' },
-  { desk: [9, 2], seat: [9, 3], chairColor: '#f59e6c' },
-  { desk: [13, 2], seat: [13, 3], chairColor: '#8fa8ff' },
-  { desk: [5, 5], seat: [5, 6], chairColor: '#5ad6b2' },
-  { desk: [9, 5], seat: [9, 6], chairColor: '#f6b95c' },
-  { desk: [13, 5], seat: [13, 6], chairColor: '#b794f4' }
-]
-
-/** 求助议事厅席位（waiting / blocked 猫猫优先小跑到这里举爪招手，避开桌椅） */
-const MEETING_SPOTS = [
-  { pos: [10.6, 8.8], face: 1, act: 'attention' },
-  { pos: [14.7, 9.6], face: -1, act: 'attention' },
-  { pos: [11.6, 12.1], face: 1, act: 'attention' },
-  { pos: [14.6, 11.4], face: -1, act: 'attention' }
-]
-
-/** 休息区暖炉与沙发、茶水间摸鱼漫步点（严格与所有家具、隔断墙及相邻点保持 >=1.5 格舒适间距，绝不穿模叠字） */
-const IDLE_SPOTS = [
-  { pos: [2.1, 9.8], act: 'napping', zone: 'LOUNGE', label: '在壁炉地毯打呼噜' },
-  { pos: [2.6, 11.8], act: 'napping', zone: 'LOUNGE', label: '蜷在暖炉边眯眼打盹' },
-  { pos: [4.6, 9.9], act: 'lounge', zone: 'LOUNGE', label: '在沙发旁伸懒腰' },
-  { pos: [7.5, 9.4], act: 'lounge', zone: 'LOUNGE', label: '在休息区空地散步' },
-  { pos: [7.2, 11.6], act: 'lounge', zone: 'LOUNGE', label: '盯着毛线球桌发呆' },
-  { pos: [9.7, 11.3], act: 'coffee', zone: 'PANTRY', label: '在茶水间喝热可可' },
-  { pos: [11.0, 11.7], act: 'coffee', zone: 'PANTRY', label: '偷吃一根小鱼干' },
-  { pos: [2.2, 5.2], act: 'lounge', zone: 'SERVER', label: '巡视极光服务器灯' },
-  { pos: [7.4, 3.8], act: 'lounge', zone: 'DEV', label: '在工坊走廊散步' }
-]
-
-/** 不可通行的家具/墙体格点，供 BFS 寻路避障 */
-const BLOCKED_CELLS = new Set([
-  // 机房机柜
-  '0,1', '0,2', '0,3', '0,4', '1,1', '1,2', '1,3', '1,4',
-  // 机房监控台
-  '1,5',
-  // 6 张工位桌
-  '5,2', '9,2', '13,2', '5,5', '9,5', '13,5',
-  // 书架与盆栽
-  '4,0', '5,0', '6,0', '15,0', '0,7', '15,7', '0,13', '15,13',
-  // 暖炉与沙发与台球桌
-  '0,9', '0,10', '3,8', '4,8', '5,8', '4,11', '5,11', '6,11',
-  // 议事厅大桌子
-  '12,9', '13,9', '12,10', '13,10',
-  // 茶水间冰箱与吧台
-  '8,13', '9,13', '10,13',
-  // 房间内隔断墙（预留门洞：col=3 的 row=4；row=7 的 col=2, 7, 11；col=9 的 row=9）
-  '3,0', '3,1', '3,2', '3,3', '3,5', '3,6',
-  '0,7', '1,7', '3,7', '4,7', '5,7', '6,7', '8,7', '9,7', '10,7', '12,7', '13,7', '14,7',
-  '9,8', '9,10'
-])
-
 /** 摸猫/点击猫猫时按状态弹出的有温度短句 */
 const PET_LINES = {
   working: [
@@ -198,82 +147,6 @@ function isoToScreen(col, row) {
     x: (col - row) * (TILE_W / 2),
     y: (col + row) * (TILE_H / 2)
   }
-}
-
-/** 等距局部坐标反推网格坐标 */
-function screenToIso(x, y) {
-  const halfW = TILE_W / 2
-  const halfH = TILE_H / 2
-  const col = (x / halfW + y / halfH) / 2
-  const row = (y / halfH - x / halfW) / 2
-  return { col, row }
-}
-
-/** 判断单元格是否允许通行 */
-function isWalkable(c, r) {
-  if (c < 0 || c >= GRID_COLS || r < 0 || r >= GRID_ROWS) return false
-  return !BLOCKED_CELLS.has(`${c},${r}`)
-}
-
-/** 轻量 BFS 最短路径寻路（确保小猫绕开家具并走房门，不穿墙） */
-function findPath(startCol, startRow, targetCol, targetRow) {
-  const sc = Math.max(0, Math.min(GRID_COLS - 1, Math.round(startCol)))
-  const sr = Math.max(0, Math.min(GRID_ROWS - 1, Math.round(startRow)))
-  const tc = Math.max(0, Math.min(GRID_COLS - 1, Math.round(targetCol)))
-  const tr = Math.max(0, Math.min(GRID_ROWS - 1, Math.round(targetRow)))
-
-  if (sc === tc && sr === tr) return [{ col: targetCol, row: targetRow }]
-
-  const queue = [[sc, sr]]
-  const cameFrom = new Map([[`${sc},${sr}`, null]])
-  const dirs = [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1]
-  ]
-
-  let found = false
-  let head = 0
-  while (head < queue.length && head < 280) {
-    const [cx, cy] = queue[head++]
-    if (cx === tc && cy === tr) {
-      found = true
-      break
-    }
-    for (const [dx, dy] of dirs) {
-      const nx = cx + dx
-      const ny = cy + dy
-      const key = `${nx},${ny}`
-      if (cameFrom.has(key)) continue
-      if (nx === tc && ny === tr) {
-        cameFrom.set(key, [cx, cy])
-        queue.push([nx, ny])
-        found = true
-        break
-      }
-      if (!isWalkable(nx, ny)) continue
-      cameFrom.set(key, [cx, cy])
-      queue.push([nx, ny])
-    }
-    if (found) break
-  }
-
-  if (!found) {
-    return [{ col: targetCol, row: targetRow }]
-  }
-
-  const path = []
-  let cur = [tc, tr]
-  while (cur) {
-    path.push({ col: cur[0], row: cur[1] })
-    cur = cameFrom.get(`${cur[0]},${cur[1]}`)
-  }
-  path.reverse()
-  if (path.length > 0) {
-    path[path.length - 1] = { col: targetCol, row: targetRow }
-  }
-  return path.slice(1)
 }
 
 /** 为左侧花名册生成与 2.5D 舞台完全一致的萌猫像素头像 SVG */
@@ -444,7 +317,22 @@ function createIsoPainter(ctx) {
 
 /** 创建 2.5D 极光猫猫工作室引擎实例 */
 export function createStudioWorld(canvas, callbacks = {}) {
-  const ctx = canvas.getContext('2d')
+  let ctx = canvas.getContext('2d')
+  let quality = 'balanced'
+  let outside = false
+  let toy = null
+  let nextChase = 0
+  let phase = ''
+  let burstUntil = 0
+  let lastUsage = null
+  let nextFrameAt = 0
+  let nextEventAt = 25000
+  let meteorAt = -10
+  let stepFactor = 1
+  // 只缓存静态地基，窗户、灯光、遮挡和猫仍在主画布上合成。
+  const floor = document.createElement('canvas')
+  let floorKey = ''
+  let floorRatio = 1
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
 
   /** 镜头状态（支持平滑插值、缩放与拖拽） */
@@ -555,11 +443,11 @@ export function createStudioWorld(canvas, callbacks = {}) {
     const bottom = (GRID_COLS + GRID_ROWS) * TILE_H / 2 + 21
     const isWide = width >= 760
     const horizontalInset = isWide ? Math.min(115, width * 0.12) : 6
-    const topInset = isWide ? 42 : 77
+    const topInset = isWide ? 42 : 106
     const panels = callbacks.getHudBounds?.(isWide)
     const bottomInset = isWide ? 56 : Math.max(46, height - Math.max(topInset + 100, panels?.drawerTop ?? height))
-    const maxScale = Math.min(1.65, (width - horizontalInset * 2) / (right - left),
-      (height - topInset - bottomInset) / (bottom - top))
+    const maxScale = Math.max(0.23, Math.min(1.65, (width - horizontalInset * 2) / (right - left),
+      (height - topInset - bottomInset) / (bottom - top)))
     function placement(scale) {
       const x = (width - (left + right) * scale) / 2
       let y = (height + topInset - bottomInset - (top + bottom) * scale) / 2
@@ -589,7 +477,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
       if (fit.y + bottom * fit.scale <= height - bottomInset) low = fit.scale
       else high = fit.scale
     }
-    return placement(low)
+    return placement(Math.max(0.28, low))
   }
 
   /** 重置镜头至完美适配视图 */
@@ -627,7 +515,8 @@ export function createStudioWorld(canvas, callbacks = {}) {
     const targetScale = Math.max(camera.targetScale, width >= 760 ? 1.32 : 1.08)
     camera.targetScale = Math.min(2.0, targetScale)
     camera.targetX = width / 2 - p.x * camera.targetScale
-    camera.targetY = height / 2 - (p.y - 18) * camera.targetScale
+    const usable = width >= 760 ? height : callbacks.getHudBounds?.(false)?.drawerTop ?? height
+    camera.targetY = (usable + (width < 760 ? 92 : 0)) / 2 - (p.y - 18) * camera.targetScale
     callbacks.onZoomChange?.(Math.round(camera.targetScale * 100))
   }
 
@@ -640,7 +529,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
       : theme === 'night'
         ? ['#5ce0c8', '#7dd3fc', '#d8b4fe', '#fde68a']
         : ['#14b8a6', '#38bdf8', '#f59e0b', '#f472b6']
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < count && sparks.length < (quality === 'eco' ? 12 : 64); i++) {
       const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4
       const spd = 0.9 + Math.random() * 1.6
       sparks.push({
@@ -671,6 +560,10 @@ export function createStudioWorld(canvas, callbacks = {}) {
   /** 同步最新 Agent 列表到 2.5D 猫猫实体（自动分配工位/求助席/休息区并平滑寻路） */
   function syncAgents(agentList) {
     const nextIds = new Set(agentList.map((a) => a.id))
+    if (!nextIds.has(selectedAgentId)) {
+      selectedAgentId = null
+      toy = null
+    }
     for (const id of cats.keys()) {
       if (!nextIds.has(id)) cats.delete(id)
     }
@@ -688,7 +581,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
       if ((a.state === 'waiting' || a.state === 'blocked') && existing.meetingIndex != null) {
         usedMeetings.add(existing.meetingIndex)
       }
-      if (a.state === 'done' && existing.idleSpotIndex != null) {
+      if (a.state === 'done' && existing.state === 'done' && existing.idleSpotIndex != null) {
         usedIdleSpots.add(existing.idleSpotIndex)
       }
     }
@@ -708,7 +601,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
 
       if (!cat) {
         // 首次入场时挑一个空位，避免多只小猫挤在同一块地砖上
-        const initSpotIdx = pickFreeIdleSpot(idx)
+        const initSpotIdx = agent.state === 'done' ? pickFreeIdleSpot(idx) : 0
         const initSpot = IDLE_SPOTS[initSpotIdx]
         cat = {
           id: agent.id,
@@ -736,7 +629,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
           bubbleText: '',
           bubbleTone: 'calm',
           bubbleUntil: 0,
-          displayName: buildCatTagName(agent, idx, agentList)
+          displayName: nickname(agent)
         }
         cats.set(agent.id, cat)
       } else {
@@ -751,7 +644,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
         cat.taskTitle = agent.taskTitle
         cat.state = agent.state
         cat.stateStartedAt = agent.stateStartedAt
-        cat.displayName = buildCatTagName(agent, idx, agentList)
+        cat.displayName = nickname(agent)
       }
 
       // 状态变化或首次加载时，分派目的地房间
@@ -796,7 +689,8 @@ export function createStudioWorld(canvas, callbacks = {}) {
           // done / idle：放开工位，安排去休息区打盹或茶水间喝热可可
           cat.deskIndex = null
           cat.meetingIndex = null
-          const spotIdx = (cat.idleSpotIndex ?? idx) % IDLE_SPOTS.length
+          const spotIdx = isNew ? cat.idleSpotIndex : pickFreeIdleSpot(idx)
+          cat.idleSpotIndex = spotIdx
           const spot = IDLE_SPOTS[spotIdx]
           if (isNew) {
             cat.col = spot.pos[0]
@@ -806,6 +700,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
             cat.path = findPath(cat.col, cat.row, spot.pos[0], spot.pos[1])
             // 从干活转为完成时原地放一簇小星芒
             if (prevState === 'working') {
+              cat.joyUntil = reduceMotion.matches ? 0 : clock + 1
               spawnSparks(cat.col, cat.row, 14, false)
             }
           }
@@ -816,22 +711,13 @@ export function createStudioWorld(canvas, callbacks = {}) {
     })
   }
 
-  /** 为同工作区多只猫猫生成简洁好认的短名牌（如 MAIN 2 / MAC插件） */
-  function buildCatTagName(agent, idx, list) {
-    const base = (agent.workspaceName || agent.agent || 'CAT').trim()
-    const sameWs = list.filter((a) => a.workspaceName === agent.workspaceName)
-    if (sameWs.length <= 1) return base.slice(0, 10)
-    const order = sameWs.findIndex((a) => a.id === agent.id) + 1
-    return `${base.slice(0, 7)} ${order}`
-  }
-
   /** 初始化外围雪花/星尘环境粒子 */
   function rebuildAmbientParticles() {
-    if (snowMode === 'off' || reduceMotion.matches) {
+    if (snowMode === 'off' || snowMode === 'aurora' || reduceMotion.matches) {
       ambientParticles = []
       return
     }
-    const count = 38
+    const count = (quality === 'eco' ? 10 : quality === 'smooth' ? 48 : 28) * (snowMode === 'storm' ? 2 : 1)
     ambientParticles = Array.from({ length: count }, () => ({
       x: Math.random() * Math.max(width, 600),
       y: Math.random() * Math.max(height, 500),
@@ -925,7 +811,27 @@ export function createStudioWorld(canvas, callbacks = {}) {
     ctx.fillRect(-56, -56, 112, 112)
     ctx.restore()
 
-    // 两面后墙形成剖视外壳，前缘保持敞开。
+  }
+
+  /** 固定世界坐标的底图只在主题或像素密度变化时重画。 */
+  function paintRoom(p, pal) {
+    const isNight = theme === 'night'
+    const key = theme + floorRatio
+    if (key !== floorKey) {
+      floor.width = 800 * floorRatio
+      floor.height = 460 * floorRatio
+      const screen = ctx
+      ctx = floor.getContext('2d')
+      try {
+        ctx.setTransform(floorRatio, 0, 0, floorRatio, 380 * floorRatio, 76 * floorRatio)
+        drawArchitecture(createIsoPainter(ctx), pal)
+        floorKey = key
+      } finally {
+        ctx = screen
+      }
+    }
+    ctx.drawImage(floor, -380, -76, 800, 460)
+    // 两面后墙保留实时窗景。
     drawBackWallColZero(pal, isNight)
     drawBackWallRowZero(p, pal, isNight)
   }
@@ -1008,7 +914,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
     ctx.fill()
     ctx.clip()
 
-    if (isNight) {
+    if (isNight || snowMode === 'aurora') {
       const wave = Math.sin(clock * 0.9 + cStart) * 8
       const grad = ctx.createLinearGradient(a.x, a.y - top, b.x, b.y - bot)
       grad.addColorStop(0, 'rgba(92, 224, 200, 0.55)')
@@ -1020,18 +926,18 @@ export function createStudioWorld(canvas, callbacks = {}) {
       ctx.fill()
     } else {
       const grad = ctx.createLinearGradient(a.x, a.y - top, b.x, b.y - bot)
-      grad.addColorStop(0, '#c8eafc')
+      grad.addColorStop(0, phase === 'dusk' ? '#fa997a' : phase === 'dawn' ? '#ffd8b2' : '#c8eafc')
       grad.addColorStop(1, '#fff6e0')
       ctx.fillStyle = grad
       ctx.fillRect(a.x - 10, a.y - top - 10, b.x - a.x + 20, top + 20)
     }
 
     ctx.fillStyle = 'rgba(255,255,255,0.78)'
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < (snowMode === 'off' ? 0 : 4); i++) {
       const sx = a.x + (b.x - a.x) * ((i * 0.27 + clock * 0.04) % 1)
       const sy = a.y - top + ((clock * 14 + i * 11) % (top - bot))
       ctx.beginPath()
-      ctx.arc(sx, sy, 1.3, 0, Math.PI * 2)
+      ctx.ellipse(sx, sy, 1, snowMode === 'rain' ? 3.8 : 1.3, 0.16, 0, Math.PI * 2)
       ctx.fill()
     }
     ctx.restore()
@@ -1125,7 +1031,13 @@ export function createStudioWorld(canvas, callbacks = {}) {
   function collectDrawableItems(pal) {
     const items = []
     const isNight = theme === 'night'
-    const workingCount = [...cats.values()].filter((c) => c.state === 'working').length
+    const seated = new Map()
+    let workingCount = 0
+    for (const cat of cats.values()) {
+      if (cat.state !== 'working') continue
+      workingCount++
+      if (!cat.path.length) seated.set(cat.deskIndex, cat)
+    }
 
     // 1. 室内矮隔断墙（半高透视，既分清房间又完全不遮挡小猫！）
     const partH = 20
@@ -1157,10 +1069,22 @@ export function createStudioWorld(canvas, callbacks = {}) {
         draw: (p) => {
           p.shadow(0.94, r + 0.47, 24, 12)
           p.box(0.45, r, 0.9, 0.85, 38, '#2b3648', '#1f2937', '#111827')
+          // 算力有新增时加速风扇。
+          const fan = isoToScreen(0.6, r + 0.85)
+          ctx.save()
+          ctx.translate(fan.x + 4, fan.y - 19)
+          ctx.scale(0.78, 1)
+          ctx.rotate(clock * (clock < burstUntil ? 12 : workingCount + 1))
+          ctx.fillStyle = '#527389'
+          for (let blade = 0; blade < 3; blade++) {
+            ctx.rotate(Math.PI * 2 / 3)
+            ctx.fillRect(0, -1, 5, 2)
+          }
+          ctx.restore()
           // 动态 LED 指示灯（干活猫越多闪烁越欢快）
           const face = isoToScreen(1.35, r + 0.2)
           for (let row = 0; row < 5; row++) {
-            const blink = Math.sin(clock * (workingCount > 0 ? 5.5 : 1.8) + i * 2 + row * 1.3) > 0
+            const blink = Math.sin(clock * (clock < burstUntil ? 10 : workingCount > 0 ? 5.5 : 1.8) + i * 2 + row * 1.3) > 0
             ctx.fillStyle = blink ? (row % 2 === 0 ? '#34d399' : '#38bdf8') : '#334155'
             ctx.fillRect(face.x - 10, face.y - 31 + row * 5.5, 3, 2)
             ctx.fillStyle = !blink && workingCount > 0 ? '#fbbf24' : '#334155'
@@ -1207,7 +1131,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
       const [dc, dr] = slot.desk
       const [sc, sr] = slot.seat
       // 检查是否正有猫猫坐在这张工位敲代码
-      const occupant = [...cats.values()].find((c) => c.deskIndex === idx && c.state === 'working' && c.path.length === 0)
+      const occupant = seated.get(idx)
 
       // 办公桌 + 发光显示器
       items.push({
@@ -1227,6 +1151,11 @@ export function createStudioWorld(canvas, callbacks = {}) {
           p.box(dc + 0.36, dr + 0.61, 0.52, 0.16, 0.9, '#dce4eb', '#8093a6', '#64748b', 13)
           p.diamond(dc + 0.39, dr + 0.66, 0.45, 0.032, '#91a3b2', null, 14)
           if (occupant) {
+            const screen = isoToScreen(dc + 0.6, dr + 0.5)
+            glow(screen.x, screen.y - 17, 32, 'rgba(108,233,255,0.29)')
+            if (occupant.tired) {
+              p.box(dc + 1, dr + 0.45, 0.18, 0.18, 5, '#814f38', '#fff1d2', '#ddbf9c', 13)
+            }
             const prof = CAT_PROFILES[occupant.agentKind] || CAT_PROFILES.other
             const offset = Math.floor(clock * 6 + idx) % 3
             p.front(dc + 0.34, dr + 0.272, 0.42, 24 - offset * 2.3, 1.05, prof.badgeColor)
@@ -1258,6 +1187,8 @@ export function createStudioWorld(canvas, callbacks = {}) {
         p.box(0.12, 8.85, 1.28, 1.69, 3, '#a9928a', '#786968', '#615455')
         p.box(0.17, 8.98, 0.87, 1.43, 25, '#aa9590', '#796d70', '#897671', 3)
         p.box(0.12, 8.9, 0.98, 1.59, 3, '#c0a79a', '#957c75', '#806b65', 28)
+        const flame = isoToScreen(1.2, 9.7)
+        glow(flame.x, flame.y - 9, 38 + Math.sin(clock * 5) * 4, 'rgba(255,159,74,0.39)')
         const fp = isoToScreen(1.045, 9.12)
         ctx.save()
         ctx.transform(-1, 0.5, 0, 1, fp.x, fp.y)
@@ -1514,6 +1445,16 @@ export function createStudioWorld(canvas, callbacks = {}) {
     return items
   }
 
+  /** 近景柔光采用局部渐变，节能档跳过额外光晕。 */
+  function glow(x, y, radius, color) {
+    if (quality === 'eco') return
+    const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius)
+    gradient.addColorStop(0, color)
+    gradient.addColorStop(1, 'transparent')
+    ctx.fillStyle = gradient
+    ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2)
+  }
+
   /** 绘制一只活灵活现的 2.5D 萌猫打工人（支持走动、敲代码、举爪招手、打盹、喝热可可） */
   function drawCatCharacter(cat, painter) {
     const prof = CAT_PROFILES[cat.agentKind] || CAT_PROFILES.other
@@ -1535,7 +1476,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
         : Math.sin(clock * 2.4 + cat.blinkOffset) * 0.9
 
     const x = pos.x
-    const y = pos.y - bounce
+    const y = pos.y - bounce - (cat.joyUntil > clock ? Math.abs(Math.sin((cat.joyUntil - clock) * Math.PI * 2)) * 7 : 0)
 
     // 记录命中区域供鼠标悬停/点击
     hitTargets.push({
@@ -1614,7 +1555,8 @@ export function createStudioWorld(canvas, callbacks = {}) {
       // 小步交替、坐姿前倾和单爪抬起共用身体比例。
       const step = isMoving ? Math.sin(clock * 15 + cat.blinkOffset) * 1.8 : 0
       const headX = isMoving || isWorking ? direction * 2 : direction * 0.8
-      const headY = isWorking ? -22 : -24
+      const stretch = !isMoving && cat.activity === 'stretch' ? 3 + Math.sin(clock * 2) * 3 : 0
+      const headY = isWorking ? cat.tired ? -20 : -22 : -24 + stretch
       furOval(-direction * 1.3, -8.6, 8.7, isWorking ? 7.6 : 8.6, prof)
       ctx.fillStyle = prof.accessory === 'visor' ? '#596578' : 'rgba(255, 251, 244, 0.52)'
       ctx.beginPath()
@@ -1627,7 +1569,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
         const tap = Math.sin(clock * 22 + cat.blinkOffset) * 1.9
         furOval(direction * 6.2, -9 + tap, 3.25, 2.5, prof)
         furOval(direction * 10.2, -7.1 - tap, 3.05, 2.25, prof)
-      } else if (isAttention) {
+      } else if (isAttention || (!isMoving && cat.activity === 'wave')) {
         const wave = Math.sin(clock * 10) * 2.1
         ctx.strokeStyle = prof.furShade
         ctx.lineWidth = 4.6
@@ -1666,6 +1608,16 @@ export function createStudioWorld(canvas, callbacks = {}) {
       const blink = Math.sin(clock * 0.9 + cat.blinkOffset) > 0.97
       drawCatHead(headX, headY, 1, direction, cat.agentKind, prof, blink)
       drawCatAccessory(headX, headY, headY + 23.5, prof)
+      if (isWorking) glow(headX + 7, headY + 3, 13, 'rgba(124,235,255,0.25)')
+      if (cat.fedUntil > performance.now()) {
+        ctx.fillStyle = '#ffc465'
+        ctx.beginPath()
+        ctx.ellipse(8, -11, 5, 2.2, 0, 0, Math.PI * 2)
+        ctx.moveTo(11, -11)
+        ctx.lineTo(16, -14)
+        ctx.lineTo(16, -8)
+        ctx.fill()
+      }
     }
 
     // 脚下名牌与头顶气泡统一延迟到顶层绘制，避免被隔断墙或家具遮挡
@@ -1685,11 +1637,12 @@ export function createStudioWorld(canvas, callbacks = {}) {
       const isHovered = cat.id === hoveredAgentId
       const isSelected = cat.id === selectedAgentId
 
-      drawCatNameplate(cat, pos.x, pos.y + 13, prof)
+      // 拥挤时为角色让出空间，只给当前关注的猫显示完整浮层。
+      if (cats.size <= 8 || isSelected || isHovered || isAttention) drawCatNameplate(cat, pos.x, pos.y + 13, prof)
 
       if (cat.bubbleText && now < cat.bubbleUntil) {
         drawSpeechBubble(pos.x, pos.y - 48, cat.bubbleText, cat.bubbleTone)
-      } else if (isAttention) {
+      } else if (isAttention && (cats.size <= 8 || isSelected || isHovered)) {
         drawSpeechBubble(pos.x, pos.y - 48, '等你批示 🐾', 'attention')
       } else if (isWorking && (isHovered || isSelected)) {
         const tip = cat.taskTitle ? cat.taskTitle.slice(0, 16) : '专注敲代码中…'
@@ -1955,9 +1908,17 @@ export function createStudioWorld(canvas, callbacks = {}) {
   /** 每帧仿真更新：小猫沿路径平滑行走 + 闲置猫猫定时自主换区摸鱼 */
   function updateSimulation(dt) {
     const now = performance.now()
+    if (now > nextEventAt && !reduceMotion.matches && quality !== 'eco') {
+      nextEventAt = now + 45000 + Math.random() * 60000
+      meteorAt = clock
+      const idle = [...cats.values()].find(c => c.state === 'done' && c.bubbleUntil < now)
+      if (idle) triggerCatBubble(idle.id, '快看，流星！', 'calm', 2200)
+    }
+    const wallTime = Date.now()
     const walkSpeed = 2.6 // 格 / 秒
 
     for (const cat of cats.values()) {
+      cat.tired = cat.state === 'working' && wallTime - cat.stateStartedAt >= 1800000
       if (cat.path.length > 0) {
         const next = cat.path[0]
         const dx = next.col - cat.col
@@ -1975,24 +1936,16 @@ export function createStudioWorld(canvas, callbacks = {}) {
           cat.col += (dx / dist) * step
           cat.row += (dy / dist) * step
         }
-      } else if (cat.state === 'done' && now >= cat.nextRoamAt) {
-        // 闲着的小猫挑选一个无人占用的空闲角落去打盹 / 喝热可可 / 散步
-        const occupied = new Set(
-          [...cats.values()]
-            .filter((other) => other.id !== cat.id && other.state === 'done')
-            .map((other) => other.idleSpotIndex)
-        )
-        const candidates = IDLE_SPOTS.map((_, i) => i).filter(
-          (i) => i !== cat.idleSpotIndex && !occupied.has(i)
-        )
-        if (candidates.length > 0) {
-          const nextIdx = candidates[Math.floor(Math.random() * candidates.length)]
-          cat.idleSpotIndex = nextIdx
-          const spot = IDLE_SPOTS[nextIdx]
-          cat.path = findPath(cat.col, cat.row, spot.pos[0], spot.pos[1])
-          cat.activity = spot.act
+      } else if (cat.state === 'done' && now >= cat.nextRoamAt && !reduceMotion.matches) {
+        if (outside) {
+          cat.nextRoamAt = now + 15000 + Math.random() * 12000
+          cat.activity = Math.random() > 0.5 ? 'wave' : 'stretch'
+          const target = [[11.6, 9.8], [7.2, 4.8], [5.4, 8.5], [10.8, 6.6]].find(([c, r]) =>
+            [...cats.values()].every(other => Math.hypot((other.path.at(-1)?.col ?? other.col) - c, (other.path.at(-1)?.row ?? other.row) - r) > 1.65))
+          if (target) cat.path = [{ col: target[0], row: target[1] }]
+          continue
         }
-        cat.nextRoamAt = now + 10000 + Math.random() * 14000
+        roam(cat, cats, now, triggerCatBubble)
       }
     }
 
@@ -2005,10 +1958,10 @@ export function createStudioWorld(canvas, callbacks = {}) {
     // 互动星芒粒子物理衰减
     for (let i = sparks.length - 1; i >= 0; i--) {
       const s = sparks[i]
-      s.x += s.vx
-      s.y += s.vy
-      s.vy += 0.03
-      s.life -= s.decay
+      s.x += s.vx * stepFactor
+      s.y += s.vy * stepFactor
+      s.vy += 0.03 * stepFactor
+      s.life -= s.decay * stepFactor
       if (s.life <= 0) sparks.splice(i, 1)
     }
   }
@@ -2017,18 +1970,29 @@ export function createStudioWorld(canvas, callbacks = {}) {
   function drawBackdropAtmosphere(pal) {
     const grad = ctx.createLinearGradient(0, 0, 0, height)
     grad.addColorStop(0, pal.bgTop)
-    grad.addColorStop(1, pal.bgBottom)
+    if (phase === 'dusk' || phase === 'dawn') grad.addColorStop(0.45, phase === 'dusk' ? '#f6b59e' : '#ffe6cb')
+    grad.addColorStop(1, phase === 'late' ? '#050a16' : pal.bgBottom)
     ctx.fillStyle = grad
     ctx.fillRect(0, 0, width, height)
 
     // 极夜顶部柔和极光光带
-    if (theme === 'night') {
+    if (clock - meteorAt < 1.6) {
+      const x = width * (0.22 + 0.44 * (clock - meteorAt))
+      const y = height * (0.1 + 0.15 * (clock - meteorAt))
+      ctx.strokeStyle = theme === 'night' ? '#ffeabd' : '#e8a952'
+      ctx.beginPath()
+      ctx.moveTo(x - 55, y - 18)
+      ctx.lineTo(x, y)
+      ctx.stroke()
+    }
+    if (theme === 'night' || snowMode === 'aurora') {
       ctx.save()
       const shift = Math.sin(clock * 0.35) * 35
       const aurora = ctx.createRadialGradient(width * 0.52 + shift, height * 0.14, 10, width * 0.5, height * 0.18, width * 0.55)
-      aurora.addColorStop(0, 'rgba(92, 224, 200, 0.12)')
+      aurora.addColorStop(0, snowMode === 'aurora' ? 'rgba(46, 239, 191, 0.38)' : 'rgba(92, 224, 200, 0.14)')
       aurora.addColorStop(0.5, 'rgba(139, 92, 246, 0.07)')
       aurora.addColorStop(1, 'transparent')
+      ctx.globalAlpha = snowMode === 'aurora' ? 1 : 0.72
       ctx.fillStyle = aurora
       ctx.fillRect(0, 0, width, height * 0.55)
       ctx.restore()
@@ -2038,9 +2002,9 @@ export function createStudioWorld(canvas, callbacks = {}) {
     if (ambientParticles.length > 0) {
       const isStardust = snowMode === 'stardust'
       for (const pt of ambientParticles) {
-        pt.phase += 0.015
-        pt.x += pt.vx + Math.sin(pt.phase) * 0.22
-        pt.y += pt.vy
+        pt.phase += 0.015 * stepFactor
+        pt.x += (snowMode === 'storm' ? -2.3 : snowMode === 'rain' ? -0.8 : pt.vx + Math.sin(pt.phase) * 0.22) * stepFactor
+        pt.y += (snowMode === 'rain' ? 5.8 : snowMode === 'storm' ? 2.4 : pt.vy) * stepFactor
         if (!isStardust && pt.y > height + 8) {
           pt.y = -8
           pt.x = Math.random() * width
@@ -2055,7 +2019,8 @@ export function createStudioWorld(canvas, callbacks = {}) {
         ctx.globalAlpha = pt.alpha * (isStardust ? 0.55 + 0.45 * Math.sin(pt.phase * 2) : 1)
         ctx.fillStyle = theme === 'night' ? (isStardust ? '#7ceee0' : '#dbeafe') : '#ffffff'
         ctx.beginPath()
-        ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2)
+        if (snowMode === 'rain') ctx.ellipse(pt.x, pt.y, 0.7, 6, 0.14, 0, Math.PI * 2)
+        else ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2)
         ctx.fill()
         ctx.restore()
       }
@@ -2064,7 +2029,14 @@ export function createStudioWorld(canvas, callbacks = {}) {
 
   /** 主渲染循环 */
   function frame(ts) {
-    const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0.016
+    if (document.visibilityState === 'hidden') return
+    rafId = requestAnimationFrame(frame)
+    if (ts + 0.7 < nextFrameAt) return
+    const fps = reduceMotion.matches ? 10 : quality === 'eco' ? 15 : quality === 'smooth' ? 60 : cats.size ? 30 : 15
+    const interval = 1000 / fps
+    nextFrameAt = Math.max(ts - interval / 2, nextFrameAt) + interval
+    const dt = lastTs ? Math.min(0.12, (ts - lastTs) / 1000) : 0.016
+    stepFactor = dt * 60
     lastTs = ts
     if (!reduceMotion.matches) {
       clock += dt
@@ -2080,25 +2052,43 @@ export function createStudioWorld(canvas, callbacks = {}) {
     ctx.scale(camera.scale, camera.scale)
 
     const painter = createIsoPainter(ctx)
-    drawArchitecture(painter, pal)
+    if (outside) {
+      drawTerrace(ctx, painter, isoToScreen, theme === 'night', clock)
+      for (const cat of cats.values()) drawCatCharacter(cat, painter)
+      if (toy) {
+        ctx.beginPath()
+        ctx.moveTo(toy.x + 16, toy.y - 42)
+        ctx.quadraticCurveTo(toy.x + 12, toy.y - 3, toy.x, toy.y)
+        ctx.lineWidth = 1.5
+        ctx.strokeStyle = '#785661'
+        ctx.stroke()
+        ctx.fillStyle = '#ea6574'
+        ctx.beginPath()
+        ctx.arc(toy.x, toy.y, 5, 0, 2 * Math.PI)
+        ctx.fill()
+      }
+    } else {
+      paintRoom(painter, pal)
 
-    // 按深度排序渲染所有矮墙、家具与猫咪身体
-    const drawables = collectDrawableItems(pal)
-    for (const item of drawables) {
-      item.draw(painter)
-    }
+      // 按深度排序渲染所有矮墙、家具与猫咪身体
+      const drawables = collectDrawableItems(pal)
+      for (const item of drawables) {
+        item.draw(painter)
+      }
 
-    // 五大功能区中文标牌（绘制在家具之后、房间外缘空位，绝不被吧台或矮墙遮挡！）
-    const isNight = theme === 'night'
-    // 顶部后墙悬挂当前所属项目门牌，切项目时跟着换牌子！
-    if (studioSignText) {
-      painter.roomTag(6.7, -1.9, `🐾 ${studioSignText}`, pal.tagDev, isNight, true)
+      // 五大功能区中文标牌（绘制在家具之后、房间外缘空位，绝不被吧台或矮墙遮挡！）
+      const isNight = theme === 'night'
+      // 顶部后墙悬挂当前所属项目门牌，切项目时跟着换牌子！
+      if (studioSignText) {
+        painter.roomTag(6.7, -1.9, `🐾 ${studioSignText}`, pal.tagDev, isNight, true)
+      }
+      painter.roomTag(10.3, 3.6, '代码工坊', pal.tagDev, isNight)
+      painter.roomTag(0.8, 0.25, '极光机房', pal.tagServer, isNight)
+      painter.roomTag(2.9, 13.2, '暖炉客厅', pal.tagLounge, isNight)
+      painter.roomTag(13.6, 13.15, '求助议事厅', pal.tagMeeting, isNight)
+      painter.roomTag(10.3, 14.0, '小鱼干茶水间', pal.tagPantry, isNight)
+
     }
-    painter.roomTag(10.3, 3.6, '代码工坊', pal.tagDev, isNight)
-    painter.roomTag(0.8, 0.25, '极光机房', pal.tagServer, isNight)
-    painter.roomTag(2.9, 13.2, '暖炉客厅', pal.tagLounge, isNight)
-    painter.roomTag(13.6, 13.15, '求助议事厅', pal.tagMeeting, isNight)
-    painter.roomTag(10.3, 14.0, '小鱼干茶水间', pal.tagPantry, isNight)
 
     // 最顶层绘制猫猫名牌与说话气泡，保证文字清晰锐利不被遮挡
     drawAllCatOverlays()
@@ -2115,7 +2105,6 @@ export function createStudioWorld(canvas, callbacks = {}) {
     }
 
     ctx.restore()
-    rafId = requestAnimationFrame(frame)
   }
 
   /** 画布坐标转世界局部坐标，命中检测哪只小猫被点击/悬停 */
@@ -2160,6 +2149,21 @@ export function createStudioWorld(canvas, callbacks = {}) {
       camera.targetY = camStartY + dy
       return
     }
+    // 天台上的逗猫棒按 5 Hz 更新目标，只有选中的空闲猫跟随鼠标。
+    const pet = cats.get(selectedAgentId)
+    if (outside && pet && !reduceMotion.matches && performance.now() > nextChase) {
+      nextChase = performance.now() + 200
+      const x = (e.offsetX - camera.x) / camera.scale
+      const y = (e.offsetY - camera.y) / camera.scale
+      const col = x / TILE_W + y / TILE_H
+      const row = y / TILE_H - x / TILE_W
+      if (col > 2 && col < 14 && row > 2 && row < 13 && Math.hypot(col - 9, row - 3) > 1.3) {
+        toy = { x, y }
+        pet.activity = 'lounge'
+        pet.nextRoamAt = performance.now() + 6000
+        pet.path = [{ col, row }]
+      }
+    }
     const hit = hitTestCat(e.clientX, e.clientY)
     hoveredAgentId = hit?.id ?? null
     canvas.style.cursor = hit ? 'pointer' : 'grab'
@@ -2186,6 +2190,13 @@ export function createStudioWorld(canvas, callbacks = {}) {
         triggerCatBubble(hit.id, msg, actKey === 'attention' ? 'attention' : 'calm', 3600, true)
         callbacks.onCatSelect?.(hit)
       } else {
+        const rect = canvas.getBoundingClientRect()
+        const mx = (e.clientX - rect.left - camera.x) / camera.scale
+        const my = (e.clientY - rect.top - camera.y) / camera.scale
+        if (!outside && mx > -92 && mx < 8 && my > -16 && my < 65) {
+          callbacks.onServer?.()
+          return
+        }
         selectedAgentId = null
         callbacks.onCatSelect?.(null)
       }
@@ -2215,27 +2226,61 @@ export function createStudioWorld(canvas, callbacks = {}) {
   /** 响应画布尺寸变化（支持侧边栏自由拖拽缩放） */
   function resize() {
     const rect = canvas.parentElement.getBoundingClientRect()
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const dpr = Math.min(window.devicePixelRatio || 1, quality === 'eco' ? 1 : quality === 'balanced' ? 1.5 : 2)
+    floorRatio = quality === 'eco' ? 1 : 2
     width = Math.max(280, Math.round(rect.width))
     height = Math.max(280, Math.round(rect.height))
     canvas.width = Math.round(width * dpr)
     canvas.height = Math.round(height * dpr)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     rebuildAmbientParticles()
-    fitView(!camera.fit)
+    fitView(true)
   }
 
   const ro = new ResizeObserver(resize)
   ro.observe(canvas.parentElement)
   resize()
-  rafId = requestAnimationFrame(frame)
+  // 避免标签隐藏仍空转，恢复时不补算离开期间的动画帧。
+  function resume() {
+    if (rafId) cancelAnimationFrame(rafId)
+    lastTs = nextFrameAt = 0
+    if (document.visibilityState !== 'hidden') rafId = requestAnimationFrame(frame)
+  }
+  document.addEventListener('visibilitychange', resume)
+  reduceMotion.addEventListener('change', rebuildAmbientParticles)
+  resume()
 
   return {
     syncAgents,
+    configure(prefs, period, usage) {
+      phase = period
+      if (!reduceMotion.matches && lastUsage != null && usage > lastUsage) burstUntil = clock + 6
+      lastUsage = usage
+      if (quality !== prefs.quality) {
+        quality = prefs.quality
+        resize()
+      }
+    },
+    feed(id) {
+      const cat = cats.get(id)
+      if (!cat) return
+      cat.fedUntil = performance.now() + 3000
+      triggerCatBubble(id, '小鱼干收到，谢谢老板！', 'celebrate', 2800, true)
+    },
+    clearSelection() { selectedAgentId = null; toy = null },
+    setTerrace(enabled) {
+      if (outside === enabled) return
+      outside = enabled
+      toy = null
+      cats.clear()
+      sparks.length = 0
+      fitView()
+    },
     setTheme(nextTheme) {
       theme = nextTheme === 'day' ? 'day' : 'night'
     },
     setSnowMode(mode) {
+      if (snowMode === mode) return
       snowMode = mode
       rebuildAmbientParticles()
     },
@@ -2273,9 +2318,9 @@ export function createStudioWorld(canvas, callbacks = {}) {
     },
     destroy() {
       if (rafId) cancelAnimationFrame(rafId)
+      document.removeEventListener('visibilitychange', resume)
+      reduceMotion.removeEventListener('change', rebuildAmbientParticles)
       ro.disconnect()
     }
   }
 }
-
-void screenToIso

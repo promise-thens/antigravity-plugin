@@ -10,6 +10,7 @@ import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import { collectAgyLocalUsage, type AgyFileCacheEntry } from './agy-usage'
+import { dayStart, sampleUsage, type Ledger } from './usage-ledger'
 import type { RosterAgentItem } from './protocol'
 
 /** 临时覆盖 ORCA_AGY_SESSIONS_DIR 环境变量并在执行结束后自动恢复 */
@@ -76,7 +77,7 @@ test('正确汇总跨工作区猫猫状态、工作区分布与真实 Token 消�
       'agents.list': {
         agents: [
           { terminalId: 't1', title: 'Codex', agent: 'codex', state: 'done', stateStartedAt: 100 },
-          { terminalId: 't2', title: '反重力', agent: 'antigravity', state: 'working', stateStartedAt: 150 },
+          { terminalId: 't2', sessionId: 's1', title: '反重力', agent: 'antigravity', state: 'working', stateStartedAt: 150 },
           { terminalId: 't3', title: 'Claude', agent: 'claude', state: 'waiting', stateStartedAt: 120 }
         ]
       },
@@ -89,7 +90,7 @@ test('正确汇总跨工作区猫猫状态、工作区分布与真实 Token 消�
             workspaceId: 'ws-main',
             hostId: 'local',
             branch: 'main',
-            createdAt: now - 3600_000,
+            createdAt: dayStart(now - 5000),
             updatedAt: now - 1000,
             messageCount: 12,
             totalTokens: 1_200_000,
@@ -136,6 +137,9 @@ test('正确汇总跨工作区猫猫状态、工作区分布与真实 Token 消�
       assert.equal(snap.agents[0].agentKind, 'claude')
       assert.equal(snap.agents[1].state, 'working')
       assert.equal(snap.agents[1].agentKind, 'antigravity')
+      assert.equal(snap.agents[1].taskTitle, '2.5D 工作室')
+      assert.deepEqual(snap.usage.dailyTokens, [0, 0, 0, 0, 800_000, 0, 1_200_000])
+      assert.equal('rows' in snap.usage, false)
       assert.equal(snap.agents[2].state, 'done')
       assert.equal(snap.agents[2].agentKind, 'codex')
 
@@ -153,7 +157,10 @@ test('正确汇总跨工作区猫猫状态、工作区分布与真实 Token 消�
       // 验证偏好（含 demoMode）写入与读回
       const saved = await worker.request('stage.prefs.set', {
         mode: 'night',
-        effect: 'stardust',
+        quality: 'eco',
+        effect: 'rain',
+        pins: ['abc'],
+        notes: { abc: '验证任务' },
         demoMode: true
       })
       assert.equal(saved.mode, 'night')
@@ -162,6 +169,10 @@ test('正确汇总跨工作区猫猫状态、工作区分布与真实 Token 消�
       const loaded = await worker.request('stage.prefs.get')
       assert.equal(loaded.mode, 'night')
       assert.equal(loaded.demoMode, true)
+      assert.equal(loaded.quality, 'eco')
+      assert.equal(loaded.effect, 'rain')
+      assert.deepEqual(loaded.pins, ['abc'])
+      assert.equal(loaded.notes.abc, '验证任务')
       assert.deepEqual(worker.refusals, [])
     } finally {
       await worker.deactivate()
@@ -216,6 +227,12 @@ test('状态跃迁时准确生成开工、举爪等你与全员收工战报', ()
   assert.equal(firstDiff.length, 2)
   assert.equal(firstDiff[0].kind, 'started')
   assert.equal(firstDiff[1].kind, 'attention')
+  const twins = nextWorking.map(a => ({ ...a, agent: 'Codex', workspaceName: 'main' }))
+  const event = main.diffRosterActivities(new Map([['ws:1', 'working']]), twins, 2100)
+  assert.equal(event.length, 1)
+  assert.equal(event[0].agentId, 'ws:2')
+  assert.equal(event[0].projectId, 'proj-2')
+  assert.equal(event[0].text.includes('确认发布'), true)
 
   const prevBusy = new Map<string, RosterAgentItem['state']>([
     ['ws:1', 'working'],
@@ -297,6 +314,9 @@ test('反重力本地日志增量采集：去重、缓存零读取、追加增�
     assert.equal(first.todayCacheReadTokens, 5_000)
     assert.equal(first.weekTokens, 6_200 + 13_500)
     assert.equal(first.weekCacheReadTokens, 15_000)
+    // 七日窗口之外的旧响应仍能在三十日趋势中找到。
+    assert.equal(first.rows?.length, 3)
+    assert.equal(first.rows?.reduce((sum, r) => sum + r.tokens, 0), 48_700)
 
     // 2. 文件未变动：命中缓存，零磁盘读取
     const second = await collectAgyLocalUsage({ roots: [tmpRoot], now, cache })
@@ -384,7 +404,7 @@ test('Worker 将反重力本地日志真实用量合并进算力看板并保留�
               workspaceId: 'ws-main',
               hostId: 'local',
               branch: 'main',
-              createdAt: now - 3600_000,
+              createdAt: dayStart(now - 5000),
               updatedAt: now - 5_000,
               messageCount: 10,
               totalTokens: 1_000_000,
@@ -431,4 +451,44 @@ test('Worker 将反重力本地日志真实用量合并进算力看板并保留�
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true })
   }
+})
+
+/** 在本地午夜前后采样同一会话，校验去重、计数回退和 Worker 重启。 */
+test('会话增量按自然日归属，旧样本和重复样本不重算', () => {
+  const midnight = new Date(2026, 11, 12).getTime()
+  const session = {
+    sessionId: 'sample', workspaceId: 'workspace', hostId: 'local', agent: 'codex',
+    totalTokens: 900, updatedAt: midnight - 1000, createdAt: midnight - 3600000, running: true
+  }
+  const ledger: Ledger = { counters: {}, rows: [] }
+  const now = midnight + 120000
+  sampleUsage(ledger, [session], now, main.resolveAgentKind)
+  const restored: Ledger = JSON.parse(JSON.stringify(ledger))
+  const today = { ...session, totalTokens: 980, updatedAt: midnight + 1000 }
+  sampleUsage(restored, [today, today, session], now, main.resolveAgentKind)
+  assert.equal(sampleUsage(restored, [today], now, main.resolveAgentKind), false)
+  sampleUsage(restored, [{ ...today, totalTokens: 0, updatedAt: midnight + 2000 }], now, main.resolveAgentKind)
+  sampleUsage(restored, [{ ...today, updatedAt: midnight + 3000 }], now, main.resolveAgentKind)
+  const summary = main.summarizeSessionUsage([today], restored.rows, now)
+  assert.deepEqual(summary.dailyTokens, [0, 0, 0, 0, 0, 900, 80])
+  assert.equal(summary.todayTokens, 80)
+  assert.equal(summary.weekTokens, 980)
+  assert.equal(restored.rows.length, 2)
+  assert.equal(JSON.stringify(restored).includes('sample'), false)
+  sampleUsage(restored, [], new Date(2027, 0, 15).getTime(), main.resolveAgentKind)
+  assert.deepEqual(restored, { rows: [], counters: {} })
+})
+
+test('首次看到跨天的历史总数只记录基线，后续仅计新增量', () => {
+  const now = new Date(2026, 11, 12, 12).getTime()
+  const seed = {
+    sessionId: '跨天', hostId: 'local', agent: 'claude', workspaceId: null, running: true,
+    createdAt: now - 86400000, updatedAt: now - 2000, totalTokens: 1800
+  }
+  const ledger: Ledger = { counters: {}, rows: [] }
+  sampleUsage(ledger, [seed], now, main.resolveAgentKind)
+  assert.equal(ledger.rows.length, 0)
+  sampleUsage(ledger, [{ ...seed, totalTokens: 2000, updatedAt: now }], now, main.resolveAgentKind)
+  assert.equal(ledger.rows[0].tokens, 200)
+  assert.equal(ledger.rows[0].kind, 'claude')
 })

@@ -46,6 +46,13 @@
           </div>
         </header>
         <div id="rosterBody" class="hud-card-body">
+          <!-- 待处理始终可见，点开可按项目和引擎筛选。 -->
+          <div class="tools">
+            <button id="tasksBtn">任务板</button>
+            <button id="pendingBtn">待处理 0</button>
+            <button id="roofBtn" title="查看休息中的猫，选中后移动鼠标逗猫">天台</button>
+            <button id="floorBtn" hidden>1F</button>
+          </div>
           <div id="rosterList" class="roster-list" role="list"></div>
 
           <div class="ws-section">
@@ -86,7 +93,8 @@
               <span class="kpi-unit">Token</span>
             </div>
           </div>
-          <div id="usageFootnote" class="usage-footnote">基于本机 Orca 会话真实统计</div>
+          <button id="insightBtn" class="insight">用量趋势 ↗</button>
+          <div id="usageFootnote" class="usage-footnote">本机会话增量估算</div>
         </div>
       </section>
     </aside>
@@ -95,7 +103,7 @@
     <aside class="hud-panel hud-bottom-left" data-compact-panel="activity" aria-label="实时小战报">
       <section class="hud-card hud-activity-card">
         <header class="hud-card-head">
-          <span class="hud-head-title">小战报</span>
+          <button id="historyBtn" class="hud-head-title">小战报 · 时间轴 ↗</button>
           <div class="hud-head-right">
             <span id="activityCountBadge" class="hud-count">0</span>
             <button type="button" class="hud-fold-btn" data-fold="activity" aria-expanded="true" title="折叠或展开小战报">▾</button>
@@ -125,6 +133,7 @@
 
       <!-- 演示与缩放控制条 -->
       <div class="dock-pill">
+        <button id="optionsBtn" class="dock-btn" title="帧率、天气与自动聚焦">设置</button>
         <button type="button" id="demoBtn" class="dock-btn dock-demo-btn" title="切换满员猫猫工作室演示模式">演示</button>
         <span class="dock-sep" aria-hidden="true"></span>
         <button type="button" id="zoomOutBtn" class="dock-btn dock-icon-btn" title="缩小">−</button>
@@ -138,8 +147,20 @@
     <!-- 选中某只小猫时的轻量浮动操作条（点击可直达终端） -->
     <div id="selectedCatBar" class="selected-cat-bar" hidden>
       <span id="selectedCatInfo" class="selected-cat-info"></span>
-      <button type="button" id="focusTerminalBtn" class="selected-cat-btn">打开终端 ↗</button>
+      <div class="tools">
+        <button id="noteBtn">备注</button>
+        <button id="pinBtn">置顶</button>
+        <button id="feedBtn">喂鱼干</button>
+        <button type="button" id="focusTerminalBtn" class="selected-cat-btn">打开终端 ↗</button>
+        <button id="dismissBtn" aria-label="关闭详情">×</button>
+      </div>
     </div>
+
+    <!-- 详情按需展开，保持主画布简洁。 -->
+    <dialog id="desk" aria-labelledby="deskTitle">
+      <header><strong id="deskTitle"></strong><button id="closeDesk" aria-label="关闭">×</button></header>
+      <section id="deskBody"></section>
+    </dialog>
 
     <!-- 底部轻量提示浮层（遵循 popover="manual" 规范） -->
     <div id="toastEl" class="stage-toast" popover="manual" role="status">

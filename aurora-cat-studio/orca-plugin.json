@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "aurora-cat-studio",
   "name": "极光雪猫 · Aurora Cat",
-  "version": "2.0.0",
-  "description": "2.5D 极光猫猫工作室活世界监控台：每只 AI 助手化身为会敲代码、举爪求助、壁炉打盹与茶水间摸鱼的萌猫打工人，融合晨雪/极夜光影、四象限毛玻璃 HUD、真实 Token 统计，以及全套昼夜主题与冰晶文件图标。",
+  "version": "2.4.0",
+  "description": "2.5D 极光猫猫工作室活世界监控台：每只 AI 助手化身为会敲代码、举爪求助、壁炉打盹与茶水间摸鱼的萌猫打工人，融合晨雪/极夜光影、四象限毛玻璃 HUD、分时用量估算、任务看板与动态天气，以及全套昼夜主题与冰晶文件图标。",
   "engines": {
     "orca": ">=1.4.300"
   },
@@ -53,7 +53,7 @@
         },
         "entry": "src/panel.html",
         "ui": "html",
-        "whenHidden": "keep"
+        "whenHidden": "close"
       }
     ],
     "commands": [
