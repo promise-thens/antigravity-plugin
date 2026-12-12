@@ -354,7 +354,61 @@ body {
   align-items: center;
   gap: 8px;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease;
+  transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+/* 正在干活中的猫猫卡片：暖金极光底色 + 左侧高亮状态条 + 柔和呼吸光晕 */
+.roster-item.is-working {
+  background: linear-gradient(
+    96deg,
+    color-mix(in srgb, var(--gold) 19%, transparent) 0%,
+    color-mix(in srgb, var(--gold) 7%, var(--hud-card-item)) 100%
+  );
+  border-color: color-mix(in srgb, var(--gold) 44%, transparent);
+  box-shadow:
+    inset 3px 0 0 var(--gold),
+    0 2px 10px color-mix(in srgb, var(--gold) 14%, transparent);
+  animation: workingCardGlow 2.4s ease-in-out infinite;
+}
+
+.roster-item.is-working .cat-avatar-wrap {
+  background: color-mix(in srgb, var(--gold) 18%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--gold) 36%, transparent);
+}
+
+.roster-item.is-working .roster-state-text,
+.roster-item.is-working .pulse-elapsed {
+  color: var(--gold);
+  font-weight: 680;
+}
+
+/* 等待批示（求助中）的猫猫卡片：更醒目的暖琥珀边框与强调条 */
+.roster-item.is-attention {
+  background: linear-gradient(
+    96deg,
+    color-mix(in srgb, var(--amber) 24%, transparent) 0%,
+    color-mix(in srgb, var(--amber) 9%, var(--hud-card-item)) 100%
+  );
+  border-color: color-mix(in srgb, var(--amber) 58%, transparent);
+  box-shadow:
+    inset 3px 0 0 var(--amber),
+    0 2px 12px color-mix(in srgb, var(--amber) 20%, transparent);
+}
+
+.roster-item.is-attention .cat-avatar-wrap {
+  background: color-mix(in srgb, var(--amber) 20%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--amber) 45%, transparent);
+}
+
+.roster-item.is-attention .roster-state-text,
+.roster-item.is-attention .pulse-elapsed {
+  color: var(--amber);
+  font-weight: 700;
+}
+
+/* 节能档关闭卡片呼吸动画，降低重绘开销 */
+.stage-root[data-quality="eco"] .roster-item.is-working {
+  animation: none;
 }
 
 .roster-item:hover {
@@ -362,9 +416,69 @@ body {
   border-color: color-mix(in srgb, var(--accent) 32%, transparent);
 }
 
+.roster-item.is-working:hover {
+  background: linear-gradient(
+    96deg,
+    color-mix(in srgb, var(--gold) 25%, transparent) 0%,
+    color-mix(in srgb, var(--gold) 11%, var(--hud-card-hover)) 100%
+  );
+  border-color: color-mix(in srgb, var(--gold) 65%, transparent);
+}
+
+.roster-item.is-attention:hover {
+  background: linear-gradient(
+    96deg,
+    color-mix(in srgb, var(--amber) 30%, transparent) 0%,
+    color-mix(in srgb, var(--amber) 13%, var(--hud-card-hover)) 100%
+  );
+  border-color: color-mix(in srgb, var(--amber) 75%, transparent);
+}
+
 .roster-item.is-selected {
   background: var(--hud-card-hover);
   border-color: color-mix(in srgb, var(--accent) 62%, transparent);
+}
+
+/* 同时处于干活/求助且被选中时，保留左侧状态条并叠加青色选中描边 */
+.roster-item.is-working.is-selected {
+  background: linear-gradient(
+    96deg,
+    color-mix(in srgb, var(--gold) 22%, transparent) 0%,
+    var(--hud-card-hover) 100%
+  );
+  border-color: color-mix(in srgb, var(--accent) 72%, transparent);
+  box-shadow:
+    inset 3px 0 0 var(--gold),
+    0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.roster-item.is-attention.is-selected {
+  background: linear-gradient(
+    96deg,
+    color-mix(in srgb, var(--amber) 24%, transparent) 0%,
+    var(--hud-card-hover) 100%
+  );
+  border-color: color-mix(in srgb, var(--accent) 72%, transparent);
+  box-shadow:
+    inset 3px 0 0 var(--amber),
+    0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+/* 可一键切窗口卡片的右上角跳转箭头提示 */
+.roster-jump-icon {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--text-dim);
+  opacity: 0.72;
+  transition: transform 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+
+.roster-item:hover .roster-jump-icon {
+  color: var(--accent);
+  opacity: 1;
+  transform: translate(1px, -1px);
 }
 
 .cat-avatar-wrap {
@@ -881,6 +995,20 @@ body {
   50% { opacity: 0.42; transform: scale(0.76); }
 }
 
+/* 干活中卡片的柔和呼吸发光动效 */
+@keyframes workingCardGlow {
+  0%, 100% {
+    box-shadow:
+      inset 3px 0 0 var(--gold),
+      0 2px 10px color-mix(in srgb, var(--gold) 13%, transparent);
+  }
+  50% {
+    box-shadow:
+      inset 3px 0 0 var(--gold),
+      0 3px 14px color-mix(in srgb, var(--gold) 26%, transparent);
+  }
+}
+
 /* ==================== 窄侧边栏自适应布局（< 760px） ==================== */
 @media (max-width: 759px) {
   .hud-top-left {
@@ -1011,7 +1139,8 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .live-dot,
-  .state-dot {
+  .state-dot,
+  .roster-item.is-working {
     animation: none;
   }
 }

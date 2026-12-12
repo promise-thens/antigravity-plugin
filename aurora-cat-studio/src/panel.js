@@ -435,8 +435,10 @@ function renderSelectedCatBar() {
     <span>${escapeHtml([...new Set(detail)].join(' / '))}</span>`
   els.selectedCatInfo.title = task(cat)
   byId('pinBtn').textContent = state.prefs.pins.includes(cat.id) ? '取消置顶' : '置顶'
-  els.focusTerminalBtn.hidden = Boolean(state.prefs.demoMode)
-  els.focusTerminalBtn.textContent = cat.terminalId ? '打开终端 ↗' : '工作区 ↗'
+  // 仅在具备终端标识或处于其他工作区时显示跳转按钮，避免在当前工作区原地点击无反应
+  const canJump = !state.prefs.demoMode && Boolean(cat.terminalId || !cat.isCurrentWorkspace)
+  els.focusTerminalBtn.hidden = !canJump
+  els.focusTerminalBtn.textContent = cat.terminalId ? '打开终端 ↗' : '切换工作区 ↗'
   els.selectedCatBar.hidden = false
 }
 
@@ -548,29 +550,38 @@ function renderRosterAndWorkspaces(snap) {
         const isWork = item.state === 'working'
         const isWait = item.state === 'waiting' || item.state === 'blocked'
         const dotClass = isWait ? 'is-attention' : isWork ? 'is-working' : 'is-done'
+        // 根据任务状态为整张卡片附加高亮样式类，让干活中与等批示的猫猫一目了然
+        const stateClass = isWait ? ' is-attention' : isWork ? ' is-working' : ''
         const elapsed = isWork || isWait ? formatElapsed(item.stateStartedAt, now) : ''
         const statusText = isWait ? '等你批示' : isWork ? '干活中' : '摸鱼中'
         const selectedClass = state.selectedCat?.id === item.id ? ' is-selected' : ''
+        const canQuickSwitch = Boolean(item.terminalId || !item.isCurrentWorkspace)
+        const actionHint = item.terminalId
+          ? '点击聚焦并直达终端标签页'
+          : !item.isCurrentWorkspace
+            ? '点击聚焦并切换到对应工作区'
+            : '点击聚焦工作室猫猫（原生聊天标签请从顶部栏切换）'
 
         const displayName = (pinned.has(item.id) ? '★ ' : '') + nickname(item)
         return `
           <button
             type="button"
-            class="roster-item${selectedClass}"
+            class="roster-item${stateClass}${selectedClass}"
             role="listitem"
             data-agent-id="${escapeHtml(item.id)}"
-            title="${escapeHtml(task(item))} · 双击前往（${escapeHtml(item.projectName || item.workspaceName)}）"
+            title="${escapeHtml(task(item))} · ${actionHint}（${escapeHtml(item.projectName || item.workspaceName)}）"
           >
             <div class="cat-avatar-wrap">${renderCatAvatarSvg(item.agentKind)}</div>
             <div class="roster-meta">
               <div class="roster-top-line">
                 <span class="roster-name">${escapeHtml(displayName)}</span>
                 <span class="roster-engine-tag">${escapeHtml(item.agent)}</span>
+                ${canQuickSwitch ? '<span class="roster-jump-icon" aria-hidden="true">↗</span>' : ''}
               </div>
               <span class="task-line">${escapeHtml((isAllScope ? item.projectName + ' · ' : '') + task(item))}</span>
               <div class="roster-status-line">
                 <span class="state-dot ${dotClass}" aria-hidden="true"></span>
-                <span>${statusText}</span>
+                <span class="roster-state-text">${statusText}</span>
                 ${
                   elapsed
                     ? `<span class="pulse-elapsed" data-started-at="${escapeHtml(item.stateStartedAt)}">${elapsed}</span>`
@@ -855,7 +866,7 @@ function bindEvents() {
     })
   })
 
-  // 左上花名册：单击聚焦镜头到对应小猫，双击直达终端
+  // 左上花名册：单击聚焦镜头到对应小猫；若具备终端标识或位于其他工作区，顺手一步直达对应窗口
   els.rosterList.addEventListener('click', (e) => {
     const row = e.target.closest('.roster-item')
     if (!row) return
@@ -864,14 +875,24 @@ function bindEvents() {
     const item = snap?.agents?.find((a) => a.id === agentId)
     if (!item) return
     selectCat(item)
+    // 仅在非演示模式下自动切换：有 terminalId 可直切终端标签，跨工作区可直切工作区
+    if (!state.prefs.demoMode && (item.terminalId || !item.isCurrentWorkspace)) {
+      void focusCatTerminal(item)
+    }
   })
 
+  // 双击花名册：兜底尝试切换窗口；若为当前工作区内的原生聊天标签，则给出清晰提示
   els.rosterList.addEventListener('dblclick', (e) => {
     const row = e.target.closest('.roster-item')
     if (!row) return
     const snap = getActiveSnapshot()
     const item = snap?.agents?.find((a) => a.id === row.dataset.agentId)
-    if (item) void focusCatTerminal(item)
+    if (!item) return
+    if (!state.prefs.demoMode && !item.terminalId && item.isCurrentWorkspace) {
+      showToast('原生聊天标签页暂未开放插件直切接口，请在顶部标签栏切换 🐾')
+      return
+    }
+    void focusCatTerminal(item)
   })
 
   // 范围切换药丸（本项目自动跟随 / 全部项目）
@@ -1103,12 +1124,14 @@ function refreshBoard() {
       for (const cat of matches) {
         const id = escapeHtml(cat.id)
         const flag = key === 'working' && Date.now() - cat.stateStartedAt > 1800000
+        // 仅在能直达终端或切换其他工作区时显示“前往”按钮，避免原地无效跳转
+        const canJump = !state.prefs.demoMode && Boolean(cat.terminalId || !cat.isCurrentWorkspace)
         html += `<div class="job">
           <button data-go="${id}"><strong>${escapeHtml(task(cat))}</strong>
           <small>${escapeHtml([nickname(cat), cat.agent, cat.projectName, cat.branch].filter(Boolean).join(' · '))}</small>
           ${flag ? '<small class="alert">已连续工作 30 分钟以上，可查看进度</small>' : ''}</button>
           <time class="pulse-elapsed" data-started-at="${Number(cat.stateStartedAt)}">${formatElapsed(cat.stateStartedAt)}</time>
-          <button data-go="${id}" data-open="yes">前往 ↗</button></div>`
+          ${canJump ? `<button data-go="${id}" data-open="yes">前往 ↗</button>` : ''}</div>`
       }
     }
   }
