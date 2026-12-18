@@ -3,8 +3,9 @@
  * 统一约束跨工作区猫猫角色快照、实时小战报、本机 Token 算力统计与镜头/主题偏好。
  */
 
-/** 舞台昼夜模式：自动跟随 Orca 主题 / 强制晨雪白天 / 强制极夜深色 */
-export type StageMode = 'auto' | 'day' | 'night' | 'clock'
+/** 四套全局皮肤共用工作室的两种光影，自动与本地时间只影响工作室。 */
+export type ThemeVariant = 'day' | 'night' | 'veil' | 'moon'
+export type StageMode = 'auto' | ThemeVariant | 'clock'
 /** 粒子特效类型：雪花 / 极光星尘 / 关闭 */
 export type StageEffect = 'snow' | 'stardust' | 'off' | 'rain' | 'storm' | 'aurora'
 /** 粒子密度 */
@@ -165,7 +166,7 @@ declare module 'orca' {
       output: StagePrefs
     }
     'stage.applyTheme': {
-      input: { variant: 'day' | 'night' }
+      input: { variant: ThemeVariant }
       output: { ok: boolean; message: string }
     }
     'stage.openWorkspace': {
@@ -181,6 +182,6 @@ declare module 'orca' {
   interface PluginPanelEvents {
     'roster.changed': RosterSnapshot
     'roster.activity': StageActivityItem
-    'stage.modeSynced': { variant: 'day' | 'night' }
+    'stage.modeSynced': { variant: ThemeVariant }
   }
 }

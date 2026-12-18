@@ -92,6 +92,18 @@ body {
   --scrollbar-thumb: rgba(65, 102, 128, 0.28);
 }
 
+/* 星帷、月白沿用昼夜场景，面板选中态与主题主色一致。 */
+.stage-root[data-skin="veil"] {
+  --accent: #b9acff;
+  --pill-active-bg: #b9acff;
+  --pill-active-fg: #211c3c;
+}
+.stage-root[data-skin="moon"] {
+  --accent: #6051c4;
+  --pill-active-bg: #6051c4;
+  --pill-active-fg: #fff;
+}
+
 /* ==================== 全屏 2.5D 工作室画布 ==================== */
 .world-canvas {
   position: absolute;
@@ -143,6 +155,12 @@ body {
   justify-content: flex-end;
   gap: 6px;
 }
+
+/* 中等宽度给左侧战报留出空间，放不下的整组工具自动换行。 */
+@media (min-width: 760px) {
+  .hud-bottom-right { max-width: calc(100% - 288px); }
+}
+.dock-pill { white-space: nowrap; }
 
 /* 标题和状态保持单行，项目名使用剩余宽度。 */
 .brand-pill {

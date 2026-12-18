@@ -105,8 +105,8 @@ function localLight() {
 
 function getResolvedTheme() {
   if (period) return period === 'late' || period === 'night' ? 'night' : 'day'
-  if (state.prefs.mode === 'day') return 'day'
-  if (state.prefs.mode === 'night') return 'night'
+  if (state.prefs.mode === 'day' || state.prefs.mode === 'moon') return 'day'
+  if (state.prefs.mode === 'night' || state.prefs.mode === 'veil') return 'night'
   return state.hostScheme === 'dark' ? 'night' : 'day'
 }
 
@@ -468,12 +468,15 @@ function renderControls() {
   world.configure(state.prefs, period, used)
   els.stageRoot.dataset.quality = state.prefs.quality
   els.stageRoot.dataset.theme = theme
+  els.stageRoot.dataset.skin = state.prefs.mode
   els.stageRoot.dataset.compactTab = state.compactTab
   world.setTheme(theme)
   world.setSnowMode(state.prefs.effect)
 
   document.querySelectorAll('[data-mode]').forEach((btn) => {
-    btn.classList.toggle('is-active', btn.dataset.mode === state.prefs.mode)
+    const selected = btn.dataset.mode === state.prefs.mode
+    btn.classList.toggle('is-active', selected)
+    btn.setAttribute('aria-pressed', String(selected))
   })
 
   const effectiveScope = state.prefs.demoMode || state.prefs.scope === 'all' ? 'all' : 'project'
@@ -941,7 +944,7 @@ function bindEvents() {
     btn.addEventListener('click', async () => {
       const nextMode = btn.dataset.mode
       await updatePrefs({ mode: nextMode })
-      if (nextMode === 'day' || nextMode === 'night') {
+      if (nextMode !== 'auto') {
         const res = await window.orca?.plugin
           ?.request('stage.applyTheme', { variant: nextMode })
           .catch(() => null)
@@ -1191,14 +1194,14 @@ function bindDesk() {
   byId('optionsBtn').onclick = () => {
     const controls = {
       quality: ['性能', { eco: '节能 · 15 FPS', balanced: '均衡 · 30 FPS', smooth: '流畅 · 60 FPS' }],
-      mode: ['工作室光影', { auto: '跟随 Orca', clock: '本地时间', day: '晨雪', night: '极夜' }],
+      mode: ['工作室光影', { auto: '跟随 Orca', clock: '本地时间', day: '晨雪', night: '极夜', veil: '星帷', moon: '月白' }],
       effect: ['窗外天气', effects]
     }
     openDesk('options', '工作室设置', Object.entries(controls).map(([key,[label,opts]]) =>
       `<label>${label}<select name="${key}">${Object.entries(opts).map(([v, t]) =>
         `<option value="${v}" ${state.prefs[key] === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('') +
       `<label>新求助时聚焦猫猫<input type="checkbox" name="autoFocus" ${state.prefs.autoFocus ? 'checked' : ''}></label>
-      <p>设置即时生效。光影仅影响工作室。主工具栏的晨雪、极夜会同时更换 Orca 主题。</p>
+      <p>设置即时生效。光影仅影响工作室。主工具栏的四款皮肤会同步切换 Orca 界面和终端配色。</p>
       <p>均衡档在空房间降到 15 FPS。关闭侧栏会释放画布，状态栏仍可提醒你。</p>`)
     for (const el of body.querySelectorAll('input,select')) {
       el.onchange = () => void updatePrefs({ [el.name]: el.type === 'checkbox' ? el.checked : el.value })

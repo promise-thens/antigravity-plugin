@@ -492,3 +492,30 @@ test('首次看到跨天的历史总数只记录基线，后续仅计新增量',
   assert.equal(ledger.rows[0].tokens, 200)
   assert.equal(ledger.rows[0].kind, 'claude')
 })
+
+test('主题切换配对应用和终端，快捷命令保留当前系列', async () => {
+  // 只验证宿主收到的请求，测试不会修改用户正在使用的主题。
+  const host = mockHost({
+    capabilities: ['appearance:write', 'storage:own'],
+    results: {
+      'appearance.read': { revision: 'a'.repeat(64) },
+      'appearance.apply': { revision: 'b'.repeat(64), themeId: 'plugin:local.aurora-cat-studio/aurora-cat-veil', mode: 'dark', delivery: 'published' }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    for (const [variant, opposite] of [['veil', 'moon'], ['moon', 'veil'], ['night', 'day'], ['day', 'night']] as const) {
+      await worker.request('stage.prefs.set', { mode: variant })
+      assert.equal((await worker.request('stage.prefs.get')).mode, variant)
+      const result = await worker.request('stage.applyTheme', { variant })
+      assert.equal(result.ok, true, result.message)
+      await worker.command('aurora-cat.toggleMode')
+      assert.equal((await worker.request('stage.prefs.get')).mode, opposite)
+      assert.deepEqual(host.callsOf('appearance.apply').slice(-2), [variant, opposite].map(id => ({
+        expectedRevision: 'a'.repeat(64), app: `aurora-cat-${id}`, terminal: `aurora-cat-terminal-${id}`
+      })))
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})

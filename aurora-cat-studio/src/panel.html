@@ -122,11 +122,13 @@
 
     <!-- ==================== 右下 HUD：昼夜、飘雪、演示与镜头缩放控制条 ==================== -->
     <div class="hud-panel hud-bottom-right" aria-label="舞台与镜头控制">
-      <!-- 昼夜与飘雪微胶囊 -->
+      <!-- 四套皮肤与天气切换，场景继续使用昼夜两种光影。 -->
       <div class="dock-pill">
         <button type="button" class="dock-btn" data-mode="auto" title="自动跟随 Orca 浅深色">自动</button>
         <button type="button" class="dock-btn" data-mode="day" title="切换晨雪浅色主题">晨雪</button>
         <button type="button" class="dock-btn" data-mode="night" title="切换极夜深色主题">极夜</button>
+        <button type="button" class="dock-btn" data-mode="veil" title="切换星帷深色主题">星帷</button>
+        <button type="button" class="dock-btn" data-mode="moon" title="切换月白浅色主题">月白</button>
         <span class="dock-sep" aria-hidden="true"></span>
         <button type="button" id="effectCycleBtn" class="dock-btn is-active" title="切换飘雪 / 极光星尘 / 关闭">❄ 飘雪</button>
       </div>

@@ -1,7 +1,7 @@
 /**
  * 极光猫猫工作室 2.5D 活世界 Worker 入口
  * 负责实时汇总跨工作区猫猫打工人状态、统计本机今日/7日真实 Token 算力消耗、
- * 差分生成有温度的战报事件流、持久化舞台偏好，以及联动切换 Orca 晨雪/极夜主题。
+ * 差分生成有温度的战报事件流、持久化舞台偏好，以及联动切换 Orca 界面与终端主题。
  */
 
 import * as fs from 'node:fs/promises'
@@ -17,6 +17,7 @@ import type {
   RosterSnapshot,
   StageActivityItem,
   StagePrefs,
+  ThemeVariant,
   UsageProviderSummary,
   UsageBucket,
   UsageSummary,
@@ -32,6 +33,14 @@ const PREFS_KEY = 'stage.prefs.v3'
 const MAX_ACTIVITIES = 120
 /** Token 会话统计缓存时长（避免高频事件触发重复扫描历史） */
 const USAGE_CACHE_TTL_MS = 20_000
+
+// 只允许内置主题参与文件路径拼接，旧版本的偏好值继续有效。
+const themeLabels: Record<ThemeVariant, string> = {
+  day: '晨雪浅色', night: '极夜深色', veil: '星帷深色', moon: '月白浅色'
+}
+function isTheme(value: unknown): value is ThemeVariant {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(themeLabels, value)
+}
 
 /** 默认舞台偏好（默认跟随当前聚焦项目） */
 const DEFAULT_PREFS: StagePrefs = {
@@ -60,7 +69,7 @@ async function loadPrefs(orca: OrcaWorkerApi): Promise<StagePrefs> {
           ? obj.scope
           : DEFAULT_PREFS.scope
       return {
-        mode: obj.mode === 'clock' || obj.mode === 'day' || obj.mode === 'night' || obj.mode === 'auto' ? obj.mode : DEFAULT_PREFS.mode,
+        mode: obj.mode === 'clock' || isTheme(obj.mode) || obj.mode === 'auto' ? obj.mode : DEFAULT_PREFS.mode,
         effect: obj.effect === 'rain' || obj.effect === 'storm' || obj.effect === 'aurora' || obj.effect === 'snow' || obj.effect === 'stardust' || obj.effect === 'off' ? obj.effect : DEFAULT_PREFS.effect,
         density: obj.density === 'light' || obj.density === 'normal' || obj.density === 'heavy' ? obj.density : DEFAULT_PREFS.density,
         scope: migratedScope,
@@ -547,18 +556,18 @@ async function syncStatusBar(orca: OrcaWorkerApi, snapshot: RosterSnapshot): Pro
     .catch(() => undefined)
 }
 
-/** 通过 appearance.apply 联动切换整个 Orca 的晨雪/极夜界面与终端主题 */
+/** 通过 appearance.apply 联动切换Orca 的界面与终端主题 */
 async function applyAuroraTheme(
   orca: OrcaWorkerApi,
-  variant: 'day' | 'night'
+  variant: ThemeVariant
 ): Promise<{ ok: boolean; message: string }> {
   if (!orca.host.has('appearance.read') || !orca.host.has('appearance.apply')) {
     return { ok: false, message: '当前 Orca 版本不支持插件一键切主题，请在设置 → 外观中选择' }
   }
 
-  const appId = variant === 'day' ? 'aurora-cat-day' : 'aurora-cat-night'
-  const terminalId = variant === 'day' ? 'aurora-cat-terminal-day' : 'aurora-cat-terminal-night'
-  const label = variant === 'day' ? '晨雪浅色' : '极夜深色'
+  const appId = `aurora-cat-${variant}`
+  const terminalId = `aurora-cat-terminal-${variant}`
+  const label = themeLabels[variant]
 
   try {
     const { revision } = await orca.host.call('appearance.read')
@@ -760,10 +769,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return '已打开极光猫猫工作室'
   })
 
-  // 注册快捷命令：一键切换晨雪 / 极夜主题
+  // 注册快捷命令：在当前系列内切换明暗，自动模式沿用原来的极夜入口
   orca.commands.register('aurora-cat.toggleMode', async () => {
     const prefs = await loadPrefs(orca)
-    const nextVariant: 'day' | 'night' = prefs.mode === 'night' ? 'day' : 'night'
+    const nextVariant = isTheme(prefs.mode)
+      ? ({ day: 'night', night: 'day', veil: 'moon', moon: 'veil' } as const)[prefs.mode]
+      : 'night'
     const updated: StagePrefs = { ...prefs, mode: nextVariant }
     await orca.storage.set(PREFS_KEY, updated)
     const res = await applyAuroraTheme(orca, nextVariant)
@@ -787,10 +798,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     return next
   })
 
-  // 面板请求 4：一键联动切换整个 Orca 的晨雪 / 极夜主题
+  // 面板请求 4：一键联动切换Orca 四套主题
   orca.panels.handle('stage.applyTheme', async (input) => {
-    const variant = input?.variant === 'night' ? 'night' : 'day'
-    return applyAuroraTheme(orca, variant)
+    if (!isTheme(input?.variant)) return { ok: false, message: '不支持的主题' }
+    return applyAuroraTheme(orca, input.variant)
   })
 
   // 面板请求 5：跳转对应工作区

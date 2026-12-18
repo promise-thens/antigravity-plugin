@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "aurora-cat-studio",
   "name": "极光雪猫 · Aurora Cat",
-  "version": "2.4.0",
-  "description": "2.5D 极光猫猫工作室活世界监控台：每只 AI 助手化身为会敲代码、举爪求助、壁炉打盹与茶水间摸鱼的萌猫打工人，融合晨雪/极夜光影、四象限毛玻璃 HUD、分时用量估算、任务看板与动态天气，以及全套昼夜主题与冰晶文件图标。",
+  "version": "2.5.0",
+  "description": "2.5D 极光猫猫工作室活世界监控台：每只 AI 助手化身为会敲代码、举爪求助、壁炉打盹与茶水间摸鱼的萌猫打工人，融合晨雪、极夜、星帷、月白四套主题、四象限毛玻璃 HUD、分时用量估算、任务看板与动态天气，以及全套昼夜主题与冰晶文件图标。",
   "engines": {
     "orca": ">=1.4.300"
   },
@@ -21,6 +21,16 @@
         "id": "aurora-cat-night",
         "title": "极光雪猫 · 极夜（深色）",
         "path": "themes/aurora-cat-night.json"
+      },
+      {
+        "id": "aurora-cat-veil",
+        "title": "极光雪猫 · 星帷（深色）",
+        "path": "themes/aurora-cat-veil.json"
+      },
+      {
+        "id": "aurora-cat-moon",
+        "title": "极光雪猫 · 月白（浅色）",
+        "path": "themes/aurora-cat-moon.json"
       }
     ],
     "terminalThemes": [
@@ -33,6 +43,16 @@
         "id": "aurora-cat-terminal-night",
         "title": "极光雪猫 · 极夜（终端深色）",
         "path": "terminal/aurora-cat-night.json"
+      },
+      {
+        "id": "aurora-cat-terminal-veil",
+        "title": "极光雪猫 · 星帷（终端深色）",
+        "path": "terminal/aurora-cat-veil.json"
+      },
+      {
+        "id": "aurora-cat-terminal-moon",
+        "title": "极光雪猫 · 月白（终端浅色）",
+        "path": "terminal/aurora-cat-moon.json"
       }
     ],
     "iconThemes": [
@@ -64,7 +84,7 @@
       },
       {
         "id": "aurora-cat.toggleMode",
-        "title": "极光雪猫：切换晨雪 / 极夜主题",
+        "title": "极光雪猫：切换同系列浅色 / 深色主题",
         "when": "global"
       }
     ],
