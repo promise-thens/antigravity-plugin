@@ -11,7 +11,7 @@ export type StageEffect = 'snow' | 'stardust' | 'off' | 'rain' | 'storm' | 'auro
 /** 粒子密度 */
 export type StageDensity = 'light' | 'normal' | 'heavy'
 /** Agent 监控视角范围：跟随当前项目 / 全部项目总览 */
-export type RosterScope = 'project' | 'all' | 'here'
+export type RosterScope = 'project' | 'all' | 'here' | 'bots' | 'groups'
 /** 舞台情绪态：静谧打盹 / 认真盯梢 / 举爪等你批示 */
 export type CatMood = 'quiet' | 'working' | 'attention'
 /** 规范化后的助手引擎分类（决定小猫品种与装扮） */
@@ -34,8 +34,23 @@ export type StagePrefs = {
   notes: Record<string, string>
 }
 
+/** 本机群成员引用主管 ID，跨群共享猫咪实体。 */
+export interface BotGroup {
+  id: string
+  name: string
+  leaderIds: string[]
+  unavailable: number
+}
+
 /** 看板单条 Agent（猫猫打工人）实时运行条目 */
 export interface RosterAgentItem {
+  // 仅机器人视图有主管归属，普通项目的会话保持原样。
+  leaderId?: string
+  sourceGroupId?: string
+  workerSpace?: string
+  botName?: string
+  reportCount?: number
+  directoryLinked?: boolean
   id: string
   terminalId: string | null
   workspaceId: string | null
@@ -153,6 +168,10 @@ export interface RosterSnapshot {
 
 declare module 'orca' {
   interface PluginRequests {
+    'roster.bots': {
+      input: { quick?: boolean; groups?: boolean }
+      output: { agents: RosterAgentItem[]; partial: boolean; groups?: BotGroup[] | null } | null
+    }
     'roster.snapshot': {
       input?: { scope?: RosterScope }
       output: RosterSnapshot

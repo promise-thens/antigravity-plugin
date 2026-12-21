@@ -138,6 +138,9 @@ export function personality(cat) {
 }
 
 export function nickname(cat) {
+  // 主管沿用机器人本名，不随值班会话或模型变化改名。
+  if (cat.directoryLinked) return 'AGY ' + cat.id.slice(-4).toUpperCase()
+  if (cat.botName && cat.id === cat.leaderId) return cat.botName
   return personality(cat)[0] + ' ' + (cat.id.startsWith('demo:') ? '0' + cat.id.slice(5) : cat.id.slice(-4).toUpperCase())
 }
 

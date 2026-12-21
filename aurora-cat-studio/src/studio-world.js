@@ -1,4 +1,4 @@
-import { drawTerrace } from './terrace.js'
+import { TERRACE_SPOTS, isTerraceWalkable, drawTerraceBase, collectTerraceItems, drawTerraceTags } from './terrace.js'
 import { GRID_COLS, GRID_ROWS, WORK_DESKS, IDLE_SPOTS, MEETING_SPOTS, nickname, findPath, roam } from './cat-life.js'
 
 /**
@@ -150,14 +150,16 @@ function isoToScreen(col, row) {
 }
 
 /** 为左侧花名册生成与 2.5D 舞台完全一致的萌猫像素头像 SVG */
-export function renderCatAvatarSvg(agentKind) {
+export function renderCatAvatarSvg(agentKind, leader = false) {
   const p = CAT_PROFILES[agentKind] || CAT_PROFILES.other
   const head = p.accessory === 'scarf' ? CAT_FLUFF : CAT_HEAD
   const muzzle = p.accessory === 'visor' ? '#687382' : '#fff7ee'
   const coat = Object.hasOwn(CAT_COATS, agentKind) ? CAT_COATS[agentKind] : []
   const marking = coat.map(([d, fill]) => `<path d="${d}" fill="${fill}"/>`).join('')
   let acc = ''
-  if (p.accessory === 'scarf') {
+  if (leader) {
+    acc = '<path d="M8 21L20 26V21L8 26Z" fill="#ffc44f" stroke="#874316" stroke-width=".6"/><circle cx="14" cy="23.5" r="1.7" fill="#17355b"/>'
+  } else if (p.accessory === 'scarf') {
     acc = `<rect x="6" y="21" width="16" height="4" rx="2" fill="${p.accent}"/><rect x="16" y="22" width="4" height="5" rx="1.5" fill="${p.accent}"/><circle cx="14" cy="24.5" r="1.4" fill="#eef6ff"/>`
   } else if (p.accessory === 'glasses') {
     acc = `<rect x="7" y="13" width="6" height="4.5" rx="1.2" fill="none" stroke="#1e293b" stroke-width="1.5"/><rect x="15" y="13" width="6" height="4.5" rx="1.2" fill="none" stroke="#1e293b" stroke-width="1.5"/><line x1="13" y1="15" x2="15" y2="15" stroke="#1e293b" stroke-width="1.4"/><polygon points="14,22 12,26 16,26" fill="${p.accent}"/>`
@@ -352,6 +354,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
   let snowMode = 'snow' // 'snow' | 'stardust' | 'off'
   let selectedAgentId = null
   let highlightedProjectId = null
+  let highlightedCats = null
   let hoveredAgentId = null
   let studioSignText = '极光雪猫'
 
@@ -586,10 +589,11 @@ export function createStudioWorld(canvas, callbacks = {}) {
       }
     }
 
-    /** 挑选一个尚未被占用的休息区/摸鱼点，让猫猫自然分散在各个房间 */
+    /** 挑选一个尚未被占用的休息区/摸鱼点（室内用暖炉茶水间点位，天台用露营/汤池/观星点位） */
+    const idlePool = outside ? TERRACE_SPOTS : IDLE_SPOTS
     const pickFreeIdleSpot = (fallbackIdx) => {
-      const free = IDLE_SPOTS.findIndex((_, i) => !usedIdleSpots.has(i))
-      const chosen = free !== -1 ? free : fallbackIdx % IDLE_SPOTS.length
+      const free = idlePool.findIndex((_, i) => !usedIdleSpots.has(i))
+      const chosen = free !== -1 ? free : fallbackIdx % idlePool.length
       usedIdleSpots.add(chosen)
       return chosen
     }
@@ -602,7 +606,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
       if (!cat) {
         // 首次入场时挑一个空位，避免多只小猫挤在同一块地砖上
         const initSpotIdx = agent.state === 'done' ? pickFreeIdleSpot(idx) : 0
-        const initSpot = IDLE_SPOTS[initSpotIdx]
+        const initSpot = idlePool[initSpotIdx]
         cat = {
           id: agent.id,
           agent: agent.agent,
@@ -646,6 +650,13 @@ export function createStudioWorld(canvas, callbacks = {}) {
         cat.stateStartedAt = agent.stateStartedAt
         cat.displayName = nickname(agent)
       }
+
+      // 主管的领结和名牌只依赖身份，不随品种和忙闲状态变化。
+      cat.leaderId = agent.leaderId
+      cat.isLeader = agent.leaderId === agent.id
+      const name = Array.from(cat.displayName)
+      cat.nameplate = (cat.isLeader ? '主管 · ' : agent.directoryLinked ? '' : cat.leaderId ? '执行 · ' : '') +
+        (name.length > 10 ? name.slice(0, 9).join('') + '…' : cat.displayName)
 
       // 状态变化或首次加载时，分派目的地房间
       if (isNew || prevState !== agent.state) {
@@ -691,7 +702,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
           cat.meetingIndex = null
           const spotIdx = isNew ? cat.idleSpotIndex : pickFreeIdleSpot(idx)
           cat.idleSpotIndex = spotIdx
-          const spot = IDLE_SPOTS[spotIdx]
+          const spot = idlePool[spotIdx]
           if (isNew) {
             cat.col = spot.pos[0]
             cat.row = spot.pos[1]
@@ -1466,7 +1477,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
     const isCoffee = cat.state === 'done' && !isMoving && cat.activity === 'coffee'
     const isSelected = cat.id === selectedAgentId
     const isHovered = cat.id === hoveredAgentId
-    const isProjectHighlighted = highlightedProjectId && cat.projectId === highlightedProjectId
+    const isProjectHighlighted = highlightedCats?.has(cat.id) || (highlightedProjectId && cat.projectId === highlightedProjectId)
 
     // 身体自然律动（迈步起伏 / 打字轻颤 / 慢呼吸）
     const bounce = isMoving
@@ -1487,6 +1498,9 @@ export function createStudioWorld(canvas, callbacks = {}) {
     })
 
     ctx.save()
+
+    // 只降低非成员的绘制亮度，保持猫猫在原工位继续工作。
+    if (highlightedCats && !highlightedCats.has(cat.id) && !isHovered) ctx.globalAlpha *= 0.3
 
     // 选中 / 悬停 / 项目高亮脚下光环
     if (isSelected || isHovered || isProjectHighlighted || isAttention) {
@@ -1547,6 +1561,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
         ctx.stroke()
       }
 
+      if (cat.isLeader) drawLeaderBow(direction * 2, -3, 0.76)
       const drift = (clock * 9 + cat.blinkOffset * 4) % 16
       ctx.fillStyle = theme === 'night' ? '#aebcd3' : '#61728b'
       ctx.font = '700 8px ui-monospace, sans-serif'
@@ -1607,7 +1622,8 @@ export function createStudioWorld(canvas, callbacks = {}) {
 
       const blink = Math.sin(clock * 0.9 + cat.blinkOffset) > 0.97
       drawCatHead(headX, headY, 1, direction, cat.agentKind, prof, blink)
-      drawCatAccessory(headX, headY, headY + 23.5, prof)
+      if (cat.isLeader) drawLeaderBow(headX, headY + 9, 1)
+      else drawCatAccessory(headX, headY, headY + 23.5, prof)
       if (isWorking) glow(headX + 7, headY + 3, 13, 'rgba(124,235,255,0.25)')
       if (cat.fedUntil > performance.now()) {
         ctx.fillStyle = '#ffc465'
@@ -1637,8 +1653,13 @@ export function createStudioWorld(canvas, callbacks = {}) {
       const isHovered = cat.id === hoveredAgentId
       const isSelected = cat.id === selectedAgentId
 
+      if (highlightedCats && !highlightedCats.has(cat.id) && !isHovered && !isAttention) continue
       // 拥挤时为角色让出空间，只给当前关注的猫显示完整浮层。
-      if (cats.size <= 8 || isSelected || isHovered || isAttention) drawCatNameplate(cat, pos.x, pos.y + 13, prof)
+      if (cat.isLeader || cats.size <= 8 || isSelected || isHovered || isAttention) {
+        // 地毯与前排睡垫交错，后排长名牌靠右避开前排猫脸。
+        const offset = cat.isLeader && cat.activity === 'napping' && cat.idleSpotIndex === 0 ? 24 : 0
+        drawCatNameplate(cat, pos.x + offset, pos.y + 13, prof)
+      }
 
       if (cat.bubbleText && now < cat.bubbleUntil) {
         drawSpeechBubble(pos.x, pos.y - 48, cat.bubbleText, cat.bubbleTone)
@@ -1752,6 +1773,31 @@ export function createStudioWorld(canvas, callbacks = {}) {
   }
 
   /** 绘制猫咪专属装扮（冰蓝围巾、极客眼镜、蝴蝶结、赛博护目镜等） */
+  // 琥珀色双翼领结与深蓝宝石扣，睡姿缩小到前爪上方。
+  function drawLeaderBow(x, y, scale) {
+    ctx.save()
+    ctx.translate(x, y)
+    ctx.scale(scale, scale)
+    ctx.lineWidth = 0.9
+    ctx.lineJoin = 'round'
+    ctx.strokeStyle = '#874316'
+    ctx.fillStyle = '#ffc44f'
+    for (const side of [-1, 1]) {
+      ctx.beginPath()
+      ctx.moveTo(0, 0)
+      ctx.lineTo(side * 5, -2.8)
+      ctx.quadraticCurveTo(side * 6, 0, side * 5, 2.8)
+      ctx.closePath()
+      ctx.fill()
+      ctx.stroke()
+    }
+    ctx.fillStyle = '#17355b'
+    ctx.beginPath()
+    ctx.arc(0, 0, 1.8, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.restore()
+  }
+
   function drawCatAccessory(x, headY, bodyY, prof) {
     if (prof.accessory === 'scarf') {
       ctx.fillStyle = prof.accent
@@ -1817,7 +1863,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
 
   /** 绘制猫猫脚下简洁名牌 */
   function drawCatNameplate(cat, cx, cy, prof) {
-    const label = cat.displayName
+    const label = cat.nameplate
     const isNight = theme === 'night'
     ctx.save()
     ctx.font = '700 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
@@ -1835,6 +1881,10 @@ export function createStudioWorld(canvas, callbacks = {}) {
             : 'rgba(51, 65, 85, 0.2)'
     ctx.lineWidth = 1
     ctx.beginPath()
+    if (cat.isLeader) {
+      ctx.fillStyle = '#493224'
+      ctx.strokeStyle = '#ffcd68'
+    }
     ctx.roundRect(cx - pw / 2, cy - ph / 2, pw, ph, 4)
     ctx.fill()
     ctx.stroke()
@@ -1850,7 +1900,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
     ctx.arc(cx - pw / 2 + 6, cy, 2.3, 0, Math.PI * 2)
     ctx.fill()
 
-    ctx.fillStyle = isNight ? '#eef6ff' : '#132537'
+    ctx.fillStyle = cat.isLeader ? '#ffe1a0' : isNight ? '#eef6ff' : '#132537'
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
     ctx.fillText(label, cx - pw / 2 + 11, cy + 0.5)
@@ -1938,11 +1988,15 @@ export function createStudioWorld(canvas, callbacks = {}) {
         }
       } else if (cat.state === 'done' && now >= cat.nextRoamAt && !reduceMotion.matches) {
         if (outside) {
+          // 天台休息猫在篝火软垫、观星台、汤池边与热可可吧台之间惬意漫步
           cat.nextRoamAt = now + 15000 + Math.random() * 12000
-          cat.activity = Math.random() > 0.5 ? 'wave' : 'stretch'
-          const target = [[11.6, 9.8], [7.2, 4.8], [5.4, 8.5], [10.8, 6.6]].find(([c, r]) =>
+          const candidates = TERRACE_SPOTS.slice().sort(() => Math.random() - 0.5)
+          const target = candidates.find(({ pos: [c, r] }) =>
             [...cats.values()].every(other => Math.hypot((other.path.at(-1)?.col ?? other.col) - c, (other.path.at(-1)?.row ?? other.row) - r) > 1.65))
-          if (target) cat.path = [{ col: target[0], row: target[1] }]
+          if (target) {
+            cat.activity = target.act === 'lounge' && Math.random() > 0.5 ? (Math.random() > 0.5 ? 'wave' : 'stretch') : target.act
+            cat.path = [{ col: target.pos[0], row: target.pos[1] }]
+          }
           continue
         }
         roam(cat, cats, now, triggerCatBubble)
@@ -2053,8 +2107,20 @@ export function createStudioWorld(canvas, callbacks = {}) {
 
     const painter = createIsoPainter(ctx)
     if (outside) {
-      drawTerrace(ctx, painter, isoToScreen, theme === 'night', clock)
-      for (const cat of cats.values()) drawCatCharacter(cat, painter)
+      // 天台改为与室内一致的三层管线：地面底层 -> 景物与猫咪 2.5D 深度排序 -> 外缘标牌
+      const isNight = theme === 'night'
+      const eco = quality === 'eco'
+      drawTerraceBase(ctx, painter, isoToScreen, isNight, clock, eco)
+      const drawables = collectTerraceItems(ctx, isoToScreen, isNight, clock, eco)
+      for (const cat of cats.values()) {
+        drawables.push({
+          depth: cat.col + cat.row + 0.65,
+          draw: (p) => drawCatCharacter(cat, p)
+        })
+      }
+      drawables.sort((a, b) => a.depth - b.depth)
+      for (const item of drawables) item.draw(painter)
+      drawTerraceTags(painter, isNight, studioSignText)
       if (toy) {
         ctx.beginPath()
         ctx.moveTo(toy.x + 16, toy.y - 42)
@@ -2084,7 +2150,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
       }
       painter.roomTag(10.3, 3.6, '代码工坊', pal.tagDev, isNight)
       painter.roomTag(0.8, 0.25, '极光机房', pal.tagServer, isNight)
-      painter.roomTag(2.9, 13.2, '暖炉客厅', pal.tagLounge, isNight)
+      painter.roomTag(3.8, 14.1, '暖炉客厅', pal.tagLounge, isNight)
       painter.roomTag(13.6, 13.15, '求助议事厅', pal.tagMeeting, isNight)
       painter.roomTag(10.3, 14.0, '小鱼干茶水间', pal.tagPantry, isNight)
 
@@ -2157,7 +2223,7 @@ export function createStudioWorld(canvas, callbacks = {}) {
       const y = (e.offsetY - camera.y) / camera.scale
       const col = x / TILE_W + y / TILE_H
       const row = y / TILE_H - x / TILE_W
-      if (col > 2 && col < 14 && row > 2 && row < 13 && Math.hypot(col - 9, row - 3) > 1.3) {
+      if (isTerraceWalkable(col, row)) {
         toy = { x, y }
         pet.activity = 'lounge'
         pet.nextRoamAt = performance.now() + 6000
@@ -2283,6 +2349,9 @@ export function createStudioWorld(canvas, callbacks = {}) {
       if (snowMode === mode) return
       snowMode = mode
       rebuildAmbientParticles()
+    },
+    setHighlightCats(ids) {
+      highlightedCats = ids
     },
     setHighlightProject(projectId) {
       highlightedProjectId = projectId || null

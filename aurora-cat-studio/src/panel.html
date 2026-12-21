@@ -34,18 +34,21 @@
       <section class="hud-card hud-roster-card">
         <header class="hud-card-head">
           <div class="hud-head-left">
-            <span class="hud-head-title">在岗猫猫</span>
+            <span class="hud-head-title">猫猫</span>
             <span id="agentCountBadge" class="hud-count">0</span>
           </div>
           <div class="hud-head-right">
-            <div class="scope-switch" role="group" aria-label="监控范围切换">
-              <button type="button" class="scope-btn is-active" data-scope="project" title="自动跟随左侧当前项目">本项目</button>
-              <button type="button" class="scope-btn" data-scope="all" title="查看全部项目的猫猫">全部</button>
-            </div>
             <button type="button" class="hud-fold-btn" data-fold="roster" aria-expanded="true" title="折叠或展开猫猫花名册">▾</button>
           </div>
         </header>
         <div id="rosterBody" class="hud-card-body">
+          <!-- 监控范围独立占一行并四等分，避免挤占标题栏空间 -->
+          <div class="scope-switch" role="group" aria-label="监控范围切换">
+            <button type="button" class="scope-btn is-active" data-scope="project" title="自动跟随左侧当前项目">本项目</button>
+            <button type="button" class="scope-btn" data-scope="bots" title="每个机器人是一只主管猫，查看它派出的执行猫">机器人</button>
+            <button type="button" class="scope-btn" data-scope="groups" title="按本机群组查看机器人，点击群名高亮成员">群组</button>
+            <button type="button" class="scope-btn" data-scope="all" title="查看全部项目的猫猫">全部</button>
+          </div>
           <!-- 待处理始终可见，点开可按项目和引擎筛选。 -->
           <div class="tools">
             <button id="tasksBtn">任务板</button>
@@ -53,6 +56,7 @@
             <button id="roofBtn" title="查看休息中的猫，选中后移动鼠标逗猫">天台</button>
             <button id="floorBtn" hidden>1F</button>
           </div>
+          <div id="botSummary" hidden aria-live="polite"></div>
           <div id="rosterList" class="roster-list" role="list"></div>
 
           <div class="ws-section">

@@ -9,6 +9,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
+import { buildTeam } from './bot-team'
 import { collectAgyLocalUsage, type AgyFileCacheEntry } from './agy-usage'
 import { dayStart, sampleUsage, type Ledger } from './usage-ledger'
 import type { RosterAgentItem } from './protocol'
@@ -518,4 +519,68 @@ test('主题切换配对应用和终端，快捷命令保留当前系列', async
   } finally {
     await worker.deactivate()
   }
+})
+
+// 同一机器人开多个会话也只占一个位置，执行猫必须有可验证的派发链。
+test('主管按主工作区合并，跨项目直属执行猫去重，排除无关会话', () => {
+  const chat = { agentType: 'codex', state: 'done' as const, stateStartedAt: 100, orcaSessionId: 'a' }
+  const home = { hostId: 'local', worktreeId: 'home', botHome: true, bot: '主管甲',
+    agents: [chat, { ...chat, orcaSessionId: 'b', state: 'waiting' as const }] }
+  const project = { hostId: 'local', worktreeId: 'proj', agents: [
+    { ...chat, orcaSessionId: 'c', state: 'working' as const }, { ...chat, orcaSessionId: 'other' }
+  ] }
+  const link = { id: '1', creator_orca_session_id: 'a', assignee_orca_session_id: 'c' }
+  const result = buildTeam([home, project], [link, link, { ...link, creator_orca_session_id: 'other' }])
+  assert.equal(result.rows.length, 2)
+  assert.equal(result.rows[0].state, 'waiting')
+  assert.equal(result.rows[0].id, result.rows[1].leaderId)
+  assert.equal(result.rows[1].state, 'working')
+  assert.equal(result.partial, false)
+  assert.equal(buildTeam([home], [link]).partial, true)
+  assert.equal(buildTeam([{ ...home, agents: [] }], []).rows[0].id, result.rows[0].id)
+  assert.equal(buildTeam([{ ...home, hostId: 'ssh:other' }], []).rows.length, 0)
+})
+
+test('AGY 只关联唯一且完全匹配的目录，短任务保留半小时，不增加直属计数', () => {
+  const now = Date.now()
+  const home = { hostId: 'local', worktreeId: 'h', botHome: true, bot: '主管', path: '/bots/测试', agents: [] }
+  const row = { id: 'agy1', workspace_uris: '["file:///bots/%E6%B5%8B%E8%AF%95"]',
+    started: now - 25000, updated: now - 1000, running: 0 }
+  const team = buildTeam([home], [], [row, row,
+    { ...row, id: 'other', workspace_uris: '["file:///bots/测试-2"]' },
+    { ...row, id: 'mixed', workspace_uris: '["file:///bots/测试","file:///other"]' },
+    { ...row, id: 'bad', workspace_uris: 'invalid' },
+    { ...row, id: 'expired', updated: now - 1800000 }
+  ], now)
+  assert.equal(team.rows.length, 2)
+  assert.equal(team.rows[1].state, 'done')
+  assert.equal(team.rows[1].stateStartedAt, row.updated)
+  assert.equal(team.rows[1].leaderId, team.rows[0].id)
+  assert.ok('reportCount' in team.rows[0] && team.rows[0].reportCount === 0)
+  const active = buildTeam([home], [], [{ ...row, running: 1 }], now)
+  assert.equal(active.rows[1].state, 'working')
+  assert.equal(active.rows[1].id, team.rows[1].id)
+  assert.equal(active.rows[1].stateStartedAt, row.started)
+})
+
+test('子任务活跃时独立显示，完成后不混入主管会话数或忙闲状态', () => {
+  const mainChat = { orcaSessionId: 'main', agentType: 'antigravity', state: 'done' as const, stateStartedAt: 100 }
+  const worker = { ...mainChat, orcaSessionId: 'child', parentPaneKey: 'pane-main',
+    state: 'working' as const, stateStartedAt: 200, taskTitle: '独立任务' }
+  const home = { hostId: 'local', botHome: true, bot: '小管事', worktreeId: 'bot',
+    agents: [worker, mainChat] }
+  const active = buildTeam([home], [{ id: 'dispatch', creator_orca_session_id: 'main', assignee_orca_session_id: 'child' }])
+  assert.equal(active.rows.length, 2)
+  assert.equal(active.rows[0].taskTitle, '1 个会话')
+  assert.equal(active.rows[1].state, 'working')
+  // 模拟派发先结束、工作区状态尚未更新，以及任务已结束但仍保留记录。
+  for (const state of ['working', 'done'] as const) {
+    const after = buildTeam([{ ...home, agents: [mainChat, { ...worker, state }] }], [])
+    assert.equal(after.rows.length, 1)
+    assert.equal(after.rows[0].taskTitle, '1 个会话')
+    assert.equal(after.rows[0].state, 'done')
+    assert.equal(after.rows[0].stateStartedAt, 100)
+  }
+  const onlyChild = buildTeam([{ ...home, agents: [worker] }], [])
+  assert.equal(onlyChild.rows[0].taskTitle, '暂无打开的会话')
 })

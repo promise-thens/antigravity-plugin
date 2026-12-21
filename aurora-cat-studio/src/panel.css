@@ -266,25 +266,31 @@ body {
   gap: 5px;
 }
 
+/* 监控范围独立一行四等分分段栏，宽窄屏都能保持舒展热区 */
 .scope-switch {
-  display: inline-flex;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   align-items: center;
-  gap: 1px;
-  padding: 1.5px;
-  border-radius: 7px;
+  gap: 2px;
+  width: 100%;
+  margin-bottom: 6px;
+  padding: 2px;
+  border-radius: 8px;
   background: var(--pill-bg);
 }
 
 .scope-btn {
-  height: 17px;
-  padding: 0 5.5px;
+  min-width: 0;
+  height: 22px;
+  padding: 0 4px;
   border: none;
-  border-radius: 5.5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--text-sub);
   font-family: inherit;
-  font-size: 9.5px;
-  font-weight: 620;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease;
 }
@@ -1238,10 +1244,10 @@ button.alert, .alert { color: var(--amber); }
   .hud-card-body { max-height: 42vh; }
   #activityBody { max-height: 13vh; }
 }
-/* 高而窄的侧栏优先展开花名册，减少嵌套滚动。 */
+/* 高而窄的侧栏优先展开花名册，减少嵌套滚动（预留独立范围分段栏高度）。 */
 @media (max-width: 759px) and (min-height: 960px) {
   .hud-card-body { max-height: 50vh; }
-  .roster-list { max-height: calc(50vh - 158px); }
+  .roster-list { max-height: calc(50vh - 190px); }
 }
 @media (max-width: 340px) {
   .selected-cat-bar { padding: 8px; }
@@ -1333,3 +1339,93 @@ button.alert, .alert { color: var(--amber); }
   .token-day span { font-family: var(--font-sans); }
   .token-day b { font-size: 10px; padding: 4px 5px; }
 }
+
+/* 角色用金色和蓝绿色区分，状态灯仍沿用工作、求助、休息三色。 */
+#botSummary { margin: 0 2px 7px; font-size: 10.5px; color: var(--text-sub); }
+.role-tag {
+  flex: none;
+  padding: 1px 4px;
+  border-radius: 5px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #52340a;
+  background: linear-gradient(120deg, #ffebaf, #f9bc57);
+}
+.roster-item.is-leader:not(.is-selected) {
+  border-color: color-mix(in srgb, #e9ad46 56%, transparent);
+  background-image: linear-gradient(105deg, #ffbf4b22, transparent 80%);
+}
+.is-leader .cat-avatar-wrap { outline: 1px solid #ecb958; outline-offset: 1px; }
+.roster-item.is-report {
+  margin-left: 12px;
+  width: calc(100% - 12px);
+  border-left: 2px solid #53bebb;
+  gap: 5px;
+}
+.is-report .role-tag { color: #084548; background: #9be3dd; }
+.roster-item:is(.is-report,.is-leader) .roster-engine-tag {
+  max-width: 48px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* 目录关联与 Orca 确认的直属派发分开显示。 */
+.roster-item.is-agy { border-left-color: #ab91f8; }
+.is-agy .role-tag { color: #40246c; background: #e0d5ff; }
+.is-agy .roster-engine-tag { display: none; }
+
+/* 主管右下角的数字和箭头只控制下属列表，卡片其余部分仍可聚焦。 */
+.team-block { flex: none; min-width: 0; }
+.team-head { position: relative; }
+.team-head .roster-status-line { padding-right: 34px; white-space: nowrap; }
+.team-members { display: grid; gap: 5px; grid-template-columns: minmax(0, 1fr); }
+.team-members { margin-top: 5px; }
+.team-fold {
+  position: absolute;
+  right: 5px;
+  bottom: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 34px;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--pill-bg);
+  color: var(--text-main);
+  font: 650 11px var(--font-sans);
+  cursor: pointer;
+}
+.team-fold:disabled { opacity: .45; cursor: default; }
+.team-fold:enabled:hover, .team-fold:focus-visible { color: var(--pill-active-fg); background: var(--pill-active-bg); }
+.team-fold[aria-expanded="false"] svg { transform: rotate(-90deg); }
+
+/* 群标题左侧高亮，右侧折叠，保留主管卡原有的两种交互。 */
+.room-block { flex: none; min-width: 0; }
+.room-head, .room-focus { display: flex; align-items: center; gap: 4px; }
+.room-head {
+  background: var(--pill-bg);
+  border-radius: 8px;
+  margin-bottom: 4px;
+  padding: 2px;
+}
+.room-head button {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-main);
+  cursor: pointer;
+  font: 650 11px var(--font-sans);
+  height: 24px;
+}
+.room-focus { min-width: 0; flex: 1; padding: 0 6px; }
+.room-focus span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-focus b { margin-left: auto; font-size: 10px; font-variant-numeric: tabular-nums; }
+.room-fold { width: 26px; }
+.room-head button:hover { background: var(--hud-card-hover); }
+.room-head .room-focus[aria-pressed="true"] { color: var(--pill-active-fg); background: var(--pill-active-bg); }
+.room-fold[aria-expanded="false"] { transform: rotate(-90deg); }
+.room-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; margin-bottom: 3px; }
+.room-list small { font-size: 10px; color: var(--text-sub); padding: 5px; }

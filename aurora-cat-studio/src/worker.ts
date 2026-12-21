@@ -7,6 +7,7 @@
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readTeam } from './bot-team'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -65,7 +66,7 @@ async function loadPrefs(orca: OrcaWorkerApi): Promise<StagePrefs> {
     if (rawLegacy && typeof rawLegacy === 'object' && !Array.isArray(rawLegacy)) {
       const obj = rawLegacy as Record<string, unknown>
       const migratedScope =
-        rawV3 && (obj.scope === 'project' || obj.scope === 'all' || obj.scope === 'here')
+        rawV3 && (obj.scope === 'project' || obj.scope === 'all' || obj.scope === 'here' || obj.scope === 'bots' || obj.scope === 'groups')
           ? obj.scope
           : DEFAULT_PREFS.scope
       return {
@@ -784,6 +785,19 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // 面板请求 1：获取 Agent 实时看板快照与 Token 统计
   orca.panels.handle('roster.snapshot', async () => refreshSnapshot())
+  // 仅在面板打开机器人视图时查询，不把主管或执行猫再次计入项目统计。
+  orca.panels.handle('roster.bots', async (input) => {
+    const team = await readTeam(input?.quick === true, input?.groups === true)
+    if (!team) return null
+    const { rows, partial } = team
+    const agents = rows.map(({ engine, ...row }): RosterAgentItem => ({
+      ...row, agent: formatAgentDisplay(engine), agentKind: resolveAgentKind(engine),
+      terminalId: null, projectId: null, projectName: '', branch: null,
+      title: row.botName, workspaceName: row.botName, isCurrentProject: false, isCurrentWorkspace: false
+    }))
+    return { agents, partial, groups: team.groups }
+  })
+
   // 面板请求 2：读取偏好
   orca.panels.handle('stage.prefs.get', async () => loadPrefs(orca))
 

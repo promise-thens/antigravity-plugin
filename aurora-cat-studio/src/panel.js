@@ -5,6 +5,7 @@
  */
 
 import { nickname, personality, splitFloors } from './cat-life.js'
+import { groupSections } from './group-view.js'
 import { showInsights } from './insights.js'
 import { CAT_PROFILES, createStudioWorld, renderCatAvatarSvg } from './studio-world.js'
 
@@ -28,6 +29,11 @@ const state = {
   outside: false,
   floors: [[]],
   snapshot: null,
+  team: null,
+  foldedTeams: new Set(),
+  foldedRooms: new Set(),
+  rooms: [],
+  highlightedRoom: null,
   selectedCat: null,
   compactTab: 'roster',
   folded: {
@@ -353,13 +359,51 @@ function stepDemoSimulation() {
   world.triggerCatBubble(target.id, evText, evKind === 'attention' ? 'attention' : evKind === 'done' ? 'celebrate' : 'calm', 3800, evKind === 'done')
 }
 
+const inGroups = () => !state.prefs.demoMode && state.prefs.scope === 'groups'
+const inTeam = () => inGroups() || (!state.prefs.demoMode && state.prefs.scope === 'bots')
+const isLeader = cat => cat.id === cat.leaderId
+const canJumpTo = cat => Boolean(cat.terminalId || (cat.workspaceId && !cat.isCurrentWorkspace))
+
+// 仅可见的机器人视图发起查询，合并同时到达的事件，避免每次状态推送都启动 CLI。
+let teamRequest = 0
+let teamPending = false
+let lastTeamRead = 0
+async function refreshTeam(force = false, quick = false) {
+  if (!inTeam() || (document.hidden && !force) || (teamPending && !force) || (!force && !quick && Date.now() - lastTeamRead < 10000)) return
+  const request = ++teamRequest
+  teamPending = true
+  try {
+    const team = await window.orca.plugin.request('roster.bots', { quick, groups: inGroups() })
+    if (!team || request !== teamRequest) return
+    lastTeamRead = Date.now()
+    state.team = team
+    if (inGroups()) {
+      // 删除群后同步清理其折叠记录；同名新群使用新 ID，默认展开。
+      const live = new Set(['free', 'unknown', ...(team.groups || []).map(g => g.id)])
+      for (const id of state.foldedRooms) if (!live.has(id)) state.foldedRooms.delete(id)
+      for (const key of state.foldedTeams) if (!key.startsWith(':') && !live.has(key.split(':')[0])) state.foldedTeams.delete(key)
+    }
+  } catch {
+    if (request !== teamRequest || (quick && !inGroups())) return
+    state.team = { agents: [], error: true }
+  } finally {
+    if (request === teamRequest) teamPending = false
+  }
+  if (inTeam()) renderAll()
+}
+
 /** 获取当前应展示的有效快照（真实数据或 DEMO 数据） */
 function getActiveSnapshot() {
   if (state.prefs.demoMode) {
     if (!demoSnapshot) demoSnapshot = createDemoSnapshot()
     return demoSnapshot
   }
-  return state.snapshot
+  if (!inTeam() || !state.snapshot) return state.snapshot
+  // 花名册、场景和任务板共用同一组猫，算力仍沿用全局统计。
+  const agents = state.team?.agents || []
+  const homes = new Set(agents.filter(isLeader).map(cat => cat.workspaceId))
+  return { ...state.snapshot, agents, coverage: null,
+    activities: state.snapshot.activities.filter(ev => homes.has(ev.workspaceId)) }
 }
 
 /** 信息卡位置与尺寸用于镜头适配，窄屏花名册使用实际抽屉边界。 */
@@ -391,6 +435,7 @@ const world = createStudioWorld(els.canvas, {
   },
   onServer() { openInsights() },
   onCatSelect(cat) {
+    state.highlightedRoom = null
     state.selectedCat = getActiveSnapshot()?.agents.find(a => a.id === cat?.id) ?? null
     renderSelectedCatBar()
     renderRosterSelection()
@@ -407,6 +452,7 @@ for (const element of [rosterHud, rosterDrawer, usageHud, activityHud]) hudObser
 /** 点击直达某只小猫对应的终端或工作区 */
 async function focusCatTerminal(cat) {
   if (!cat) return
+  if (!cat.workspaceId && !cat.terminalId) return
   if (state.prefs.demoMode) {
     showToast(`演示模式：${cat.agent}（${cat.workspaceName}）正在卖力演出中 🐾`)
     return
@@ -423,12 +469,20 @@ async function focusCatTerminal(cat) {
 /** 渲染底部选中猫猫快捷条 */
 function renderSelectedCatBar() {
   const cat = state.selectedCat
+  syncHighlights()
   if (!cat) {
     els.selectedCatBar.hidden = true
     return
   }
   const status = cat.state === 'working' ? '工作中' : waiting(cat) ? '等你批示' : '已收工'
-  const detail = [cat.projectName, cat.workspaceName, cat.branch].filter(Boolean)
+  const detail = cat.directoryLinked ? ['AGY CLI · 目录关联 · ' + cat.botName] : cat.leaderId
+    ? [isLeader(cat) ? '主管 · 直属执行猫 ' + cat.reportCount : '执行猫 · 主管 ' + cat.botName]
+    : [cat.projectName, cat.workspaceName, cat.branch].filter(Boolean)
+  if (inGroups() && state.team?.groups) {
+    const names = state.team.groups.filter(g => isLeader(cat) ? g.leaderIds.includes(cat.id) : g.id === cat.sourceGroupId)
+    detail.push(names.map(g => g.name).join('、') || (isLeader(cat) ? '未加入群组' : '来源群未确认'))
+  }
+  if (cat.workerSpace) detail.push('工作区 ' + cat.workerSpace)
   els.selectedCatInfo.innerHTML = `<strong>${escapeHtml(task(cat))}</strong>
     <span>${escapeHtml(nickname(cat))} · ${escapeHtml(cat.agent)} · ${personality(cat)[1]} · ${status}
     <time class="pulse-elapsed" data-started-at="${Number(cat.stateStartedAt)}">${formatElapsed(cat.stateStartedAt)}</time></span>
@@ -436,7 +490,7 @@ function renderSelectedCatBar() {
   els.selectedCatInfo.title = task(cat)
   byId('pinBtn').textContent = state.prefs.pins.includes(cat.id) ? '取消置顶' : '置顶'
   // 仅在具备终端标识或处于其他工作区时显示跳转按钮，避免在当前工作区原地点击无反应
-  const canJump = !state.prefs.demoMode && Boolean(cat.terminalId || !cat.isCurrentWorkspace)
+  const canJump = !state.prefs.demoMode && canJumpTo(cat)
   els.focusTerminalBtn.hidden = !canJump
   els.focusTerminalBtn.textContent = cat.terminalId ? '打开终端 ↗' : '切换工作区 ↗'
   els.selectedCatBar.hidden = false
@@ -453,7 +507,7 @@ function renderRosterSelection() {
 /** 根据当前监控范围（本项目 / 全部）筛选可见的猫猫列表 */
 function getScopedAgents(snap) {
   const all = snap?.agents || []
-  if (state.prefs.demoMode || state.prefs.scope === 'all') return all
+  if (state.prefs.demoMode || inTeam() || state.prefs.scope === 'all') return all
   // 默认跟随当前聚焦项目
   const inProject = all.filter((a) => a.isCurrentProject)
   if (inProject.length > 0 || snap?.focusedProjectId) return inProject
@@ -479,9 +533,10 @@ function renderControls() {
     btn.setAttribute('aria-pressed', String(selected))
   })
 
-  const effectiveScope = state.prefs.demoMode || state.prefs.scope === 'all' ? 'all' : 'project'
+  const effectiveScope = state.prefs.demoMode ? 'all' : inTeam() ? state.prefs.scope : state.prefs.scope === 'all' ? 'all' : 'project'
   document.querySelectorAll('[data-scope]').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.scope === effectiveScope)
+    btn.setAttribute('aria-pressed', String(btn.dataset.scope === effectiveScope))
     btn.disabled = state.prefs.demoMode
   })
 
@@ -506,14 +561,31 @@ function renderRosterAndWorkspaces(snap) {
   const isAllScope = state.prefs.demoMode || state.prefs.scope === 'all'
 
   // 顶部品牌条与 2.5D 工作室后墙门牌实时同步当前所属项目
-  const projectLabel = state.prefs.demoMode
+  const team = inTeam()
+  const rooms = inGroups() ? state.team?.groups : null
+  state.rooms = []
+  const summary = byId('botSummary')
+  summary.hidden = !team
+  els.workspaceList.parentElement.hidden = team
+  if (team) {
+    const leads = agents.filter(isLeader).length
+    const linked = agents.filter(a => a.directoryLinked).length
+    summary.title = '目录关联表示 AGY 在该机器人目录运行，不代表已确认派发。空闲后保留 30 分钟。'
+    summary.textContent = !state.team ? '正在查找机器人…' : state.team.error ? '读取失败，稍后自动重试'
+      : `主管 ${leads} · 直属 ${agents.length - leads - linked} · AGY ${linked}` + (state.team.partial ? ' · 数据不完整' : '')
+  }
+  if (inGroups() && state.team && !state.team.error) {
+    summary.textContent = rooms ? rooms.length + ' 群 · ' + summary.textContent
+      : '群组读取失败 · 暂时显示机器人'
+  }
+  const projectLabel = rooms ? '群组工作室' : team ? '机器人工作室' : state.prefs.demoMode
     ? '演示全员工作室'
     : isAllScope
       ? '全部项目总览'
       : snap?.focusedProjectName || snap?.focusedWorkspaceName || '猫猫工作室'
   if (els.focusedProjectBadge) {
     els.focusedProjectBadge.textContent = projectLabel
-    els.focusedProjectBadge.title = `当前项目：${projectLabel}`
+    els.focusedProjectBadge.title = projectLabel
   }
   world.setStudioTitle(projectLabel)
 
@@ -539,65 +611,124 @@ function renderRosterAndWorkspaces(snap) {
   const pendingCount = snap?.agents.filter(waiting).length || 0
   byId('pendingBtn').textContent = '待处理 ' + pendingCount
   byId('pendingBtn').classList.toggle('alert', pendingCount > 0)
-  byId('pendingBtn').title = '所有项目的待处理任务'
-  if (agents.length === 0) {
-    els.rosterList.innerHTML = isAllScope
+  byId('pendingBtn').title = team ? '机器人与执行猫的待处理任务' : '所有项目的待处理任务'
+  if (agents.length === 0 && !rooms?.length) {
+    els.rosterList.innerHTML = team
+      ? (state.team && !state.team.error ? '<div class="empty-hint">未发现本机机器人主工作区</div>' : '')
+      : isAllScope
       ? '<div class="empty-hint">工作室暂时空荡荡的～<br/>打开任意助手或点右下角 <b>演示</b> 看满屋小猫 🐾</div>'
       : `<div class="empty-hint">项目「${escapeHtml(projectLabel)}」暂无在岗猫猫<br/>点上方 <b>全部</b> 可查看其他项目 🐾</div>`
   } else {
     // 同一份昵称用于花名册、场景、任务板和战报，置顶不改变工位。
     const pinned = new Set(state.prefs.pins)
-    els.rosterList.innerHTML = [...agents]
-      .sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)))
-      .map((item) => {
-        const isWork = item.state === 'working'
-        const isWait = item.state === 'waiting' || item.state === 'blocked'
-        const dotClass = isWait ? 'is-attention' : isWork ? 'is-working' : 'is-done'
-        // 根据任务状态为整张卡片附加高亮样式类，让干活中与等批示的猫猫一目了然
-        const stateClass = isWait ? ' is-attention' : isWork ? ' is-working' : ''
-        const elapsed = isWork || isWait ? formatElapsed(item.stateStartedAt, now) : ''
-        const statusText = isWait ? '等你批示' : isWork ? '干活中' : '摸鱼中'
-        const selectedClass = state.selectedCat?.id === item.id ? ' is-selected' : ''
-        const canQuickSwitch = Boolean(item.terminalId || !item.isCurrentWorkspace)
-        const actionHint = item.terminalId
-          ? '点击聚焦并直达终端标签页'
-          : !item.isCurrentWorkspace
-            ? '点击聚焦并切换到对应工作区'
-            : '点击聚焦工作室猫猫（原生聊天标签请从顶部栏切换）'
-
-        const displayName = (pinned.has(item.id) ? '★ ' : '') + nickname(item)
-        return `
-          <button
-            type="button"
-            class="roster-item${stateClass}${selectedClass}"
-            role="listitem"
-            data-agent-id="${escapeHtml(item.id)}"
-            title="${escapeHtml(task(item))} · ${actionHint}（${escapeHtml(item.projectName || item.workspaceName)}）"
-          >
-            <div class="cat-avatar-wrap">${renderCatAvatarSvg(item.agentKind)}</div>
-            <div class="roster-meta">
-              <div class="roster-top-line">
-                <span class="roster-name">${escapeHtml(displayName)}</span>
-                <span class="roster-engine-tag">${escapeHtml(item.agent)}</span>
-                ${canQuickSwitch ? '<span class="roster-jump-icon" aria-hidden="true">↗</span>' : ''}
-              </div>
-              <span class="task-line">${escapeHtml((isAllScope ? item.projectName + ' · ' : '') + task(item))}</span>
-              <div class="roster-status-line">
-                <span class="state-dot ${dotClass}" aria-hidden="true"></span>
-                <span class="roster-state-text">${statusText}</span>
-                ${
-                  elapsed
-                    ? `<span class="pulse-elapsed" data-started-at="${escapeHtml(item.stateStartedAt)}">${elapsed}</span>`
-                    : ''
-                }
-              </div>
+    const pinnedFirst = (a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id))
+    const renderRow = (item, localCount) => {
+      const isWork = item.state === 'working'
+      const isWait = item.state === 'waiting' || item.state === 'blocked'
+      const dotClass = isWait ? 'is-attention' : isWork ? 'is-working' : 'is-done'
+      // 根据任务状态为整张卡片附加高亮样式类，让干活中与等批示的猫猫一目了然
+      const stateClass = isWait ? ' is-attention' : isWork ? ' is-working' : ''
+      const elapsed = isWork || isWait ? formatElapsed(item.stateStartedAt, now) : ''
+      const statusText = isWait ? '等你批示' : isWork ? '干活中' : item.directoryLinked ? '已空闲 · ' + formatClock(item.stateStartedAt) : isLeader(item) ? '空闲' : '摸鱼中'
+      const selectedClass = state.selectedCat?.id === item.id ? ' is-selected' : ''
+      const canQuickSwitch = !team && canJumpTo(item)
+      const actionHint = team ? '点击聚焦猫猫' : item.terminalId
+        ? '点击聚焦并直达终端标签页'
+        : !item.isCurrentWorkspace
+          ? '点击聚焦并切换到对应工作区'
+          : '点击聚焦工作室猫猫（原生聊天标签请从顶部栏切换）'
+      const displayName = (pinned.has(item.id) ? '★ ' : '') + nickname(item)
+      return `
+        <button
+          type="button"
+          class="roster-item${team ? isLeader(item) ? ' is-leader' : item.directoryLinked ? ' is-report is-agy' : ' is-report' : ''}${stateClass}${selectedClass}"
+          ${team && isLeader(item) ? '' : 'role="listitem"'}
+          data-agent-id="${escapeHtml(item.id)}"
+          title="${escapeHtml(task(item))} · ${actionHint}（${escapeHtml(item.projectName || item.workspaceName)}）"
+        >
+          <div class="cat-avatar-wrap">${renderCatAvatarSvg(item.agentKind, isLeader(item))}</div>
+          <div class="roster-meta">
+            <div class="roster-top-line">
+              ${team ? '<span class="role-tag">' + (isLeader(item) ? '主管' : item.directoryLinked ? '目录关联' : '执行') + '</span>' : ''}
+              <span class="roster-name">${escapeHtml(displayName)}</span>
+              <span class="roster-engine-tag">${escapeHtml(item.agent)}</span>
+              ${canQuickSwitch ? '<span class="roster-jump-icon" aria-hidden="true">↗</span>' : ''}
             </div>
-          </button>
-        `
-      })
-      .join('')
+            <span class="task-line">${escapeHtml((isAllScope ? item.projectName + ' · ' : '') + task(item))}</span>
+            <div class="roster-status-line">
+              <span class="state-dot ${dotClass}" aria-hidden="true"></span>
+              <span class="roster-state-text">${statusText}</span>
+              ${isLeader(item) && !elapsed ? '<span>· ' + (rooms ? '下属 ' + localCount : item.reportCount ? '带队 ' + item.reportCount + ' 只' : '暂无派发') + '</span>' : ''}
+              ${
+                elapsed
+                  ? `<span class="pulse-elapsed" data-started-at="${escapeHtml(item.stateStartedAt)}">${elapsed}</span>`
+                  : ''
+              }
+            </div>
+          </div>
+        </button>
+      `
+    }
+    if (team) {
+      // 按稳定的主管 ID 组装卡片，直属猫和目录关联猫一起折叠，不改变场景与任务板。
+      const groups = new Map(agents.filter(isLeader).map(lead => [lead.id, { lead, members: [] }]))
+      for (const cat of agents) {
+        if (!isLeader(cat)) groups.get(cat.leaderId)?.members.push(cat)
+      }
+      const isPinned = group => pinned.has(group.lead.id) || group.members.some(cat => pinned.has(cat.id))
+      const teams = [...groups.values()].sort((a, b) => Number(isPinned(b)) - Number(isPinned(a)))
+      const focused = document.activeElement?.id
+      const renderTeam = ({ lead, members }, section = '') => {
+        const key = section + ':' + lead.id
+        const id = escapeHtml(key)
+        const folded = state.foldedTeams.has(key)
+        const count = members.length
+        const label = escapeHtml(lead.botName) + '的下属列表（' + count + ' 只）'
+        return `<div class="team-block" role="listitem">
+          <div class="team-head">
+            ${renderRow(lead, count)}
+            <button type="button" class="team-fold" id="toggle-${id}" data-team-fold="${id}"
+              aria-label="${label}" aria-expanded="${!!count && !folded}" aria-controls="reports-${id}"
+              title="${count ? '展开或收起' + label : '暂无下属'}" ${count ? '' : 'disabled'}>
+              ${count}<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                <path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+          <div class="team-members" role="list" id="reports-${id}" ${folded || !count ? 'hidden' : ''}>
+            ${members.sort(pinnedFirst).map(cat => renderRow(cat)).join('')}
+          </div>
+        </div>`
+      }
+      if (rooms) {
+        state.rooms = groupSections(teams, rooms)
+        els.rosterList.innerHTML = state.rooms.map(({ id, name, rows, missing }) => {
+          const folded = state.foldedRooms.has(id)
+          return `<section class="room-block" role="listitem">
+            <div class="room-head">
+              <button type="button" class="room-focus" id="focus-${id}" data-room-focus="${id}"
+                aria-pressed="${id === state.highlightedRoom}" title="高亮或取消高亮 · ${escapeHtml(name)}">
+                <span>${escapeHtml(name)}</span><b>${rows.length}</b>
+              </button>
+              <button type="button" class="room-fold" id="toggle-${id}" data-room-fold="${id}"
+                aria-expanded="${!folded}" aria-controls="room-${id}" aria-label="折叠或展开${escapeHtml(name)}">▾</button>
+            </div>
+            <div id="room-${id}" class="room-list" role="list" ${folded ? 'hidden' : ''}>
+              ${rows.map(row => renderTeam(row, id)).join('')}
+              ${missing ? '<small>' + missing + ' 位成员在本机不可见</small>' : !rows.length ? '<small>暂无成员</small>' : ''}
+            </div>
+          </section>`
+        }).join('')
+      } else {
+        els.rosterList.innerHTML = teams.map(team => renderTeam(team)).join('')
+      }
+      if (focused?.startsWith('toggle-') || focused?.startsWith('focus-')) byId(focused)?.focus({ preventScroll: true })
+    } else {
+      els.rosterList.innerHTML = [...agents].sort(pinnedFirst).map(renderRow).join('')
+    }
   }
 
+  if (team) return
   if (projects.length === 0) {
     els.workspaceList.innerHTML = '<div class="empty-hint">暂无活跃项目</div>'
   } else {
@@ -688,7 +819,7 @@ function renderUsage(snap) {
 
 /** 渲染左下实时小战报与在线心跳胶囊 */
 function renderActivities(snap) {
-  const items = (snap?.activities || []).filter(ev => state.prefs.demoMode || state.prefs.scope === 'all' ||
+  const items = (snap?.activities || []).filter(ev => inTeam() || state.prefs.demoMode || state.prefs.scope === 'all' ||
     (ev.projectId ? ev.projectId === snap.focusedProjectId : ev.workspaceId === snap.focusedWorkspaceId))
   const visibleAgents = getScopedAgents(snap)
   const projCount = snap?.projects?.length || snap?.workspaces?.length || 0
@@ -701,6 +832,7 @@ function renderActivities(snap) {
       ? `实时监工 · ${projCount} 个项目 · ${catCount} 只猫猫`
       : `跟随项目 · ${snap?.focusedProjectName || '当前项目'} · ${catCount} 只猫猫`
 
+  if (inTeam()) els.liveFooterText.textContent = (inGroups() ? '群组工作室 · ' : '机器人工作室 · ') + catCount + ' 只猫 · 战报仅含主管工作区'
   if (snap?.coverage?.partial) els.liveFooterText.textContent += ` · 已查 ${snap.coverage.scanned}/${snap.coverage.total} 区`
   if (items.length === 0) {
     els.activityList.innerHTML = '<div class="empty-hint">小猫们静静值守中，有新动态会立刻记在这里 🐾</div>'
@@ -756,7 +888,7 @@ function tickPulse() {
   })
 
   if (state.prefs.demoMode) return
-  const agents = getScopedAgents(state.snapshot)
+  const agents = getScopedAgents(getActiveSnapshot())
   const activeKeySet = new Set()
   for (const item of agents) {
     if (item.state !== 'working' && item.state !== 'waiting' && item.state !== 'blocked') continue
@@ -785,11 +917,20 @@ function tickPulse() {
 function handleIncomingActivity(ev) {
   if (!ev || state.prefs.demoMode) return
   if (ev.kind === 'all_done') {
+    if (inTeam()) return
     world.celebrateAll()
     showToast('全员收工啦！小猫们都去壁炉边打盹啦 ✨')
     return
   }
-  const snap = state.snapshot
+  const snap = getActiveSnapshot()
+  if (inTeam()) {
+    const lead = snap?.agents.find(a => isLeader(a) && a.workspaceId === ev.workspaceId)
+    if (lead) {
+      if (ev.kind === 'attention' && state.prefs.autoFocus && !desk.open) selectCat(lead)
+      world.triggerCatBubble(lead.id, ev.text, ev.kind === 'attention' ? 'attention' : 'calm', 4800, false)
+    }
+    return
+  }
   // 有唯一标识时绝不回退到同名工作区，防止同一项目多只 Codex 串台。
   const matched = getScopedAgents(snap).find(a => ev.agentId ? a.id === ev.agentId :
     ev.terminalId && ev.terminalId === a.terminalId && ev.workspaceId === a.workspaceId)
@@ -802,6 +943,7 @@ function handleIncomingActivity(ev) {
 /** 切换并持久化偏好设置 */
 async function updatePrefs(patch) {
   state.prefs = { ...state.prefs, ...patch }
+  if (inTeam() && ('scope' in patch || 'demoMode' in patch)) void refreshTeam(true)
   renderAll()
   try {
     await window.orca?.plugin?.request('stage.prefs.set', patch)
@@ -847,6 +989,7 @@ function bindEvents() {
     window.orca.plugin.on('roster.changed', (snap) => {
       if (snap.updatedAt < (state.snapshot?.updatedAt ?? 0)) return
       state.snapshot = snap
+      void refreshTeam()
       if (!state.prefs.demoMode) renderAll()
     })
     window.orca.plugin.on('roster.activity', (ev) => {
@@ -871,6 +1014,38 @@ function bindEvents() {
 
   // 左上花名册：单击聚焦镜头到对应小猫；若具备终端标识或位于其他工作区，顺手一步直达对应窗口
   els.rosterList.addEventListener('click', (e) => {
+    const roomToggle = e.target.closest('[data-room-fold]')
+    if (roomToggle) {
+      const id = roomToggle.dataset.roomFold
+      const folded = !state.foldedRooms.has(id)
+      if (folded) state.foldedRooms.add(id)
+      else state.foldedRooms.delete(id)
+      roomToggle.setAttribute('aria-expanded', String(!folded))
+      byId('room-' + id).hidden = folded
+      return
+    }
+    const room = e.target.closest('[data-room-focus]')
+    if (room) {
+      const id = room.dataset.roomFocus
+      state.highlightedRoom = state.highlightedRoom === id ? null : id
+      state.selectedCat = null
+      world.clearSelection()
+      world.fitView()
+      renderRosterSelection()
+      renderSelectedCatBar()
+      return
+    }
+    // 折叠按钮与聚焦按钮并列，操作局部列表，保留滚动位置和键盘焦点。
+    const toggle = e.target.closest('[data-team-fold]')
+    if (toggle) {
+      const id = toggle.dataset.teamFold
+      const fold = !state.foldedTeams.has(id)
+      if (fold) state.foldedTeams.add(id)
+      else state.foldedTeams.delete(id)
+      toggle.setAttribute('aria-expanded', String(!fold))
+      byId('reports-' + id).hidden = fold
+      return
+    }
     const row = e.target.closest('.roster-item')
     if (!row) return
     const agentId = row.dataset.agentId
@@ -879,7 +1054,7 @@ function bindEvents() {
     if (!item) return
     selectCat(item)
     // 仅在非演示模式下自动切换：有 terminalId 可直切终端标签，跨工作区可直切工作区
-    if (!state.prefs.demoMode && (item.terminalId || !item.isCurrentWorkspace)) {
+    if (!inTeam() && !state.prefs.demoMode && canJumpTo(item)) {
       void focusCatTerminal(item)
     }
   })
@@ -901,7 +1076,11 @@ function bindEvents() {
   // 范围切换药丸（本项目自动跟随 / 全部项目）
   document.querySelectorAll('[data-scope]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const nextScope = btn.dataset.scope === 'all' ? 'all' : 'project'
+      const nextScope = btn.dataset.scope
+      state.highlightedRoom = null
+      if (nextScope === 'groups' || inGroups()) state.team = null
+      state.floor = 0
+      state.outside = false
       state.selectedCat = null
       world.clearSelection()
       renderSelectedCatBar()
@@ -1007,6 +1186,14 @@ async function init() {
   }
   renderAll()
   world.fitView(true)
+  void refreshTeam(true)
+  // Orca 后台窗口也允许用户显式切换，隐藏时暂停定时查询，恢复后立即重读群目录。
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) void refreshTeam(inGroups() || !state.team)
+  })
+
+  // 短命令常在两次常规刷新之间结束。快查只比较摘要库时间戳，未变更不重绘。
+  setInterval(() => { void refreshTeam(false, true) }, 3000)
 
   // 每秒跳动刷新活跃猫猫脉搏时长与超时提醒
   setInterval(() => {
@@ -1016,6 +1203,7 @@ async function init() {
   // 状态事件负责实时性，面板可见时低频校准，跳过完全相同的数据。
   setInterval(async () => {
     if (document.visibilityState !== 'visible' || state.prefs.demoMode) return
+    void refreshTeam()
     const snap = await window.orca?.plugin?.request?.('roster.snapshot').catch(() => null)
     if (!snap || snap.updatedAt <= (state.snapshot?.updatedAt ?? 0)) return
     const data = snap
@@ -1044,7 +1232,26 @@ function renderFloor() {
   world.syncAgents(state.outside ? residents.filter(cat => cat.state === 'done') : residents)
 }
 
+// 分组只是名单投影，使用同一份场景 ID 集合，切换高亮不会增加猫或重算用量。
+function syncHighlights() {
+  const room = state.rooms.find(r => r.id === state.highlightedRoom)
+  if (!room) state.highlightedRoom = null
+  const ids = new Set()
+  if (room) {
+    for (const { lead, members } of room.rows) {
+      ids.add(lead.id)
+      members.forEach(cat => ids.add(cat.id))
+    }
+  } else if (inTeam() && state.selectedCat && isLeader(state.selectedCat)) {
+    for (const cat of state.team.agents) if (cat.leaderId === state.selectedCat.id) ids.add(cat.id)
+  }
+  world.setHighlightCats(ids.size ? ids : null)
+  els.rosterList.querySelectorAll('[data-room-focus]').forEach(btn =>
+    btn.setAttribute('aria-pressed', String(btn.dataset.roomFocus === state.highlightedRoom)))
+}
+
 function selectCat(cat) {
+  state.highlightedRoom = null
   const floor = state.floors.findIndex(list => list.some(a => a.id === cat.id))
   if (floor < 0) return
   state.selectedCat = cat
@@ -1084,7 +1291,8 @@ function openBoard(group = 'all') {
     </div>
     <div id="boardList"></div>`)
   byId('boardState').value = group
-  if (group !== 'pending' && state.prefs.scope !== 'all' && !state.prefs.demoMode) {
+  byId('boardProject').hidden = inTeam()
+  if (!inTeam() && group !== 'pending' && state.prefs.scope !== 'all' && !state.prefs.demoMode) {
     byId('boardProject').value = snap.focusedProjectId
   }
   body.querySelectorAll('select').forEach(el => el.onchange = refreshBoard)
@@ -1095,7 +1303,7 @@ function openBoard(group = 'all') {
     if (!item) return
     desk.close()
     if (button.dataset.open) return void focusCatTerminal(item)
-    if (!item.isCurrentProject && !state.prefs.demoMode) void updatePrefs({ scope: 'all' })
+    if (!inTeam() && !item.isCurrentProject && !state.prefs.demoMode) void updatePrefs({ scope: 'all' })
     selectCat(item)
   }
   refreshBoard()
@@ -1128,10 +1336,10 @@ function refreshBoard() {
         const id = escapeHtml(cat.id)
         const flag = key === 'working' && Date.now() - cat.stateStartedAt > 1800000
         // 仅在能直达终端或切换其他工作区时显示“前往”按钮，避免原地无效跳转
-        const canJump = !state.prefs.demoMode && Boolean(cat.terminalId || !cat.isCurrentWorkspace)
+        const canJump = !state.prefs.demoMode && canJumpTo(cat)
         html += `<div class="job">
           <button data-go="${id}"><strong>${escapeHtml(task(cat))}</strong>
-          <small>${escapeHtml([nickname(cat), cat.agent, cat.projectName, cat.branch].filter(Boolean).join(' · '))}</small>
+          <small>${escapeHtml([nickname(cat), cat.agent, cat.directoryLinked ? '目录关联 · ' + cat.botName : cat.leaderId ? isLeader(cat) ? '主管' : '主管 ' + cat.botName : cat.projectName, cat.branch].filter(Boolean).join(' · '))}</small>
           ${flag ? '<small class="alert">已连续工作 30 分钟以上，可查看进度</small>' : ''}</button>
           <time class="pulse-elapsed" data-started-at="${Number(cat.stateStartedAt)}">${formatElapsed(cat.stateStartedAt)}</time>
           ${canJump ? `<button data-go="${id}" data-open="yes">前往 ↗</button>` : ''}</div>`
