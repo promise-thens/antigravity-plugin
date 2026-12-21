@@ -7,7 +7,7 @@
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as os from 'node:os'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import type {
   AgentKind,
@@ -22,11 +22,12 @@ const execFileAsync = promisify(execFile)
 /** 可配置扫描根目录（默认指向当前用户的真实路径，测试时可替换为临时目录） */
 export interface ScannerRoots {
   agyNativeRoot: string
-  agyOrcaRoot: string
+  agyOrcaRoots: string[]
   claudeRoot: string
   codexRoot: string
   grokRoot: string
-  trashDir: string
+  /** Windows 交给系统回收站，测试与 macOS 使用指定目录 */
+  trashDir: string | null
 }
 
 /** Orca 官方 history:read 接口补充的会话元数据 */
@@ -52,14 +53,34 @@ const MAX_DETAIL_MESSAGES = 300
 const ACTIVE_WRITE_GUARD_MS = 15_000
 
 /** 获取默认本机扫描路径配置 */
-export function getDefaultRoots(homeDir = os.homedir()): ScannerRoots {
+export function getDefaultRoots(
+  homeDir = os.homedir(),
+  platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env
+): ScannerRoots {
+  const windows = platform === 'win32'
+  const paths = windows ? path.win32 : path.posix
+  const appData = windows
+    ? env.APPDATA || paths.join(homeDir, 'AppData', 'Roaming')
+    : paths.join(homeDir, 'Library', 'Application Support')
+  // 优先使用 Windows 宿主提供的实际配置目录，兼容重定向的漫游目录。
+  const profile = windows && env.ORCA_USER_DATA_PATH && paths.isAbsolute(env.ORCA_USER_DATA_PATH)
+    ? env.ORCA_USER_DATA_PATH
+    : paths.join(appData, 'orca')
+  const managed = paths.join(profile, 'agy-sessions')
+  const agyOrcaRoots = [managed]
+  // 跨盘时 Orca 无法用相对路径指向托管目录，会在 .gemini 下另建 sessions。
+  const gemini = paths.join(homeDir, '.gemini')
+  if (windows && paths.isAbsolute(paths.relative(gemini, managed))) {
+    agyOrcaRoots.push(paths.join(gemini, 'sessions'))
+  }
   return {
-    agyNativeRoot: path.join(homeDir, '.gemini', 'antigravity'),
-    agyOrcaRoot: path.join(homeDir, 'Library', 'Application Support', 'orca', 'agy-sessions'),
-    claudeRoot: path.join(homeDir, '.claude', 'projects'),
-    codexRoot: path.join(homeDir, '.codex', 'sessions'),
-    grokRoot: path.join(homeDir, '.grok', 'sessions'),
-    trashDir: path.join(homeDir, '.Trash')
+    agyNativeRoot: paths.join(gemini, 'antigravity'),
+    agyOrcaRoots,
+    claudeRoot: paths.join(homeDir, '.claude', 'projects'),
+    codexRoot: paths.join(homeDir, '.codex', 'sessions'),
+    grokRoot: paths.join(homeDir, '.grok', 'sessions'),
+    trashDir: windows ? null : paths.join(homeDir, '.Trash')
   }
 }
 
@@ -384,18 +405,23 @@ async function scanAntigravitySessions(
   await scanBrainDir(path.join(roots.agyNativeRoot, 'brain'), '反重力原生', true)
 
   // 2. 扫描 Orca 托管的反重力目录 agy-sessions/<hash>/brain
-  const orcaAgyStat = await safeStat(roots.agyOrcaRoot)
-  if (orcaAgyStat?.isDirectory()) {
-    const workspaces = await fs.readdir(roots.agyOrcaRoot, { withFileTypes: true }).catch(() => [])
+  for (const root of roots.agyOrcaRoots) {
+    const workspaces = await fs.readdir(root, { withFileTypes: true }).catch(() => [])
     await Promise.all(
       workspaces.map(async (ws) => {
         if (!ws.isDirectory()) return
-        await scanBrainDir(path.join(roots.agyOrcaRoot, ws.name, 'brain'), 'Orca 反重力', false)
+        await scanBrainDir(path.join(root, ws.name, 'brain'), 'Orca 反重力', false)
       })
     )
   }
 
-  return results
+  // 多个托管目录可能含迁移副本，保留最新的一份，不扩大删除范围。
+  const latest = new Map<string, SessionSummary>()
+  for (const session of results) {
+    const previous = latest.get(session.uid)
+    if (!previous || previous.updatedAt < session.updatedAt) latest.set(session.uid, session)
+  }
+  return [...latest.values()]
 }
 
 /** 解析 Claude Code 会话 JSONL（支持列表轻量模式与全量详情模式） */
@@ -910,7 +936,7 @@ export async function isAllowedTrashTarget(targetPath: string, roots: ScannerRoo
     path.join(roots.agyNativeRoot, 'brain'),
     path.join(roots.agyNativeRoot, 'conversations'),
     path.join(roots.agyNativeRoot, 'annotations'),
-    roots.agyOrcaRoot,
+    ...roots.agyOrcaRoots,
     roots.claudeRoot,
     roots.codexRoot,
     roots.grokRoot
@@ -952,6 +978,29 @@ async function moveSinglePathToTrash(
   const allowed = await isAllowedTrashTarget(targetPath, roots)
   if (!allowed) {
     throw new Error(`拒绝清理非会话白名单路径：${targetPath}`)
+  }
+
+  if (roots.trashDir === null) {
+    // 路径通过环境变量传递，避免特殊字符被当作 PowerShell 代码执行。
+    // 使用系统确认对话框，取消、权限不足等情况直接失败，不降级为强制删除。
+    const powershell = path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const method = st.isDirectory() ? 'DeleteDirectory' : 'DeleteFile'
+    const script = `
+      $ErrorActionPreference = 'Stop'
+      Add-Type -AssemblyName Microsoft.VisualBasic
+      $target = $env:ORCA_ARCHIVE_TARGET
+      if ([IO.DriveInfo]::new($target).DriveType -ne 'Fixed') { throw 'Unsupported drive' }
+      [Microsoft.VisualBasic.FileIO.FileSystem]::${method}($target, 'AllDialogs', 'SendToRecycleBin', 'ThrowException')
+    `
+    try {
+      await execFileAsync(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+        windowsHide: true,
+        env: { ...process.env, ORCA_ARCHIVE_TARGET: targetPath }
+      })
+    } catch {
+      throw new Error('操作已取消或无法移入 Windows 回收站，请检查本地磁盘和 PowerShell 权限')
+    }
+    return true
   }
 
   await fs.mkdir(roots.trashDir, { recursive: true })
@@ -1017,7 +1066,7 @@ export async function trashSessions(
       failed.push({
         uid: session.uid,
         title: session.title,
-        reason: err instanceof Error ? err.message : '移入废纸篓失败'
+        reason: err instanceof Error ? err.message : '移入系统回收位置失败'
       })
     }
   }
@@ -1030,11 +1079,24 @@ export async function trashSessions(
   }
 }
 
-/** 在 macOS 访达中定位选中对应的本地会话文件 */
-export async function revealInFinder(targetPath: string): Promise<void> {
+/** 在系统文件管理器中选中本地会话文件 */
+export async function revealSessionFile(targetPath: string): Promise<void> {
   const st = await safeStat(targetPath)
   if (!st) {
     throw new Error('该记录文件已不存在')
+  }
+  if (process.platform === 'win32') {
+    // 资源管理器可把请求转交给已有窗口，启动成功后无需等待窗口退出。
+    const explorer = path.join(process.env.SystemRoot || 'C:/Windows', 'explorer.exe')
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(explorer, ['/select,', targetPath], { stdio: 'ignore' })
+      child.once('error', reject)
+      child.once('spawn', () => {
+        child.unref()
+        resolve()
+      })
+    })
+    return
   }
   await execFileAsync('open', ['-R', targetPath], { timeout: 5000 })
 }

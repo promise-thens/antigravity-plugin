@@ -97,7 +97,7 @@ export interface SessionsDeleteResult {
 declare module 'orca' {
   interface PluginRequests {
     'sessions.list': {
-      input?: { refresh?: boolean }
+      input: { refresh?: boolean }
       output: SessionsListResult
     }
     'sessions.read': {

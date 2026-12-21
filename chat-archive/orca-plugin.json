@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "chat-archive",
   "name": "对话归档",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "统一查看、搜索、预览与安全回收本机各 AI 助手（Antigravity、Claude、Codex、Grok）的历史聊天记录。",
   "engines": {
     "orca": ">=1.4.300"
@@ -44,7 +44,7 @@
         "id": "chat-archive-entry",
         "text": "对话归档",
         "icon": "folder",
-        "tooltip": "打开对话归档，统一查看与清理所有聊天记录 (⌘⌥H)",
+        "tooltip": "打开对话归档，统一查看与清理所有聊天记录 (⌘⌥H / Ctrl+Alt+H)",
         "alignment": "left",
         "command": "chat-archive.open"
       }

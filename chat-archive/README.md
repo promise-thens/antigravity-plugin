@@ -1,16 +1,21 @@
 # 对话归档（Chat Archive）
 
-Orca 本地聊天记录统一查看与安全清理插件。
+在 Orca 里查看、搜索和管理本机 Antigravity（反重力原生与 Orca 托管）、Claude Code、Codex 和 Grok 的聊天记录。支持按助手筛选、隐藏子任务、排序、查看详情、复制、导出 Markdown、定位源文件和继续对话。
 
-## 主要功能
+## Windows 和 macOS 安装
 
-- **多助手全量归档**：自动扫描本机 **Antigravity（反重力原生 & Orca 托管）**、**Claude Code**、**Codex**、**Grok** 历史聊天记录；
-- **高效检索与分组**：支持关键词即时搜索（快捷键 `/`）、按助手分类筛选、一键隐藏子任务、按时间/消息数/占用空间排序；
-- **气泡式详情阅读与导出**：点击即可浏览清洗后的完整对话，支持对话内关键词高亮检索、单条复制、在访达中定位源文件、一键恢复对话，以及导出为 Markdown；
-- **安全删除（移入系统废纸篓）**：支持单删与批量勾选删除，所有文件均移入 macOS 废纸篓而非永久销毁，且自动锁定保护正在运行中的对话。
+使用 Orca 1.4.300 或更高版本。将压缩包解压到固定位置，在 Orca 插件管理中选择包含 `orca-plugin.json` 的 `chat-archive` 文件夹。已从本地文件夹安装的用户可更新原来源文件夹，再在 Orca 中更新插件。按提示核对并批准新版权限。
 
-## 快捷入口
+点击右侧「对话归档」或底部状态栏，选择「反重力」，再点击右上角刷新。快捷键为 Windows 的 Ctrl + Alt + H 和 macOS 的 ⌘ + ⌥ + H。
 
-- **右侧边栏图标**：点击活动栏中的「对话归档」气泡图标
-- **底部状态栏**：点击左下角 `对话归档 · N` 徽标
-- **快捷键**：`⌘ + ⌥ + H`（macOS）
+## 托管会话的扫描位置
+
+- Windows 默认读取 `%APPDATA%\orca\agy-sessions`。若宿主提供绝对路径 `ORCA_USER_DATA_PATH`，优先使用该目录下的 `agy-sessions`。缺少 APPDATA 时回退到用户目录下的 `AppData\Roaming`。
+- Windows 用户目录和托管数据目录跨盘时，额外读取 `%USERPROFILE%\.gemini\sessions`。同一托管会话有多份副本时只显示日志更新时间最新的一份，清理只作用于选中的那份。
+- macOS 继续读取 `~/Library/Application Support/orca/agy-sessions`。
+
+插件在以上目录的 `<工作区>/brain/<会话 ID>/.system_generated/logs/` 下查找 `transcript.jsonl` 或 `transcript_full.jsonl`。仅有数据库文件的会话暂不显示。插件无需放进聊天数据目录。
+
+## 安全清理
+
+插件跳过运行中和刚写入的会话。macOS 沿用废纸篓，Windows 在本地固定磁盘上通过 Windows PowerShell 请求系统回收，可能再次弹出系统确认框。若系统提示永久删除，请取消。回收失败时插件不会改用强制删除。

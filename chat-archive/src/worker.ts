@@ -1,6 +1,6 @@
 /**
  * 对话归档插件 Worker 进程入口
- * 负责响应面板请求（扫描会话、读取聊天全文、安全移入废纸篓、一键恢复会话、访达定位），
+ * 负责响应面板请求（扫描会话、读取聊天全文、安全移入废纸篓、一键恢复会话、文件定位），
  * 并维护状态栏计数徽标与打开面板快捷键命令。
  */
 
@@ -11,7 +11,7 @@ import type { AgentKind, SessionsListResult, SessionSummary } from './protocol'
 import {
   getDefaultRoots,
   readSessionDetail,
-  revealInFinder,
+  revealSessionFile,
   scanAllSessions,
   trashSessions,
   type HostSessionMeta
@@ -153,7 +153,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return readSessionDetail(target)
   })
 
-  // 3. 安全删除（移入 macOS 废纸篓）单条或多条聊天记录
+  // 3. 安全删除（移入系统废纸篓或回收站）单条或多条聊天记录
   orca.panels.handle('sessions.delete', async (input) => {
     const uids = Array.isArray(input?.uids) ? input.uids.filter((id): id is string => typeof id === 'string') : []
     if (uids.length === 0) {
@@ -230,19 +230,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  // 5. 在访达中定位显示原聊天文件
+  // 5. 在系统文件管理器中定位原聊天文件
   orca.panels.handle('sessions.reveal', async (input) => {
     const target = cachedSessions.find((s) => s.uid === input?.uid)
     if (!target) {
       return { ok: false, message: '未找到该聊天记录' }
     }
     try {
-      await revealInFinder(target.primaryPath)
-      return { ok: true, message: '已在访达中定位该记录文件' }
+      await revealSessionFile(target.primaryPath)
+      return { ok: true, message: '已请求定位该记录文件' }
     } catch (err) {
       return {
         ok: false,
-        message: err instanceof Error ? err.message : '无法在访达中打开'
+        message: err instanceof Error ? err.message : '无法打开文件位置'
       }
     }
   })

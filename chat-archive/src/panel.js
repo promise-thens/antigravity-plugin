@@ -4,6 +4,10 @@
  * 以及安全删除确认（移入系统废纸篓）和 Toast 状态反馈。
  */
 
+/** 界面按系统使用对应的回收位置名称。 */
+const isWindows = navigator.platform.startsWith('Win')
+const trashName = isWindows ? '回收站' : '废纸篓'
+
 /** AI 助手中文名称映射 */
 const AGENT_LABELS = {
   antigravity: '反重力',
@@ -100,6 +104,16 @@ const els = {
   toastEl: document.getElementById('toastEl'),
   toastText: document.getElementById('toastText'),
   liveAnnouncer: document.getElementById('liveAnnouncer')
+}
+
+// Windows 仍由系统决定是否允许回收，提示用户留意系统确认框。
+if (isWindows) {
+  els.bulkDeleteBtn.textContent = '移入回收站'
+  els.detailDeleteBtn.setAttribute('aria-label', '移入回收站')
+  document.getElementById('deleteDialogTitle').textContent = '移入系统回收站？'
+  els.deleteDialog.querySelector('.dialog-safety-note').textContent =
+    '如 Windows 提示永久删除，请取消操作。'
+  els.deleteDialog.querySelector('[value="confirm"]').textContent = '确认移入回收站'
 }
 
 let toastTimer = null
@@ -421,8 +435,8 @@ function renderSessionRowHtml(s) {
           class="row-action-btn"
           data-action="reveal"
           data-uid="${escapeHtml(s.uid)}"
-          title="在访达中显示"
-          aria-label="在访达中显示"
+          title="打开文件位置"
+          aria-label="打开文件位置"
         >
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
@@ -433,7 +447,7 @@ function renderSessionRowHtml(s) {
           class="row-action-btn is-danger"
           data-action="delete"
           data-uid="${escapeHtml(s.uid)}"
-          ${s.running ? 'disabled title="运行中的对话暂不可删除"' : 'title="移入系统废纸篓"'}
+          ${s.running ? 'disabled title="运行中的对话暂不可删除"' : `title="移入系统${trashName}"`}
           aria-label="删除聊天记录"
         >
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -572,7 +586,7 @@ function renderDetailView() {
   els.detailSubMeta.textContent = metaParts.join(' · ')
 
   els.detailDeleteBtn.disabled = session.running
-  els.detailDeleteBtn.title = session.running ? '对话运行中，请先关闭对应标签页后再删除' : '移入系统废纸篓'
+  els.detailDeleteBtn.title = session.running ? '对话运行中，请先关闭对应标签页后再删除' : `移入系统${trashName}`
 
   if (state.detailLoading) {
     els.detailBanner.hidden = true
@@ -598,7 +612,7 @@ function renderDetailView() {
     els.messageList.innerHTML = `
       <div class="empty-state">
         <p class="empty-title">${needle ? '未在当前对话中搜到匹配内容' : '这条记录暂无可展示的对话文本'}</p>
-        <p class="empty-desc">${needle ? '试试缩短或更换筛选词。' : '可能仅包含工具调用日志，可点右上角在访达中查看原始文件。'}</p>
+        <p class="empty-desc">${needle ? '试试缩短或更换筛选词。' : '可能仅包含工具调用日志，可点右上角打开源文件位置。'}</p>
       </div>
     `
     return
@@ -712,8 +726,8 @@ function requestDeleteSessions(sessions) {
 
   els.deleteDialogDesc.textContent =
     deletable.length === 1
-      ? `确定将这条聊天记录（约 ${formatBytes(totalBytes)}）移入系统废纸篓吗？`
-      : `确定将这 ${deletable.length} 条聊天记录（共约 ${formatBytes(totalBytes)}）移入系统废纸篓吗？${extraTip}`
+      ? `确定将这条聊天记录（约 ${formatBytes(totalBytes)}）移入系统${trashName}吗？`
+      : `确定将这 ${deletable.length} 条聊天记录（共约 ${formatBytes(totalBytes)}）移入系统${trashName}吗？${extraTip}`
 
   const previewItems = deletable.slice(0, 6).map((s) => {
     const label = AGENT_LABELS[s.agent] || s.agent
@@ -763,12 +777,12 @@ async function executePendingDelete() {
 
       const freedText = formatBytes(res.freedBytes)
       if (res.failed.length > 0) {
-        showToast(`已移入废纸篓 ${res.deletedUids.length} 条（释放 ${freedText}），${res.failed.length} 条跳过`)
+        showToast(`已移入${trashName} ${res.deletedUids.length} 条（共 ${freedText}），${res.failed.length} 条跳过`)
       } else {
-        showToast(`已将 ${res.deletedUids.length} 条记录移入废纸篓，释放 ${freedText}`)
+        showToast(`已将 ${res.deletedUids.length} 条记录移入${trashName}，共 ${freedText}`)
       }
     } else if (res.failed.length > 0) {
-      showToast(res.failed[0].reason || '未能移入废纸篓', true)
+      showToast(res.failed[0].reason || `未能移入${trashName}`, true)
     }
   } catch (err) {
     showToast(`删除失败：${err?.message || '未知错误'}`, true)
@@ -979,7 +993,7 @@ function bindEvents() {
     void exportCurrentDetailAsMarkdown()
   })
 
-  // 详情页：在访达中定位
+  // 详情页：定位源文件
   els.revealBtn.addEventListener('click', async () => {
     if (!state.currentDetail) return
     const res = await window.orca.plugin.request('sessions.reveal', {
